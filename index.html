@@ -11638,11 +11638,34 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
   };
   const inFilter = (x) => filter === "all" ? true : filter === "nosug" ? (x.status === "pending" && !sugMap[x.id]) : x.status === filter;
   const pendingView = filter === "pending" || filter === "nosug";
+  // ── 청구 월로 모아 보기 — 「그 달 청구와 금액이 맞는 입금」만 ──
+  // 미처리 건: 추천 거래처의 미입금 청구 중 금액이 딱 맞는 달(여러 달 합계와 맞으면 그 달들 모두) = 줄에 「✓ 금액 일치」가 뜨는 것
+  // 처리완료 건: 그 달 장부에 「입금완료」로 붙여 둔 것. 미처리·처리완료·전체 단추와 같이 쓴다.
+  const [billYm, setBillYm] = useState("");
+  const billMonthsOf = React.useMemo(() => {
+    const m = {};
+    items.forEach(x => {
+      if (x.status === "done") { const ms = depLinkMonths(x.link).map(k => k.ym); if (ms.length) m[x.id] = ms; return; }
+      const client = (sugMap[x.id] || "").trim(); if (!client) return;
+      const ups = unpaidCache[client] || [];
+      const exact = ups.find(u => Math.round(u.total) === Math.round(x.amount));
+      if (exact) { m[x.id] = [exact.ym]; return; }
+      const combo = depBillCombo(ups, x.amount); if (combo) m[x.id] = combo.map(u => u.ym);
+    });
+    return m;
+  }, [items, sugMap, unpaidCache]);
+  const billChips = React.useMemo(() => {
+    const c = {};
+    items.forEach(x => { if (!inFilter(x)) return; (billMonthsOf[x.id] || []).forEach(ym => { c[ym] = (c[ym] || 0) + 1; }); });
+    if (billYm && !c[billYm]) c[billYm] = 0;   // 고른 달은 0건이어도 남겨 둔다(풀 수 있게)
+    return Object.keys(c).sort().reverse().slice(0, 8).map(ym => ({ ym, n: c[ym] }));
+  }, [items, filter, billMonthsOf, sugMap, billYm]);
+  const inBill = (x) => !billYm || (billMonthsOf[x.id] || []).includes(billYm);
   // 방금 처리한 건은 미처리 화면에서도 자리를 지킨다 — 잘못 눌렀는지 확인할 수 있게
   const justDoneInline = justDone.size > 0 && justDone.size <= JUST_DONE_SHOW_MAX;
   const shown = React.useMemo(
-    () => items.filter(x => (inFilter(x) || (pendingView && justDoneInline && justDone.has(x.id))) && qMatch(x)),
-    [items, filter, qInfo, depIndex, sugMap, justDone, justDoneInline, pendingView]);
+    () => items.filter(x => (inFilter(x) || (pendingView && justDoneInline && justDone.has(x.id))) && inBill(x) && qMatch(x)),
+    [items, filter, qInfo, depIndex, sugMap, justDone, justDoneInline, pendingView, billYm, billMonthsOf]);
   // 남겨 둔 건은 합계·전체선택에서 뺀다. 이미 처리된 돈이라 미처리 합계에 섞이면 안 된다.
   const shownActive = pendingView ? shown.filter(x => !justDone.has(x.id)) : shown;
   const justDoneShown = pendingView ? shown.filter(x => justDone.has(x.id)) : [];
@@ -12336,6 +12359,25 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
             clearStyle={{ position: "absolute", right: 6, width: 20, height: 20, border: "none", borderRadius: 10, background: "var(--surface2)", color: "var(--text3)", fontSize: 12, cursor: "pointer", fontFamily: "inherit", display: "inline-flex", alignItems: "center", justifyContent: "center" }} />
         </span>
       </div>
+
+      {/* 청구 월로 모아 보기 — 그 달 청구와 금액이 맞는 입금만 */}
+      {billChips.length > 0 && (() => {
+        const thisY = String(new Date().getFullYear());
+        const label = (ym) => `${ym.slice(0, 4) === thisY ? "" : ym.slice(2, 4) + "년 "}${Number(ym.slice(5))}월`;
+        return (
+          <div role="group" aria-label="청구 월로 모아 보기" style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <span style={{ fontSize: 12, fontWeight: 800, color: "var(--text2)", marginRight: 2, whiteSpace: "nowrap" }} title="줄에 「✓ 금액 일치」가 뜨는 입금(처리완료는 그 달 장부에 입금완료로 붙인 것)만 달별로 모아 봅니다">청구 금액 일치만</span>
+            {billChips.map(({ ym, n }) => (
+              <button key={ym} type="button" aria-pressed={billYm === ym} onClick={() => setBillYm(billYm === ym ? "" : ym)}
+                title={billYm === ym ? "다시 누르면 풀려요" : `${ym} 청구와 금액이 맞는 입금만 보기`}
+                style={{ ...chipStyle(billYm === ym), padding: "6px 12px", display: "inline-flex", alignItems: "center", gap: 5 }}>
+                {billYm === ym && <span aria-hidden="true">✓</span>}{label(ym)} 청구 <b style={{ fontVariantNumeric: "tabular-nums" }}>{n}건</b>
+              </button>
+            ))}
+            {billYm && <button type="button" onClick={() => setBillYm("")} style={{ height: 30, padding: "0 10px", borderRadius: 100, border: "none", background: "var(--surface2)", color: "var(--text2)", fontSize: 12, fontWeight: 700, cursor: "pointer", fontFamily: "inherit" }}>× 풀기</button>}
+          </div>
+        );
+      })()}
 
       {/* 은행 자동 수집 (팝빌 연동이 설정된 탭에만) */}
       <BankAutoCollectBar biz={biz} />
