@@ -12669,7 +12669,18 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
     [shown]);
   // 합계: 표시 중인 항목 / 체크 선택한 항목
   const shownTotal = shownActive.reduce((s, x) => s + (parseFloat(x.amount) || 0), 0);
-  const selectedItems = items.filter(x => selectedIds.has(x.id));
+  // 선택은 「지금 화면에 보이는 줄」만 센다. 검색·필터를 바꿔 안 보이게 된 줄이 선택에 남아 있으면
+  // 다른 거래처 입금이 모르는 사이 일괄 처리에 섞인다 (성우실업 3건을 골라 둔 채 케이제이파워를 검색해 2건을 더 고른 경우).
+  const selectedItems = shown.filter(x => selectedIds.has(x.id));
+  const shownIdKey = shown.map(x => x.id).join(",");
+  useEffect(() => {
+    const vis = new Set(shown.map(x => x.id));
+    let dropped = 0;
+    selectedIds.forEach(id => { if (!vis.has(id)) dropped++; });
+    if (!dropped) return;
+    setSelectedIds(prev => { const n = new Set(); prev.forEach(id => { if (vis.has(id)) n.add(id); }); return n; });
+    showToast(`화면에서 안 보이게 된 선택 ${dropped}건은 해제했습니다 — 보이는 줄만 선택됩니다`, "info");
+  }, [shownIdKey]);
   const selectedTotal = selectedItems.reduce((s, x) => s + (parseFloat(x.amount) || 0), 0);
   const allShownSelected = shownActive.length > 0 && shownActive.every(x => selectedIds.has(x.id));
   const toggleSelect = (id) => setSelectedIds(prev => { const n = new Set(prev); if (n.has(id)) n.delete(id); else n.add(id); return n; });
@@ -12741,11 +12752,17 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
     : null;
   const bulkDiff = bulkTarget ? Math.round(selectedPendingTotal) - Math.round(bulkTarget.total) : null;
 
+  // 고른 입금 중 입금자 이름이 다른 거래처로 읽히는 것 — 한 거래처로 묶어 처리하기 전에 알린다
+  const bulkOdd = React.useMemo(() => {
+    const name = (bulkClient || "").trim(); if (!name) return [];
+    return selectedPending.map(x => ({ x, as: (suggestClient(x.name) || "").trim() })).filter(o => o.as && o.as !== name);
+  }, [bulkClient, selKey, nameMap, clientNames]);
   const completeBulk = () => {
     const name = (bulkClient || "").trim();
     if (!name) { showToast("거래처를 선택하세요"); return; }
     const rows = selectedPending;
     if (rows.length === 0) return;
+    if (bulkOdd.length && !window.confirm(`선택한 입금 ${rows.length}건 중 ${bulkOdd.length}건은 입금자 이름이 다른 거래처로 읽힙니다.\n\n${bulkOdd.slice(0, 5).map(o => `· ${o.x.date} ${o.x.name} ${fmt(o.x.amount)}원 → ${o.as}`).join("\n")}${bulkOdd.length > 5 ? `\n· 외 ${bulkOdd.length - 5}건` : ""}\n\n그래도 모두 「${name}」 입금으로 처리할까요?`)) return;
     let link = null;
     let asAR = false;   // 합계가 청구액보다 적으면 청구를 닫지 않고 미수금 원장에 입금으로만 적는다
     const btg = depLinkTargets(bulkLink);
@@ -13517,6 +13534,11 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
               ✓ {selectedPending.length}건 일괄 입금완료
             </button>
           </div>
+          {bulkOdd.length > 0 && (
+            <div role="alert" style={{ marginTop: 10, padding: "8px 12px", borderRadius: 9, background: "var(--negative-bg, rgba(255,59,48,0.10))", color: "var(--negative-text)", fontSize: 12.5, fontWeight: 700, lineHeight: 1.5 }}>
+              선택한 입금 중 {bulkOdd.length}건은 다른 거래처로 읽힙니다 — {[...new Set(bulkOdd.map(o => o.as))].slice(0, 3).join(", ")}. 한 거래처 입금만 골랐는지 확인해 주세요.
+            </div>
+          )}
           {bulkTarget && (
             <div style={{ marginTop: 10, fontSize: 12.5, display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
               <span style={{ color: "var(--text2)" }}>선택 합계 <b style={{ color: "var(--text1)", fontVariantNumeric: "tabular-nums" }}>{fmt(selectedPendingTotal)}원</b></span>
