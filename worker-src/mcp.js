@@ -598,7 +598,7 @@ async function toolGetSection(args, env) {
   // 배포 확인용 마커 — 어떤 커밋이 라이브인지 원격에서 검증 (Claude가 배포 상태 점검에 사용)
   if (section === "_version") {
     // 배포 확인용 — 앱(index.html)만 바뀐 커밋은 자동 배포가 안 걸리는 경우가 있어, 앱을 고칠 때 이 값을 같이 올려 배포를 확실히 한다
-    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-11-30-pay-audit", note: "장부·입금내역 맞춤 점검 — 장부만 완료이고 입금내역은 미처리인 건을 한꺼번에 찾아 연결(이름·금액 일치 / 금액만 일치 / 직접), 금액이 안 맞게 닫힌 청구 다시 맞추기 · 입금내역에서 금액이 다른 청구에 붙일 때: 적으면 청구는 미입금 유지·많으면 선입금 · 장부 입금 맞추기 — 장부에서 입금완료로 바꿀 때 그 거래처의 미처리 입금을 골라 1원까지 맞춰 같이 처리(더 많으면 선입금·모자라면 처리 방법 선택), 되돌릴 땐 묶인 입금도 기록대로 같이 되돌림 · 실 순이익·종소세 예상 — 공동대표(같은 지분·중간 인원 변동) 반영: 사업장 소득을 나눠 내 몫 기준 세금, 대표자별 분배 표 · 재무제표를 Claude 대화에서 읽어 앱에 넣기(_finance_set) · 서버 AI 키 없을 때 안내 · 경영 대시보드 「실 순이익 · 종합소득세 예상」 — 전년 재무제표(PDF·사진을 AI가 읽거나 직접 입력) 구조로 올해 순이익·종소세·세후 실 순이익 예상, 가정 조절·절세 점검 · 끊긴 동안 고친 것 합치기: 서버 한 묶음 읽기를 모든 묶음에 열고 옛 서버 대비 · 입금내역 — 청구 월로 모아 보기(그 달 청구와 금액이 맞는 입금만 · 미처리/처리완료와 같이) · 장부 연매출 추이 그래프 새로 그림 — 화면 폭 그대로(글자 뭉개짐 없음)·딱 떨어지는 눈금·면 채움·올리면 그 해 금액과 전년 대비 · 월별 막대 눈금·모서리 정리 · 비행기 모드 보강 — 끊긴 채 앱을 열고 고친 것이 다시 연결되면 올라감(서버 번호 기기 보관) · 끊긴 동안 고친 것과 서버 변경을 줄 단위로 합침(일정·장부·발주 등) · 밀린 노션 반영 자동 전송 · 끊김 실패는 빨간 띠에 안 띄움 · 끊김 안내 알약 · 신호 약할 때 3.5초 뒤 보관본으로 · 펼친 듀오 가로(유리) — 영상처럼 대시보드 두 칸(오른쪽 「한눈에 보기」 칸 고정) · 위 메뉴 줄 판 없이 떠 있는 유리 단추 · 판매 현황 문자 인증 — 다른 화면에서 일하는 중에도 인증번호 팝업이 뜨고, 끝나면 알림 · 유리 사이드바 — 오른쪽 흰 「페이지 띠」 없앰(메뉴 폭 240·접기 단추는 로고 옆·흰 알약만 미끄러짐) · 펼친 폴더블(아이폰 듀오)에서도 유리 사이드바 V10 — 가로는 펼침·접힘 기억, 세로는 접힌 채로 시작해 메뉴 고르면 다시 접힘 · 말로 묻는 회사 비서(앱 마이크·Siri 단축어) — 회사 자료로 짧게 답하고 「일정 추가해 줘」면 일정에 넣음 · 유리 사이드바 V10 — 흰 탭이 오른쪽 페이지 띠에 이어 붙고 미끄러지는 메뉴 · 인증번호 팝업 — 화면을 가리지 않는 유리 카드 · 인증번호 팝업 — 눈에 보이는 입력 칸(맥 Safari 자동 채움) · 입금내역 — 여러 달 청구 합계와 맞는 입금 자동 매칭(한 건·여러 건 일괄·되돌리기) · 판매 현황 문자 인증 — 인증번호 팝업(6칸·남은 시간·6자리면 바로 보냄) · 판매 로봇 자동 시험(가짜 이카운트 13가지)·아침 점검·첫 화면/판매조회 다시 시도 · _entered · 판매 로봇: 인증 수단이 늦게 떠도 문자(SMS) 칸을 기다림 · 실패 안내 띠·실행 기록 · 판매 현황 「오늘 입력한 매출」(전표 날짜와 상관없이 오늘 입력한 전표 · 직전 입력일 대비) · 거래처별 매출 — 비교 해 매출 금액 열 · 판매 현황 거래처별 매출 — 비교할 해 고르기 · 판매 현황 「오늘 매출 · 어제 대비」 카드 · 판매 로봇 빠르게(쉬는 시간 대신 화면이 뜨는 즉시 진행) · 이카운트 인증 문자 자동 전달(아이폰 단축어) → 판매 로봇 · 판매 현황 「문자 인증으로 반영」 단추 · 판매 로봇: 이카운트 추가 보안 인증(문자) — 앱에서 인증번호를 넣으면 이어서 진행 · 맥이 켜져 있으면 맥 먼저 · 판매 로봇을 GitHub Actions 에서도(맥이 꺼져 있어도) · 판매 현황 「최신 내역 반영하기」 → 판매 로봇에 요청(핸드폰에서도 가능) · 판매 로봇: 판매 목록 요청을 기간만 바꿔 직접 받기(여러 쪽) · import 반영 · 판매 로봇 정찰 2: 「판매조회」 글자로 들어가 검색까지, 판매 자료 기록 · 요청 때 스스로 최신본 · 판매 로봇: 재고 중계 없는 맥(개인 맥북)에도 설치 가능 · 이카운트 판매조회 맥 로봇 1단계(설치·로그인 정찰) · _websales 상태·요청·화면 사진 · 명령창 지난해 매출 = 장부 연매출 기준 + 판매 자료 빠진 달·날짜 안내(이 기간 판매 채우기) · 복사 실패가 빨간 띠로 번지지 않게 · 명령창 매출: 「24년 11월 매출 상세조회」 — 두 자리 연도·날짜·분기, 상위 거래처·최고 매출일 · 앱 바깥 「Script error.」(위치 없음)는 빨간 띠에 안 띄움 · 위쪽 검색 단추 → 「AI에게 묻기」 단추(무지개 테두리·빛 구슬) · 명령창 미수금 답 · 판매 현황 「작년 같은 기간 자세히 보기」 · 명령창(⌘K) 답 추가 — 작년 오늘 기준 매출 · 오늘 일정 · 세무 일정 · 오늘 입금 · 명령창(⌘K)에서 말로 재고 묻기 — 「솜바지 재고 부족한 사이즈 순서대로」 · 잔액 점검: 나중에 채운 외딴 줄은 점검에서 제외 · 은행 문자 누락 → 잔액으로 찾아 입금내역에 자동으로 채움 · 장부 메모 칸: 누르면 넓은 입력 상자 · 플래너 PC 세 칸 비율 조정(넓은 화면에서 달력·상세 칸 확대) · 인사 관리 기본급 수정(이 달부터 계속 적용 · 변경 이력) · 플래너 「+ 새 계획」(투자 전문가 1년 플랜 템플릿) 포함 · 플래너 새 화면(오늘 두 줄·주간·목표, 아침 계획·하루 마감) · 타임테이블 날짜 옮기기(‹ 날짜 › 오늘) · 작은 타임테이블에도 플래너 블록 · 블록 설명·AI 역할·메모 직접 고치기 · 플래너 커넥터 읽기·쓰기·수정·삭제 (get_planner·add_planner_item·set_day_timetable·update_planner_item·log_day·add_score·push_to_todos·delete_planner_item·delete_todo)" }) }] };
+    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-11-30-bill-link", note: "커넥터: 장부·입금내역 맞춤 점검 읽기(_deposit_audit)·입금완료 청구에 입금 연결(_deposit_bill_link, 합계가 1원까지 같을 때만) · 장부·입금내역 맞춤 점검 — 장부만 완료이고 입금내역은 미처리인 건을 한꺼번에 찾아 연결(이름·금액 일치 / 금액만 일치 / 직접), 금액이 안 맞게 닫힌 청구 다시 맞추기 · 입금내역에서 금액이 다른 청구에 붙일 때: 적으면 청구는 미입금 유지·많으면 선입금 · 장부 입금 맞추기 — 장부에서 입금완료로 바꿀 때 그 거래처의 미처리 입금을 골라 1원까지 맞춰 같이 처리(더 많으면 선입금·모자라면 처리 방법 선택), 되돌릴 땐 묶인 입금도 기록대로 같이 되돌림 · 실 순이익·종소세 예상 — 공동대표(같은 지분·중간 인원 변동) 반영: 사업장 소득을 나눠 내 몫 기준 세금, 대표자별 분배 표 · 재무제표를 Claude 대화에서 읽어 앱에 넣기(_finance_set) · 서버 AI 키 없을 때 안내 · 경영 대시보드 「실 순이익 · 종합소득세 예상」 — 전년 재무제표(PDF·사진을 AI가 읽거나 직접 입력) 구조로 올해 순이익·종소세·세후 실 순이익 예상, 가정 조절·절세 점검 · 끊긴 동안 고친 것 합치기: 서버 한 묶음 읽기를 모든 묶음에 열고 옛 서버 대비 · 입금내역 — 청구 월로 모아 보기(그 달 청구와 금액이 맞는 입금만 · 미처리/처리완료와 같이) · 장부 연매출 추이 그래프 새로 그림 — 화면 폭 그대로(글자 뭉개짐 없음)·딱 떨어지는 눈금·면 채움·올리면 그 해 금액과 전년 대비 · 월별 막대 눈금·모서리 정리 · 비행기 모드 보강 — 끊긴 채 앱을 열고 고친 것이 다시 연결되면 올라감(서버 번호 기기 보관) · 끊긴 동안 고친 것과 서버 변경을 줄 단위로 합침(일정·장부·발주 등) · 밀린 노션 반영 자동 전송 · 끊김 실패는 빨간 띠에 안 띄움 · 끊김 안내 알약 · 신호 약할 때 3.5초 뒤 보관본으로 · 펼친 듀오 가로(유리) — 영상처럼 대시보드 두 칸(오른쪽 「한눈에 보기」 칸 고정) · 위 메뉴 줄 판 없이 떠 있는 유리 단추 · 판매 현황 문자 인증 — 다른 화면에서 일하는 중에도 인증번호 팝업이 뜨고, 끝나면 알림 · 유리 사이드바 — 오른쪽 흰 「페이지 띠」 없앰(메뉴 폭 240·접기 단추는 로고 옆·흰 알약만 미끄러짐) · 펼친 폴더블(아이폰 듀오)에서도 유리 사이드바 V10 — 가로는 펼침·접힘 기억, 세로는 접힌 채로 시작해 메뉴 고르면 다시 접힘 · 말로 묻는 회사 비서(앱 마이크·Siri 단축어) — 회사 자료로 짧게 답하고 「일정 추가해 줘」면 일정에 넣음 · 유리 사이드바 V10 — 흰 탭이 오른쪽 페이지 띠에 이어 붙고 미끄러지는 메뉴 · 인증번호 팝업 — 화면을 가리지 않는 유리 카드 · 인증번호 팝업 — 눈에 보이는 입력 칸(맥 Safari 자동 채움) · 입금내역 — 여러 달 청구 합계와 맞는 입금 자동 매칭(한 건·여러 건 일괄·되돌리기) · 판매 현황 문자 인증 — 인증번호 팝업(6칸·남은 시간·6자리면 바로 보냄) · 판매 로봇 자동 시험(가짜 이카운트 13가지)·아침 점검·첫 화면/판매조회 다시 시도 · _entered · 판매 로봇: 인증 수단이 늦게 떠도 문자(SMS) 칸을 기다림 · 실패 안내 띠·실행 기록 · 판매 현황 「오늘 입력한 매출」(전표 날짜와 상관없이 오늘 입력한 전표 · 직전 입력일 대비) · 거래처별 매출 — 비교 해 매출 금액 열 · 판매 현황 거래처별 매출 — 비교할 해 고르기 · 판매 현황 「오늘 매출 · 어제 대비」 카드 · 판매 로봇 빠르게(쉬는 시간 대신 화면이 뜨는 즉시 진행) · 이카운트 인증 문자 자동 전달(아이폰 단축어) → 판매 로봇 · 판매 현황 「문자 인증으로 반영」 단추 · 판매 로봇: 이카운트 추가 보안 인증(문자) — 앱에서 인증번호를 넣으면 이어서 진행 · 맥이 켜져 있으면 맥 먼저 · 판매 로봇을 GitHub Actions 에서도(맥이 꺼져 있어도) · 판매 현황 「최신 내역 반영하기」 → 판매 로봇에 요청(핸드폰에서도 가능) · 판매 로봇: 판매 목록 요청을 기간만 바꿔 직접 받기(여러 쪽) · import 반영 · 판매 로봇 정찰 2: 「판매조회」 글자로 들어가 검색까지, 판매 자료 기록 · 요청 때 스스로 최신본 · 판매 로봇: 재고 중계 없는 맥(개인 맥북)에도 설치 가능 · 이카운트 판매조회 맥 로봇 1단계(설치·로그인 정찰) · _websales 상태·요청·화면 사진 · 명령창 지난해 매출 = 장부 연매출 기준 + 판매 자료 빠진 달·날짜 안내(이 기간 판매 채우기) · 복사 실패가 빨간 띠로 번지지 않게 · 명령창 매출: 「24년 11월 매출 상세조회」 — 두 자리 연도·날짜·분기, 상위 거래처·최고 매출일 · 앱 바깥 「Script error.」(위치 없음)는 빨간 띠에 안 띄움 · 위쪽 검색 단추 → 「AI에게 묻기」 단추(무지개 테두리·빛 구슬) · 명령창 미수금 답 · 판매 현황 「작년 같은 기간 자세히 보기」 · 명령창(⌘K) 답 추가 — 작년 오늘 기준 매출 · 오늘 일정 · 세무 일정 · 오늘 입금 · 명령창(⌘K)에서 말로 재고 묻기 — 「솜바지 재고 부족한 사이즈 순서대로」 · 잔액 점검: 나중에 채운 외딴 줄은 점검에서 제외 · 은행 문자 누락 → 잔액으로 찾아 입금내역에 자동으로 채움 · 장부 메모 칸: 누르면 넓은 입력 상자 · 플래너 PC 세 칸 비율 조정(넓은 화면에서 달력·상세 칸 확대) · 인사 관리 기본급 수정(이 달부터 계속 적용 · 변경 이력) · 플래너 「+ 새 계획」(투자 전문가 1년 플랜 템플릿) 포함 · 플래너 새 화면(오늘 두 줄·주간·목표, 아침 계획·하루 마감) · 타임테이블 날짜 옮기기(‹ 날짜 › 오늘) · 작은 타임테이블에도 플래너 블록 · 블록 설명·AI 역할·메모 직접 고치기 · 플래너 커넥터 읽기·쓰기·수정·삭제 (get_planner·add_planner_item·set_day_timetable·update_planner_item·log_day·add_score·push_to_todos·delete_planner_item·delete_todo)" }) }] };
   }
   // 커넥터가 새 도구 목록을 늦게 받는 경우를 대비한 우회 경로 (get_campus_snapshot 과 동일)
   if (section === "_campus") return textContent(await buildCampusSnapshot(env));
@@ -709,6 +709,14 @@ async function toolGetSection(args, env) {
   if (section.startsWith("_deposit_link:")) {
     let a; try { a = JSON.parse(section.slice(14)); } catch { return errContent("_deposit_link 인자 JSON 이 잘못됐습니다."); }
     return compact(await depositLink(env, a || {}));
+  }
+  // 장부·입금내역 맞춤 점검 — 장부는 입금완료인데 입금내역은 미처리인 건(앱의 점검 창과 같은 규칙)
+  if (section === "_deposit_audit") return compact(await depositAudit(env));
+  // 이미 입금완료인 장부 청구에 미처리 입금을 연결 — 합계가 청구액과 1원까지 같을 때만. 장부·미수금은 건드리지 않는다
+  // section = "_deposit_bill_link:" + JSON {items:[{ym, client, depositIds:[...]}], dry?}
+  if (section.startsWith("_deposit_bill_link:")) {
+    let a; try { a = JSON.parse(section.slice(19)); } catch { return errContent("_deposit_bill_link 인자 JSON 이 잘못됐습니다."); }
+    return compact(await depositBillLink(env, a || {}));
   }
   if (section.startsWith("_deposit_add:")) {
     let a; try { a = JSON.parse(section.slice(13)); } catch { return errContent("_deposit_add 인자 JSON 이 잘못됐습니다."); }
@@ -1328,6 +1336,109 @@ async function depositLink(env, a) {
       check: (after) => touched.every((i) => { const it = after && after.items && after.items[i]; const l = it && list.find((x) => String(it.id) === x.id); return it && it.status === "done" && l && it.link && Number(it.link.entryId) === l.entryId; }) };
   }, env);
   return { 결과: res, 안내: plan && plan.done ? "바꿀 것이 없었습니다" : "앱 입금내역에서 처리완료(초록)로 보입니다(몇 초 안에 다른 기기에도 반영)" };
+}
+
+// ── 장부·입금내역 맞춤 점검 (앱 index.html 의 ledgerDepositAudit 과 같은 규칙 — 고칠 땐 두 곳을 같이) ──
+const depMonthsOf = (link) => (link && link.kind === "ledger" ? [{ ym: link.ym, clientId: String(link.clientId) }, ...asList(link.more).map((x) => ({ ym: x.ym, clientId: String(x.clientId) }))] : []);
+const billTotalOf = (c) => Math.round(toNumber(c && c.total) || (toNumber(c && c.supply) + toNumber(c && c.tax)));
+function depositAuditCalc(ledgers, dep) {
+  const items = asList(dep && dep.items);
+  const nameMap = {}; for (const [k, v] of Object.entries((dep && dep.nameMap) || {})) nameMap[fbUnesc(k)] = v;
+  const linked = new Set(), direct = new Map(), multi = new Set();
+  items.forEach((x) => { if (x.status !== "done") return; const ms = depMonthsOf(x.link); ms.forEach((mm) => linked.add(`${mm.ym}|${mm.clientId}`));
+    if (!ms.length) return;
+    if (ms.length > 1 || x.link.entryId != null) { ms.forEach((mm) => multi.add(`${mm.ym}|${mm.clientId}`)); return; }
+    const k = `${ms[0].ym}|${ms[0].clientId}`; if (!direct.has(k)) direct.set(k, []); direct.get(k).push(x); });
+  const bills = [], names = new Set(), wrong = [];
+  Object.keys(ledgers || {}).sort().forEach((ym) => asList(ledgers[ym] && ledgers[ym].clients).forEach((c) => {
+    const name = String(c.name || "").trim(); if (!name) return; names.add(name);
+    const total = billTotalOf(c), dk = `${ym}|${c.id}`;
+    const plain = c.status === "입금완료" && total > 0 && !c.settle && !/부분 입금/.test(c.memo || "");
+    if (plain && direct.has(dk) && !multi.has(dk)) {
+      const ds = direct.get(dk), sum = ds.reduce((t, x) => t + Math.round(toNumber(x.amount)), 0);
+      if (sum !== total && Number(c.linkAck) !== sum) wrong.push({ bill: { ym, id: c.id, name, total }, sum, diff: sum - total, deps: ds.map((x) => ({ id: x.id, date: x.date || "", name: x.name || "", amount: Math.round(toNumber(x.amount)) })) });
+    }
+    if (!plain || linked.has(dk)) return;
+    const [y, mo] = ym.split("-").map(Number); if (!y || !mo) return;
+    bills.push({ key: dk, ym, id: c.id, name, total, from: `${ym}-01`, to: new Date(Date.UTC(y, mo, 0) + 120 * 864e5).toISOString().slice(0, 10) });
+  }));
+  const nameList = [...names];
+  const pend = items.filter((x) => x.status === "pending" && Math.round(toNumber(x.amount)) > 0 && x.date).map((x) => {
+    const saved = nameMap[payNorm(x.name)];
+    return { id: x.id, date: x.date, time: x.time || "", name: x.name || "", amount: Math.round(toNumber(x.amount)), known: saved ? [saved] : nameList.filter((n) => payMatch(n, x.name)) };
+  }).sort((a, b) => String(a.date).localeCompare(String(b.date)) || String(a.time).localeCompare(String(b.time)) || String(a.id).localeCompare(String(b.id)));
+  const inWin = (d, b) => d.date >= b.from && d.date <= b.to, mine = (d, b) => d.known.includes(b.name);
+  const prop = [];
+  bills.forEach((b) => {
+    const cs = pend.filter((d) => mine(d, b) && inWin(d, b) && d.amount <= b.total);
+    if (!cs.length || cs.length > 16) return;
+    let found = null, count = 0;
+    const walk = (i, left, acc) => { if (count > 1) return; if (left === 0) { count++; found = acc.slice(); return; } if (i >= cs.length || left < 0) return; acc.push(cs[i]); walk(i + 1, left - cs[i].amount, acc); acc.pop(); walk(i + 1, left, acc); };
+    walk(0, b.total, []);
+    if (count === 1 && found.length) prop.push({ bill: b, deps: found });
+  });
+  const useCnt = new Map(); prop.forEach((p) => p.deps.forEach((d) => useCnt.set(d.id, (useCnt.get(d.id) || 0) + 1)));
+  const sure = prop.filter((p) => p.deps.every((d) => useCnt.get(d.id) === 1));
+  const usedDep = new Set(), usedBill = new Set();
+  sure.forEach((p) => { usedBill.add(p.bill.key); p.deps.forEach((d) => usedDep.add(d.id)); });
+  const restBills = bills.filter((b) => !usedBill.has(b.key)), strangers = pend.filter((d) => !usedDep.has(d.id) && d.known.length === 0), amount = [];
+  strangers.forEach((d) => {
+    const bs = restBills.filter((b) => b.total === d.amount && inWin(d, b)); if (bs.length !== 1) return;
+    const b = bs[0];
+    if (strangers.filter((o) => o.amount === b.total && inWin(o, b)).length !== 1) return;
+    if (pend.some((o) => !usedDep.has(o.id) && mine(o, b) && inWin(o, b))) return;
+    amount.push({ bill: b, deps: [d] });
+  });
+  amount.forEach((p) => { usedBill.add(p.bill.key); p.deps.forEach((d) => usedDep.add(d.id)); });
+  const manual = bills.filter((b) => !usedBill.has(b.key)).map((b) => ({ bill: b, deps: pend.filter((d) => !usedDep.has(d.id) && mine(d, b) && inWin(d, b)) })).filter((p) => p.deps.length);
+  return { sure, amount, manual, wrong };
+}
+async function depositAudit(env) {
+  const S = env.FIREBASE_DB_SECRET;
+  const [dep, ledgers] = await Promise.all([fbGet("/frw/bankDeposits", S), fbGet("/frw/ledgers", S)]);
+  const a = depositAuditCalc(ledgers || {}, dep || {});
+  const row = (p) => ({ 월: p.bill.ym, 거래처: p.bill.name, 청구: p.bill.total, 입금: p.deps.map((d) => ({ id: d.id, 일자: d.date, 입금자: d.name, 금액: d.amount })) });
+  const byNew = (x, y) => y.bill.ym.localeCompare(x.bill.ym) || y.bill.total - x.bill.total;
+  return { 이름금액_모두맞음: a.sure.sort(byNew).map(row), 금액만_맞음: a.amount.sort(byNew).map(row),
+    연결합계_다름: a.wrong.sort(byNew).map((p) => ({ ...row(p), 연결된합계: p.sum, 차이: p.diff })), 직접_맞춰야: a.manual.sort(byNew).slice(0, 40).map(row),
+    건수: { 이름금액_모두맞음: a.sure.length, 금액만_맞음: a.amount.length, 연결합계_다름: a.wrong.length, 직접_맞춰야: a.manual.length } };
+}
+async function depositBillLink(env, a) {
+  const S = env.FIREBASE_DB_SECRET;
+  const list = (Array.isArray(a.items) ? a.items : [a]).slice(0, 40).map((x) => ({ ym: String((x && x.ym) || ""), client: String((x && x.client) || "").trim(), ids: (Array.isArray(x && x.depositIds) ? x.depositIds : []).map(String) }));
+  if (!list.length || list.some((x) => !/^\d{4}-\d{2}$/.test(x.ym) || !x.client || !x.ids.length)) return { 오류: "ym(YYYY-MM)·client·depositIds 가 모두 필요합니다" };
+  const allIds = list.flatMap((x) => x.ids); if (new Set(allIds).size !== allIds.length) return { 오류: "같은 입금이 두 번 들어 있습니다" };
+  const ledgers = (await fbGet("/frw/ledgers", S)) || {};
+  const now = Date.now(), token = `bill-link-${now}`;
+  let res = [];
+  const plan = await safeSectionWrite("bankDeposits", (d) => {
+    res = [];
+    const its = (d && d.items) || [];
+    const ents = (Array.isArray(its) ? its.map((x, i) => [String(i), x]) : Object.entries(its)).filter(([, x]) => x);
+    const linkedKeys = new Set(); ents.forEach(([, x]) => { if (x.status === "done") depMonthsOf(x.link).forEach((mm) => linkedKeys.add(`${mm.ym}|${mm.clientId}`)); });
+    const patch = {}, rows = {}, mapAdd = {};
+    for (const x of list) {
+      const head = { 월: x.ym, 거래처: x.client };
+      const same = asList(ledgers[x.ym] && ledgers[x.ym].clients).filter((c) => String(c.name || "").trim() === x.client);
+      const paid = same.filter((c) => c.status === "입금완료");
+      if (paid.length !== 1) { res.push({ ...head, ok: false, 이유: same.length ? `그 달에 입금완료인 청구가 ${paid.length}건이라 정하지 못했습니다` : "그 달 장부에 없는 거래처입니다" }); continue; }
+      const c = paid[0], total = billTotalOf(c);
+      if (c.settle || /부분 입금/.test(c.memo || "")) { res.push({ ...head, ok: false, 이유: "부분 입금으로 닫은 청구라 손대지 않습니다" }); continue; }
+      if (linkedKeys.has(`${x.ym}|${c.id}`)) { res.push({ ...head, ok: false, 이유: "이미 다른 입금이 연결돼 있는 청구입니다" }); continue; }
+      const ds = x.ids.map((id) => ents.find(([, it]) => String(it.id) === id));
+      if (ds.some((e) => !e)) { res.push({ ...head, ok: false, 이유: "입금내역에 없는 입금이 있습니다" }); continue; }
+      if (ds.some(([, it]) => it.status !== "pending")) { res.push({ ...head, ok: false, 이유: "이미 처리된 입금이 섞여 있습니다" }); continue; }
+      const sum = ds.reduce((t, [, it]) => t + Math.round(toNumber(it.amount)), 0);
+      if (!(total > 0) || sum !== total) { res.push({ ...head, ok: false, 이유: `입금 합계 ${sum}원이 청구 ${total}원과 다릅니다` }); continue; }
+      ds.forEach(([k, it]) => { const row = { ...it, status: "done", client: x.client, link: { kind: "ledger", ym: x.ym, clientId: String(c.id) }, doneAt: now, campusToken: token }; patch[`items/${k}`] = row; rows[k] = row;
+        const nk = fbEsc(payNorm(it.name)); if (nk) { patch[`nameMap/${nk}`] = x.client; mapAdd[nk] = x.client; } });
+      res.push({ ...head, ok: true, 청구: total, 입금: ds.map(([, it]) => `${it.date} ${it.name} ${Math.round(toNumber(it.amount))}원`) });
+    }
+    if (a.dry || !Object.keys(rows).length) return { done: true };
+    const apply = (dd) => { const o = { ...(dd || {}) }; const it = Array.isArray(o.items) ? [...o.items] : { ...(o.items || {}) }; for (const [k, v] of Object.entries(rows)) it[k] = v; o.items = it; o.nameMap = { ...(o.nameMap || {}), ...mapAdd }; return o; };
+    return { patch, apply, check: (dd) => Object.keys(rows).every((k) => dd && dd.items && dd.items[k] && dd.items[k].campusToken === token && dd.items[k].status === "done") };
+  }, env);
+  return { 결과: res, 안내: a.dry ? "미리 보기 — 아무것도 바꾸지 않았습니다" : plan && plan.done ? "바꾼 것이 없습니다" : "입금내역에서 처리완료로 바뀌었습니다 (장부·미수금은 그대로, 몇 초 안에 앱에 반영)" };
 }
 
 async function depositAdd(env, a) {
