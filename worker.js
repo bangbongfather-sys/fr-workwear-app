@@ -28,6 +28,7 @@ import { invoiceOcr } from "./worker-src/invoice.js";
 import { handleMcp, ecountStatus, ecountRelayKey, ecountRelayPush, ecountRequest, ecountPending, stockMoves } from "./worker-src/mcp.js";
 import { upcomingPays, payLines } from "./worker-src/hr.js";
 import { handleVoicePublic, handleVoiceApp } from "./worker-src/voice.js";
+import { finRead } from "./worker-src/finance.js";
 import { websalesPending, websalesPush, websalesRequest, websalesCancel, websalesBrief, websalesGhAuth, websalesAuthNeed, websalesAuthTake, websalesAuthGive } from "./worker-src/websales.js";
 import { handleFxApi } from "./worker-src/fx.js";
 import { newsFeed } from "./worker-src/news.js";
@@ -247,6 +248,11 @@ export default {
       catch (e) { return new Response(JSON.stringify({ ok: false, error: `서버 처리 실패: ${e?.message ?? e}` }), { status: 500, headers: corsHeaders }); }
     }
     // 명세서 사진 읽기 (매입 현황 「명세서 찍어 입고」) — GET: 서버 키 있는지 / POST {images,supplier,names}: 읽은 품목 (로그인 필요)
+    // 재무제표(손익계산서) PDF·사진 → 항목 읽기 (경영 대시보드 「실 순이익·종합소득세 예상」, 로그인 필요). 파일은 보관하지 않는다.
+    if (url.pathname === "/api/fin/read" && request.method === "POST") {
+      let b = {}; try { b = await request.json(); } catch { return new Response(JSON.stringify({ ok: false, error: "본문을 읽지 못했습니다" }), { status: 400, headers: corsHeaders }); }
+      return new Response(JSON.stringify(await finRead(env, b)), { headers: corsHeaders });
+    }
     if (url.pathname === "/api/intake/ocr") {
       if (request.method !== "POST") return new Response(JSON.stringify({ configured: !!env.ANTHROPIC_API_KEY }), { headers: corsHeaders });
       let b = {}; try { b = await request.json(); } catch { return new Response(JSON.stringify({ ok: false, error: "본문을 읽지 못했습니다" }), { status: 400, headers: corsHeaders }); }
