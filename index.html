@@ -2632,6 +2632,10 @@ function planPush({ sections, knownRevs, serverRevs, revsOk, mySigs, serverSigs 
 // 입금내역은 미처리로 남는다(2026-10-30 성목실업·선인안전산업). 그래서 이 두 섹션은 버리지 않고 합친다:
 // 기준(base) = 이 기기가 마지막으로 서버와 맞춘 값. 기준 대비 이 기기에서 바뀐 것(추가·수정·삭제)만 서버 최신본 위에 얹는다.
 const MERGE_SECTIONS = ["bankDeposits", "clientAR", "planner"];
+// 돈 묶음 — 입금 한 건을 처리하면 장부(입금완료)·입금내역(처리완료)·미수금 원장(입금 기록)이 같이 바뀐다.
+// 이 셋 중 일부만 서버에 올라가면 장부와 입금내역이 어긋난다(2026-10-31: 장부만 저장되고 입금내역 처리는 버려짐).
+// 그래서 이 셋은 「함께 올리거나 함께 보류」한다.
+const MONEY_SECTIONS = ["ledgers", "bankDeposits", "clientAR"];
 function mergeById3(base, mine, theirs, keyOf = (x) => x && x.id) {
   const bm = new Map(), mm = new Map();
   (base || []).forEach(x => { const k = keyOf(x); if (k != null) bm.set(String(k), x); });
@@ -11873,8 +11877,25 @@ function ledgerDepositAudit(ledgers, bankDeposits) {
   // ③ 이름은 맞는데 자동으로 못 맞춘 청구 — 직접 맞추기
   const byNew = (a, b) => b.bill.ym.localeCompare(a.bill.ym) || b.bill.total - a.bill.total;
   const manual = bills.filter(b => !usedBill.has(b.key)).map(b => ({ bill: b, deps: pend.filter(d => !usedDep.has(d.id) && mine(d, b) && inWin(d, b)) })).filter(p => p.deps.length).sort(byNew);
-  return { sure: sure.sort(byNew), amount: amount.sort(byNew), manual, wrong: wrong.sort(byNew),
-    count: sure.length + amount.length + manual.length + wrong.length, urgent: sure.length + amount.length + wrong.length };
+  // ④ 반대 방향 — 입금은 처리완료(청구에 연결)인데 그 청구가 미입금이거나 장부에 없다 (한쪽만 저장됐거나 줄이 지워진 경우)
+  const rowOf = new Map();
+  Object.keys(ledgers || {}).forEach(ym => ((((ledgers || {})[ym]) || {}).clients || []).forEach(c => rowOf.set(`${ym}|${c.id}`, c)));
+  const stray = [];
+  items.forEach(x => {
+    if (x.status !== "done" || !x.link || x.link.kind !== "ledger") return;
+    const ms = depLinkMonths(x.link);
+    const badMonths = ms.map(m => ({ ...m, row: rowOf.get(`${m.ym}|${m.clientId}`) })).filter(m => !m.row || m.row.status !== "입금완료");
+    if (!badMonths.length) return;
+    const simple = ms.length === 1 && x.link.entryId == null;      // 한 달짜리·바로 붙은 연결만 여기서 고칠 수 있다
+    const m0 = badMonths[0], k0 = `${m0.ym}|${m0.clientId}`;
+    const sum = simple ? (direct.get(k0) || []).reduce((a, y) => a + Math.round(Number(y.amount) || 0), 0) : 0;
+    stray.push({ key: `stray|${x.id}`, dep: { id: x.id, date: x.date || "", name: x.name || "", amount: Math.round(Number(x.amount) || 0), biz: depBizOf(x), client: x.client || "" },
+      months: badMonths.map(m => ({ ym: m.ym, clientId: m.clientId, name: m.row ? (m.row.name || "").trim() : (x.client || ""), state: m.row ? (m.row.status || "미입금") : "없음", total: m.row ? ledgerRowTotal(m.row) : 0 })),
+      canPending: simple, canComplete: simple && !!m0.row && m0.row.status === "미입금" && sum === ledgerRowTotal(m0.row) && !m0.row.settle });
+  });
+  stray.sort((a, b) => String(b.dep.date).localeCompare(String(a.dep.date)));
+  return { sure: sure.sort(byNew), amount: amount.sort(byNew), manual, wrong: wrong.sort(byNew), stray,
+    count: sure.length + amount.length + manual.length + wrong.length + stray.length, urgent: sure.length + amount.length + wrong.length + stray.length };
 }
 // 점검에서 고른 짝을 연결한다 — 장부(이미 입금완료)는 건드리지 않고, 입금만 그 청구에 붙여 처리완료로 바꾼다.
 // 저장하는 순간에도 그 입금이 아직 미처리일 때만 바꾼다.
@@ -11887,7 +11908,7 @@ function applyAuditLinks(pairs, { setBankDeposits }) {
     nameMap: { ...(((prev || {}).nameMap) || {}), ...mapAdd } }));
   return { bills: pairs.length, deps: linkOf.size };
 }
-function LedgerDepositAuditModal({ audit, onClose, onApply, onManual, onRematch, onAck }) {
+function LedgerDepositAuditModal({ audit, onClose, onApply, onManual, onRematch, onAck, onStrayPending, onStrayComplete }) {
   const W = (n) => Math.round(n || 0).toLocaleString();
   const [sel, setSel] = useState(() => new Set(audit.sure.map(p => p.bill.key)));
   const all = [...audit.sure, ...audit.amount];
@@ -11922,6 +11943,21 @@ function LedgerDepositAuditModal({ audit, onClose, onApply, onManual, onRematch,
       <button type="button" disabled={!picked.length} onClick={() => picked.length && onApply(picked)} style={{ ...hrBtn(true), opacity: picked.length ? 1 : 0.4, cursor: picked.length ? "pointer" : "not-allowed" }}>고른 {picked.length}건 연결하기</button>
     </>}>
       <div style={{ fontSize: 13, color: "var(--text2)", lineHeight: 1.55 }}>장부는 「입금완료」인데 입금내역에서는 아직 미처리인 건을 찾았습니다. 연결하면 <b style={{ color: "var(--text1)" }}>입금내역의 입금만 그 청구에 붙어 처리완료</b>가 되고, 장부와 미수금 금액은 바뀌지 않습니다.</div>
+      {audit.stray.length > 0 && <><div style={h}>입금은 처리완료인데 청구가 미입금이거나 없는 건 · {audit.stray.length}건</div><div style={sub}>입금내역에서는 그 청구로 받은 것으로 돼 있는데, 장부의 청구는 미입금이거나 지워졌습니다(저장이 한쪽만 됐거나 줄이 지워진 경우). 금액이 맞으면 청구를 입금완료로, 아니면 입금을 미처리로 되돌린 뒤 다시 맞춰 주세요.</div>
+        <div style={{ border: "1px solid var(--divider)", borderRadius: 12, overflow: "hidden" }}>{audit.stray.map((p, i) => (
+          <div key={p.key} style={{ padding: "9px 12px", borderTop: i ? "1px solid var(--divider)" : "none" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "baseline" }}>
+              <span style={{ fontSize: 13, fontWeight: 800, color: "var(--text1)", overflowWrap: "anywhere" }}>입금 {p.dep.date} · {p.dep.name}</span>
+              <span style={{ fontSize: 13.5, fontWeight: 800, color: "var(--text1)", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>{W(p.dep.amount)}원</span>
+            </div>
+            {p.months.map(m => <div key={`${m.ym}|${m.clientId}`} style={{ marginTop: 2, fontSize: 12, color: "var(--text2)" }}>→ {m.ym} {m.name || "(거래처 모름)"} 청구{m.state === "없음" ? " — 장부에 없음" : ` ${W(m.total)}원 — ${m.state}`}</div>)}
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginTop: 6 }}>
+              <span style={{ flex: 1, minWidth: 120, fontSize: 11.5, fontWeight: 700, color: "var(--negative-text)" }}>{p.canPending ? "장부와 입금내역이 서로 다릅니다" : "여러 달 묶음·부분 입금 연결이라 여기서 고칠 수 없습니다 — 입금내역에서 「되돌리기」 해 주세요"}</span>
+              {p.canPending && <button type="button" onClick={() => onStrayPending(p)} style={{ ...hrBtn(false), height: 34, padding: "0 12px", fontSize: 12.5 }}>입금을 미처리로</button>}
+              {p.canComplete && <button type="button" onClick={() => onStrayComplete(p)} style={{ ...hrBtn(true), height: 34, padding: "0 12px", fontSize: 12.5 }}>청구를 입금완료로</button>}
+            </div>
+          </div>
+        ))}</div></>}
       {audit.wrong.length > 0 && <><div style={h}>연결된 입금 합계가 청구액과 다른 건 · {audit.wrong.length}건</div><div style={sub}>입금내역에서 금액이 다른 입금을 붙여 「입금완료」가 된 청구입니다. 「다시 맞추기」를 누르면 붙어 있던 입금을 미처리로 되돌리고, 이 청구에 쓸 입금을 다시 고릅니다. 수수료 차이 등으로 이대로가 맞다면 「그대로 두기」.</div>
         <div style={{ border: "1px solid var(--divider)", borderRadius: 12, overflow: "hidden" }}>{audit.wrong.map((p, i) => (
           <div key={p.bill.key} style={{ padding: "9px 12px", borderTop: i ? "1px solid var(--divider)" : "none" }}>
@@ -11942,6 +11978,26 @@ function LedgerDepositAuditModal({ audit, onClose, onApply, onManual, onRematch,
       {audit.manual.length > 0 && <><div style={h}>직접 맞춰야 하는 건 · {audit.manual.length}건</div><div style={sub}>거래처 이름으로 들어온 미처리 입금은 있지만 금액이 청구액과 딱 맞지 않습니다(전표 단위로 나눠 낸 경우 등).</div>{list(audit.manual, false)}</>}
     </HrModal>
   );
+}
+// 청구 줄에 묶인 입금 상태 — { linked: 연결된 은행 입금, direct: 그 청구에 바로 붙은 것, multi: 여러 달 묶음 연결(여기서 못 푸는 것) }
+function ledgerRowTies(bankDeposits, ym, c) {
+  const linked = ledgerRowLinks(bankDeposits, ym, c.id);
+  const partIds = new Set((((c.settle || {}).parts) || []).map(p => p.entryId));
+  const viaSettle = linked.filter(x => x.link.entryId != null && partIds.has(x.link.entryId));
+  const direct = linked.filter(x => !viaSettle.includes(x));
+  return { linked, direct, multi: direct.filter(x => depLinkMonths(x.link).length > 1), any: linked.length > 0 || !!c.settle };
+}
+// 청구 줄을 「연결 없는 미입금」으로 되돌린다 — 금액을 고치거나 줄을 지우기 전에, 묶인 입금이 갈 곳을 잃지 않게.
+//  · 마감 기록(settle)이 있으면 기록대로 되돌림(쓴 입금은 미수금 원장 입금으로)  · 바로 붙은 입금은 미처리로
+// 여러 달 묶음 입금에 걸린 청구는 여기서 못 푼다 → { blocked: true } (아무것도 안 바꿈)
+function reopenLedgerRow({ ym, row }, bankDeposits, { setLedgers, setClientAR, setBankDeposits }) {
+  const t = ledgerRowTies(bankDeposits, ym, row);
+  if (t.multi.length) return { blocked: true, multi: t.multi };
+  if (row.settle) revertLedgerSettle({ name: (row.name || "").trim(), ym, row }, { setLedgers, setClientAR, setBankDeposits });
+  else if (row.status === "입금완료") setLedgers(prev => { const m = (prev || {})[ym]; if (!m) return prev; return { ...prev, [ym]: { ...m, clients: (m.clients || []).map(c => String(c.id) === String(row.id) ? { ...c, status: "미입금" } : c) } }; });
+  if (t.direct.length && setBankDeposits) { const ids = new Set(t.direct.map(x => x.id));
+    setBankDeposits(prev => ({ ...(prev || {}), items: (((prev || {}).items) || []).map(x => ids.has(x.id) ? { ...x, status: "pending", client: "", link: null } : x), nameMap: ((prev || {}).nameMap) || {} })); }
+  return { blocked: false, direct: t.direct.length, settle: !!row.settle };
 }
 // 장부 입금현황 단추(월별 장부 · 거래처별 미수금 공용). request(ym, 청구줄) 을 부르면 방향에 맞게 처리하고, modal 을 화면에 그려 두면 된다.
 function useLedgerPayToggle({ ledgers, setLedgers, clientAR, setClientAR, bankDeposits, setBankDeposits }) {
@@ -11969,10 +12025,7 @@ function useLedgerPayToggle({ ledgers, setLedgers, clientAR, setClientAR, bankDe
       if (direct.length) lines.push("", `· 이 청구에 연결된 입금 ${direct.length}건(${W(direct.reduce((a, x) => a + (Number(x.amount) || 0), 0))}원)도 입금내역에서 「미처리」로 되돌립니다`);
       lines.push("", "계속할까요?");
       if (!window.confirm(lines.join("\n"))) return;
-      if (c.settle) revertLedgerSettle({ name, ym, row: c }, { setLedgers, setClientAR, setBankDeposits });
-      else setStatus(ym, c.id, "미입금");
-      if (direct.length && setBankDeposits) { const ids = new Set(direct.map(x => x.id));
-        setBankDeposits(prev => ({ ...(prev || {}), items: (((prev || {}).items) || []).map(x => ids.has(x.id) ? { ...x, status: "pending", client: "", link: null } : x), nameMap: ((prev || {}).nameMap) || {} })); }
+      reopenLedgerRow({ ym, row: c }, bankDeposits, { setLedgers, setClientAR, setBankDeposits });
       showToast(`${ym} "${name}" 미입금으로 되돌렸습니다${direct.length ? ` · 입금 ${direct.length}건 미처리로` : ""}${c.settle ? " · 쓴 입금은 미수금 원장으로" : ""}`, "success");
       return;
     }
@@ -12011,7 +12064,10 @@ function useLedgerPayToggle({ ledgers, setLedgers, clientAR, setClientAR, bankDe
         showToast(`${pm.ym} "${name}" ${pm.link ? "입금 연결" : "입금완료"} — 입금 ${r.count}건 연결${r.plan.over > 0 ? ` · 남는 ${W(r.plan.over)}원은 선입금으로` : ""}${r.plan.short > 0 ? (mode === "writeoff" ? ` · 차액 ${W(r.plan.short)}원 수수료·할인` : ` · 잔액 ${W(r.plan.short)}원 미수금으로`) : ""}`, "success");
       }}/>
   ) : null;
-  return { request, modal, openLink, rematch };
+  // 금액 수정·줄 삭제·판매 현황 맞추기처럼, 입금이 묶인 청구를 건드리기 전에 쓰는 것
+  const ties = (ym, c) => ledgerRowTies(bankDeposits, ym, c);
+  const reopen = (ym, c) => reopenLedgerRow({ ym, row: c }, bankDeposits, { setLedgers, setClientAR, setBankDeposits });
+  return { request, modal, openLink, rematch, ties, reopen };
 }
 function LedgerPayMatchModal({ ym, row, linkOnly = false, ledgers, bankDeposits, clientAR, onClose, onApply, onPlain }) {
   const name = (row.name || "").trim(), total = ledgerRowTotal(row);
@@ -14040,6 +14096,13 @@ function LedgerTab({ ledgers, setLedgers, clientAR = {}, setClientAR, yearlyReve
     // 판매 현황 기준 — 판매 현황에 없는(또는 합계 0 이하인) 거래처 줄은 장부에서 뺀다 (이카운트에서 취소·삭제된 전표가 장부에 남지 않게)
     const live = salesClients.filter(sc => Math.round(sc.total) > 0);
     const removes = cur.filter(c => c.status !== "법인 거래" && !live.some(sc => payablesNameMatch(c.name, sc.name)));   // 「법인 거래」 줄은 판매 현황과 따로라 그대로
+    // 여러 달 묶음 입금에 걸린 줄은 빼지 않는다(여기서 풀 수 없어 입금이 갈 곳을 잃는다)
+    const stuck = removes.filter(c => payToggle.ties(selectedYM, c).multi.length);
+    stuck.forEach(c => removes.splice(removes.indexOf(c), 1));
+    const tiedRemoves = removes.filter(c => payToggle.ties(selectedYM, c).any);
+    // 입금완료인데 금액이 바뀌는 청구 — 「받은 돈 = 청구액」이 깨지므로 미입금으로 되돌리고 입금을 다시 맞추게 한다
+    const paidUpd = updates.map(u => ({ u, c: cur.find(c => c.id === u.id) })).filter(o => o.c && o.c.status === "입금완료");
+    const paidStuck = paidUpd.filter(o => payToggle.ties(selectedYM, o.c).multi.length);
     const risky = removes.filter(c => (c.status && c.status !== "미입금") || String(c.memo || "").trim() || (Array.isArray(c.ar) && c.ar.length));
     if (!adds.length && !updates.length && !removes.length) { showToast(`장부가 이미 판매 현황과 같아요 (${same.length}곳)`); return; }
     const lines = [`${selectedYM} 판매 현황 기준으로 장부 맞추기`, ""];
@@ -14047,13 +14110,22 @@ function LedgerTab({ ledgers, setLedgers, clientAR = {}, setClientAR, yearlyReve
     if (updates.length) lines.push(`금액 갱신 ${updates.length}곳: ${updates.slice(0, 5).map(u => `${u.name} ${u.before.toLocaleString()}→${u.total.toLocaleString()}`).join(", ")}${updates.length > 5 ? ` 외 ${updates.length - 5}곳` : ""}`);
     if (removes.length) lines.push(`판매 현황에 없어 빼기 ${removes.length}곳: ${removes.slice(0, 5).map(c => `${c.name} ${Math.round(parseFloat(c.total) || 0).toLocaleString()}원`).join(", ")}${removes.length > 5 ? ` 외 ${removes.length - 5}곳` : ""}`);
     if (risky.length) lines.push(`  ⚠️ 이 중 ${risky.length}곳은 입금 상태·메모가 있어요: ${risky.slice(0, 3).map(c => `${c.name}(${c.status || ""}${String(c.memo || "").trim() ? " · 메모" : ""})`).join(", ")}${risky.length > 3 ? " …" : ""}`);
+    if (paidUpd.length) lines.push(`  ⚠️ 금액이 바뀌는 곳 중 ${paidUpd.length}곳은 「입금완료」입니다 (${paidUpd.slice(0, 4).map(o => o.c.name).join(", ")}${paidUpd.length > 4 ? " …" : ""}) — 받은 돈과 청구액이 달라지므로 「미입금」으로 되돌리고, 연결된 입금은 미처리(부분 입금으로 닫은 것은 미수금 원장 입금)로 돌려놓습니다. 맞춘 뒤 입금을 다시 맞춰 주세요.${paidStuck.length ? ` 단, 여러 달 묶음 입금에 걸린 ${paidStuck.length}곳은 금액만 바꾸고 상태는 그대로 둡니다.` : ""}`);
+    if (tiedRemoves.length) lines.push(`  ⚠️ 빼는 곳 중 ${tiedRemoves.length}곳은 입금이 연결돼 있어요 (${tiedRemoves.slice(0, 4).map(c => c.name).join(", ")}${tiedRemoves.length > 4 ? " …" : ""}) — 연결된 입금은 「미처리」로 되돌립니다.`);
+    if (stuck.length) lines.push(`여러 달 묶음 입금에 걸려 빼지 않는 곳 ${stuck.length}곳: ${stuck.slice(0, 4).map(c => c.name).join(", ")} — 입금내역에서 그 입금을 먼저 되돌려 주세요`);
     if (same.length) lines.push(`그대로 ${same.length}곳`);
     if (skipped.length) lines.push(`판매 현황 합계 0 이하(반품 등) ${skipped.length}곳 — 장부에 넣지 않아요`);
     lines.push("", "남는 거래처의 상태·메모·미수금 내역은 그대로 둡니다. 잘못 뺐으면 위쪽 ↶ 되돌리기로 되돌릴 수 있어요. 진행할까요?");
     if (!window.confirm(lines.join("\n"))) return;
     const removeIds = new Set(removes.map(c => c.id));
-    updateMonth(cs => cs.filter(c => !removeIds.has(c.id)).map(c => { const u = updates.find(x => x.id === c.id); return u ? { ...c, supply: u.supply, tax: u.tax, total: u.total } : c; }).concat(adds));
-    showToast(`✅ 판매 현황 기준으로 맞췄어요 — ${adds.length}곳 추가 · ${updates.length}곳 갱신${removes.length ? ` · ${removes.length}곳 뺌` : ""}`, "success");
+    // 입금이 묶인 줄은 먼저 풀어 둔다 (입금 → 미처리 / 원장 입금, 청구 → 미입금)
+    tiedRemoves.forEach(c => payToggle.reopen(selectedYM, c));
+    const reopenIds = new Set();
+    paidUpd.forEach(o => { if (paidStuck.includes(o)) return; payToggle.reopen(selectedYM, o.c); reopenIds.add(o.c.id); });
+    updateMonth(cs => cs.filter(c => !removeIds.has(c.id)).map(c => { const u = updates.find(x => x.id === c.id); if (!u) return c;
+      if (!reopenIds.has(c.id)) return { ...c, supply: u.supply, tax: u.tax, total: u.total };
+      const { settle, linkAck, ...rest } = c; return { ...rest, supply: u.supply, tax: u.tax, total: u.total, status: "미입금" }; }).concat(adds));
+    showToast(`✅ 판매 현황 기준으로 맞췄어요 — ${adds.length}곳 추가 · ${updates.length}곳 갱신${removes.length ? ` · ${removes.length}곳 뺌` : ""}${reopenIds.size ? ` · 금액이 바뀐 입금완료 ${reopenIds.size}곳은 미입금으로 되돌림(입금 다시 맞추기)` : ""}`, reopenIds.size ? "info" : "success");
   };
   const monthData = ledgers[selectedYM] || { clients: [] };
   const monthClients = monthData.clients || [];
@@ -14118,26 +14190,64 @@ function LedgerTab({ ledgers, setLedgers, clientAR = {}, setClientAR, yearlyReve
     const supply = parseFloat(editDraft.supply) || 0;
     const tax = parseFloat(editDraft.tax) || 0;
     const total = parseFloat(editDraft.total) || (supply + tax);
-    updateMonth(cs => cs.map(c => c.id === editId ? { ...editDraft, supply, tax, total } : c));
+    const orig = monthClients.find(c => c.id === editId);
+    const paySt = (v) => v === "미입금" || v === "입금완료";
+    const flip = !!orig && orig.status !== editDraft.status && paySt(orig.status) && paySt(editDraft.status);
+    const amtChanged = !!orig && ledgerRowTotal(orig) !== Math.round(total);
+    const tie = orig ? payToggle.ties(selectedYM, orig) : { any: false, direct: [], multi: [] };
+    // 입금이 묶인 청구의 금액을 바꾸면 「받은 돈 = 청구액」이 깨진다 → 묶인 입금을 풀고 미입금으로 되돌린 뒤 금액을 고친다
+    if (orig && amtChanged && tie.any) {
+      if (tie.multi.length) { window.alert("이 청구는 여러 달을 한 번에 받은 입금에 묶여 있어 금액을 바로 고칠 수 없습니다.\n\n입금내역에서 그 입금을 「되돌리기」 한 뒤 고쳐 주세요."); return; }
+      if (!window.confirm(`[${selectedYM}] "${orig.name}" 은 입금이 연결된 청구입니다.\n\n금액을 ${ledgerRowTotal(orig).toLocaleString()}원 → ${Math.round(total).toLocaleString()}원으로 바꾸면 받은 돈과 청구액이 달라집니다.\n\n· 청구를 「미입금」으로 되돌립니다\n· 연결된 입금은 ${orig.settle ? "미수금 원장의 입금 기록으로 돌려놓습니다" : "입금내역에서 「미처리」로 되돌립니다"}\n· 금액을 고친 뒤 입금현황 단추로 입금을 다시 맞춰 주세요\n\n계속할까요?`)) return;
+      payToggle.reopen(selectedYM, orig);
+      // 부분 입금으로 닫을 때 메모 끝에 붙었던 글은 같이 떼어 낸다
+      const note = (orig.settle && orig.settle.note) || "";
+      const memoKeep = note ? String(editDraft.memo || "").split(" · " + note).join("").split(note).join("").trim() : (editDraft.memo || "");
+      updateMonth(cs => cs.map(c => { if (c.id !== editId) return c; const { settle, linkAck, ...rest } = c; return { ...rest, name: editDraft.name, memo: memoKeep, supply, tax, total, status: "미입금" }; }));
+      cancelEdit();
+      showToast(`${selectedYM} "${orig.name}" 금액을 고치고 미입금으로 되돌렸습니다 — 입금을 다시 맞춰 주세요`, "info");
+      return;
+    }
+    // 입금현황(미입금↔입금완료)은 여기서 바로 바꾸지 않는다 — 나머지만 저장하고, 입금 맞추기(입금현황 단추와 같은 길)로 넘긴다
+    const next = { ...editDraft, supply, tax, total, ...(flip ? { status: orig.status } : {}) };
+    updateMonth(cs => cs.map(c => c.id === editId ? next : c));
     cancelEdit();
+    if (flip) payToggle.request(selectedYM, next);
+  };
+  // 줄을 지우기 전에 — 묶인 입금이 갈 곳을 잃지 않게 먼저 푼다. 여러 달 묶음 입금에 걸린 줄은 지우지 않는다.
+  const untieBeforeDelete = (rows) => {
+    const tied = rows.map(c => ({ c, t: payToggle.ties(selectedYM, c) })).filter(o => o.t.any);
+    const blocked = tied.filter(o => o.t.multi.length).map(o => o.c);
+    return { tied: tied.filter(o => !o.t.multi.length).map(o => o.c), blocked,
+      note: tied.length ? `\n\n이 중 ${tied.length}곳은 입금이 연결된 청구입니다 — 연결된 입금은 「미처리」(부분 입금으로 닫은 것은 미수금 원장 입금)로 되돌립니다.${blocked.length ? `\n여러 달 묶음 입금에 걸린 ${blocked.length}곳(${blocked.slice(0, 3).map(c => c.name).join(", ")})은 지우지 않습니다 — 입금내역에서 먼저 되돌려 주세요.` : ""}` : "" };
   };
   const deleteOne = (id) => {
-    if (!window.confirm("이 거래처를 삭제할까요?")) return;
+    const row = monthClients.find(c => c.id === id); if (!row) return;
+    const u = untieBeforeDelete([row]);
+    if (u.blocked.length) { window.alert("이 청구는 여러 달을 한 번에 받은 입금에 묶여 있어 지울 수 없습니다.\n\n입금내역에서 그 입금을 「되돌리기」 한 뒤 지워 주세요."); return; }
+    if (!window.confirm("이 거래처를 삭제할까요?" + u.note)) return;
+    u.tied.forEach(c => payToggle.reopen(selectedYM, c));
     updateMonth(cs => cs.filter(c => c.id !== id));
   };
   const toggleSelect = (id) => setSelectedIds(prev => { const n = new Set(prev); if (n.has(id)) n.delete(id); else n.add(id); return n; });
   const clearSelection = () => setSelectedIds(new Set());
   const deleteSelected = () => {
     if (selectedIds.size === 0) return;
-    if (!window.confirm(`선택한 ${selectedIds.size}곳 삭제?`)) return;
-    updateMonth(cs => cs.filter(c => !selectedIds.has(c.id)));
+    const u = untieBeforeDelete(monthClients.filter(c => selectedIds.has(c.id)));
+    if (!window.confirm(`선택한 ${selectedIds.size}곳 삭제?` + u.note)) return;
+    const keep = new Set(u.blocked.map(c => c.id));
+    u.tied.forEach(c => payToggle.reopen(selectedYM, c));
+    updateMonth(cs => cs.filter(c => !selectedIds.has(c.id) || keep.has(c.id)));
     clearSelection();
   };
   const deleteAllInMonth = () => {
     if (monthClients.length === 0) return;
-    if (!window.confirm(`${selectedYM} 전체 ${monthClients.length}곳 삭제?\n복구 불가`)) return;
+    const u = untieBeforeDelete(monthClients);
+    if (!window.confirm(`${selectedYM} 전체 ${monthClients.length}곳 삭제?\n복구 불가` + u.note)) return;
     if (!window.confirm("⚠️ 한 번 더 확인합니다")) return;
-    updateMonth([]);
+    const keep = new Set(u.blocked.map(c => c.id));
+    u.tied.forEach(c => payToggle.reopen(selectedYM, c));
+    updateMonth(cs => cs.filter(c => keep.has(c.id)));
     clearSelection();
   };
 
@@ -14528,6 +14638,8 @@ function LedgerTab({ ledgers, setLedgers, clientAR = {}, setClientAR, yearlyReve
         <LedgerDepositAuditModal audit={depAudit} onClose={() => setAuditOpen(false)}
           onManual={(bill) => { setAuditOpen(false); payToggle.openLink(bill.ym, bill.id); }}
           onRematch={(bill) => { setAuditOpen(false); payToggle.rematch(bill.ym, bill.id); }}
+          onStrayPending={(p) => { setBankDeposits(prev => ({ ...(prev || {}), items: (((prev || {}).items) || []).map(x => x.id === p.dep.id && x.status === "done" ? { ...x, status: "pending", client: "", link: null } : x), nameMap: ((prev || {}).nameMap) || {} })); showToast(`${p.dep.date} ${p.dep.name} 입금을 미처리로 되돌렸습니다`, "success"); }}
+          onStrayComplete={(p) => { const m = p.months[0]; setLedgers(prev => { const mo = (prev || {})[m.ym]; if (!mo) return prev; return { ...prev, [m.ym]: { ...mo, clients: (mo.clients || []).map(c => String(c.id) === String(m.clientId) && c.status === "미입금" ? { ...c, status: "입금완료" } : c) } }; }); showToast(`${m.ym} "${m.name}" 청구를 입금완료로 맞췄습니다`, "success"); }}
           onAck={(p) => setLedgers(prev => { const m = (prev || {})[p.bill.ym]; if (!m) return prev; return { ...prev, [p.bill.ym]: { ...m, clients: (m.clients || []).map(c => String(c.id) === String(p.bill.id) ? { ...c, linkAck: p.sum } : c) } }; })}
           onApply={(pairs) => { const r = applyAuditLinks(pairs, { setBankDeposits }); setAuditOpen(false); showToast(`청구 ${r.bills}건에 입금 ${r.deps}건을 연결했습니다 — 입금내역에서도 처리완료로 바뀌었어요`, "success"); }}/>
       )}
@@ -26763,6 +26875,7 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
   const dirtySections = useRef(new Set()); // 마지막 동기화 이후 로컬에서 바뀐 섹션 key 집합 (이것만 푸시)
   const prevSnapshot = useRef(null); // 직전 렌더의 섹션별 값(참조) — 무엇이 바뀌었는지 참조 비교로 판별
   const latestSnapshot = useRef(null); // 항상 "가장 최신"의 섹션별 값 — 저장 페이로드는 반드시 이걸로 만든다
+  const moneyHold = useRef({ n: 0, at: 0, told: false });   // 돈 묶음 저장 보류 — 다시 시도 횟수
   const mergeBase = useRef({});        // 충돌 자동 병합 기준 — 입금내역·미수금 원장을 이 기기가 마지막으로 서버와 맞춘 값
   const savingRef = useRef(false);     // 클라우드 저장 in-flight 여부 (동시 저장 경합 방지)
   const resaveRef = useRef(false);     // 저장 중에 또 바뀜 → 저장 끝나면 한 번 더 돌린다
@@ -26972,9 +27085,20 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
             if (g && g.ok) { partial[sec] = g.value; mergedSecs.push(sec); setSyncBase(sec, d[sec] === undefined ? null : d[sec]); }
             else if (d[sec] !== undefined) partial[sec] = d[sec];
           });
+          const moneyLost = stale.filter(sec => MONEY_SECTIONS.includes(sec) && !mergedSecs.includes(sec));
+          const moneyAlso = [];
+          if (moneyLost.length) {
+            MONEY_SECTIONS.forEach(sec => {
+              if (!dirtySections.current.has(sec) || moneyLost.includes(sec)) return;
+              if (d[sec] !== undefined) partial[sec] = d[sec];
+              const i = mergedSecs.indexOf(sec); if (i >= 0) mergedSecs.splice(i, 1);
+              moneyAlso.push(sec);
+            });
+            setTimeout(() => window.alert("⚠️ 장부·입금 처리 일부가 저장되지 못했습니다\n\n이 기기에서 한 장부·입금내역·미수금 변경이 다른 기기의 저장과 겹쳤는데, 안전하게 합칠 수 없었습니다.\n한쪽만 저장되면 장부와 입금내역이 어긋나므로, 이 기기의 해당 변경을 모두 취소하고 서버 자료로 맞췄습니다.\n\n마지막으로 처리한 입금·청구가 그대로인지 확인하고, 빠진 것은 다시 처리해 주세요."), 1500);
+          }
           partial._revs = d._revs;
           applyCloudData(partial);
-          const dropped = stale.filter(sec => !mergedSecs.includes(sec));
+          const dropped = [...stale.filter(sec => !mergedSecs.includes(sec)), ...moneyAlso.filter(sec => !stale.includes(sec))];
           dropped.forEach(sec => { dirtySections.current.delete(sec); clearSyncBase(sec); });   // 합친 섹션은 「아직 안 올린 것」으로 남겨 곧 올린다
           if (dirtySections.current.size === 0) clearDirtyPersist(); else markDirtyPersist();
           const nm = (list) => `${list.slice(0, 4).map(x => SECTION_LABELS[x] || x).join(", ")}${list.length > 4 ? " 외" : ""}`;
@@ -27190,13 +27314,15 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
     // 입금내역·미수금 원장 충돌은 버리지 않고 합친다 (기준값이 있을 때만 — 없으면 예전처럼 충돌 표시)
     const mergedVals = {};
     for (const s of MERGE_SECTIONS) {
-      if (!conflicts.includes(s) || !mergeBase.current[s] || !serverRevs || serverRevs[s] == null) continue;
+      // 기준값 — 이 화면이 서버와 마지막으로 맞춘 값. 끊긴 채 앱을 열어 그 값이 메모리에 없으면, 처음 고치기 직전에 기기에 남겨 둔 값을 쓴다
+      const baseV = mergeBase.current[s] || ((getSyncBase(s) || {}).v) || null;
+      if (!conflicts.includes(s) || !baseV || !serverRevs || serverRevs[s] == null) continue;
       try {
         const r = await fetch(`${FB_URL}/section/${s}`, { cache: "no-store" });
         if (!r.ok) continue;
         const raw = await r.json();
         const theirs = raw ? (s === "planner" ? plannerNormalize(fbUnescapeKeys(raw)) : fbUnescapeKeys(raw)) : (s === "bankDeposits" ? { items: [] } : {});
-        mergedVals[s] = mergeSection3(s, mergeBase.current[s], cur[s], theirs);
+        mergedVals[s] = mergeSection3(s, baseV, cur[s], theirs);
         conflicts.splice(conflicts.indexOf(s), 1);
         pushable.push(s);
       } catch { /* 못 받으면 예전처럼 충돌로 둔다 */ }
@@ -27233,9 +27359,29 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
       if (ok) pushable.push(s); else conflicts.push(s);
     }
 
+    // 돈 묶음 중 하나라도 못 합쳐 막혔으면, 같은 묶음의 나머지도 이번엔 올리지 않는다 (한쪽만 저장되는 것 방지)
+    const moneyStuck = conflicts.filter(s => MONEY_SECTIONS.includes(s));
+    if (moneyStuck.length) {
+      for (const s of MONEY_SECTIONS) {
+        const i = pushable.indexOf(s); if (i < 0) continue;
+        pushable.splice(i, 1); conflicts.push(s); delete mergedVals[s];
+        const gi = mergedGeneric.indexOf(s); if (gi >= 0) mergedGeneric.splice(gi, 1);
+      }
+    }
+    // 막힌 돈 묶음은 버리지 않는다 — 「아직 안 올린 것」으로 남겨 두고 잠시 뒤 다시 시도한다 (서버를 잠깐 못 읽은 경우가 대부분).
+    // 끝내 못 올린 채 앱을 닫아도, 다음에 열 때 기기에 남긴 기준값으로 다시 합친다.
+    const holdMoney = () => {
+      markDirtyPersist();
+      const st = moneyHold.current; const now = Date.now();
+      if (now - st.at > 120000) { st.n = 0; st.told = false; }
+      st.at = now; st.n++;
+      if (!st.told) { st.told = true; showToast("장부·입금 처리 저장이 다른 기기의 저장과 겹쳐 잠시 보류됐습니다 — 한쪽만 저장되지 않게 함께 다시 시도합니다", "info"); }
+      if (st.n <= 6) { if (syncTimer.current) clearTimeout(syncTimer.current); syncTimer.current = setTimeout(() => { syncTimer.current = null; runSave(0); }, Math.min(60000, 3000 * Math.pow(2, st.n - 1))); }
+    };
     if (pushable.length === 0) {
       // 올릴 게 없음 → 푸시 보류, 충돌 표시 (사용자가 새로고침으로 서버 것을 받게).
       // frw_dirty=false 로 두어 새로고침 시 서버 최신본을 정상 적용(=상대 버전 채택)하게 함.
+      if (moneyStuck.length) { holdMoney(); setSyncStatus("conflict"); return; }
       clearDirtyPersist();
       setSyncStatus("conflict");
       return;
@@ -27271,6 +27417,9 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
       for (const s of mergedGeneric) { const keep = skipPush.current; applyCloudData({ [s]: mergedVals[s] }); skipPush.current = keep; }
       if (Object.keys(mergedVals).length) showToast(`${Object.keys(mergedVals).map(s => SECTION_LABELS[s] || s).join("·")} — 다른 기기에서 바뀐 내용과 이 기기 변경을 합쳐 저장했습니다`, "success");
       cloudBackupDaily(cur); // 백업은 항상 전체 로컬 스냅샷으로 (부분 페이로드 아님)
+      if (!moneyStuck.length) { moneyHold.current.n = 0; moneyHold.current.told = false; }
+      // 돈 묶음이 보류 중이면 300ms 마다 되풀이하지 않고, 정해 둔 간격으로 다시 시도한다
+      if (moneyStuck.length && !resaveRef.current && [...dirtySections.current].every(k => conflicts.includes(k))) { holdMoney(); setSyncStatus("conflict"); return; }
       // 저장하는 사이 또 입력이 들어왔으면 바로 한 번 더 (짧게 묶어서).
       if (dirtySections.current.size > 0 || resaveRef.current) {
         resaveRef.current = false;
