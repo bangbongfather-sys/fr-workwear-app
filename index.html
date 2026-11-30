@@ -11732,6 +11732,8 @@ function ledgerPayPreselect(cands, total) {
   if (left > 0 && hit.length === 1) sel.add(hit[0].key);
   return sel;
 }
+// 입금내역의 입금 한 줄 → 입금 맞추기 계산에 넣는 모양
+const depAsPayCand = (x) => ({ key: `bank:${x.id}`, kind: "bank", id: x.id, date: x.date || "", time: x.time || "", name: x.name || "", amount: Math.round(Number(x.amount) || 0), biz: depBizOf(x), matched: true, exact: false });
 // 이 청구에 연결돼 처리완료된 은행 입금들
 const ledgerRowLinks = (bankDeposits, ym, id) => ((bankDeposits && bankDeposits.items) || []).filter(x => x && x.status === "done" && depLinkMonths(x.link).some(m => m.ym === ym && m.clientId === String(id)));
 // 고른 입금으로 청구를 닫는다. sel 은 ledgerPayCandidates 의 항목(날짜순). 계획에서 쓰지 않는 입금(take 0)은 건드리지 않는다.
@@ -11801,6 +11803,146 @@ function revertLedgerSettle({ name, ym, row }, { setLedgers, setClientAR, setBan
       return { ...rest, status: "미입금", memo }; }) } };
   });
 }
+// ── 장부·입금내역 맞춤 점검 ──
+// 장부에서만 「입금완료」로 바꾸고 입금내역은 처리하지 않은 건을 한꺼번에 찾는다.
+// 대상 청구: 입금완료인데 ① 연결된 은행 입금이 없고 ② 부분 입금 마감 기록도 없는 것.
+// 대상 입금: 미처리. 청구 달 1일 ~ 그 달 말 뒤 120일 사이에 들어온 것만 그 청구의 후보로 본다.
+//  sure   — 입금자 이름이 그 거래처로 읽히고, 그 입금들 중 합이 청구액과 1원까지 같은 조합이 딱 하나
+//  amount — 이름은 다르지만(개인 이름 등) 금액이 같은 청구·입금이 서로 하나뿐 → 사람이 확인하고 고른다
+//  manual — 이름은 맞는데 금액이 안 맞아(전표 단위 입금 등) 직접 맞춰야 하는 청구
+// 조금이라도 겹치거나 애매하면(한 입금이 두 청구에 맞음 등) 자동 추천에서 빼고 manual 로 돌린다.
+function ledgerDepositAudit(ledgers, bankDeposits) {
+  const items = ((bankDeposits && bankDeposits.items) || []).filter(Boolean);
+  const nameMap = (bankDeposits && bankDeposits.nameMap) || {};
+  const linked = new Set();
+  items.forEach(x => { if (x.status === "done") depLinkMonths(x.link).forEach(m => linked.add(`${m.ym}|${m.clientId}`)); });
+  // 청구별로 직접 연결된 입금(한 달짜리 연결만) — 합계가 청구액과 다르면 잘못 닫힌 청구다
+  const direct = new Map(), multi = new Set();
+  items.forEach(x => { if (x.status !== "done" || !x.link || x.link.kind !== "ledger") return; const ms = depLinkMonths(x.link);
+    if (ms.length > 1 || x.link.entryId != null) { ms.forEach(m => multi.add(`${m.ym}|${m.clientId}`)); return; }
+    const k = `${ms[0].ym}|${ms[0].clientId}`; if (!direct.has(k)) direct.set(k, []); direct.get(k).push(x); });
+  const bills = [], names = new Set(), wrong = [];
+  Object.keys(ledgers || {}).sort().forEach(ym => ((((ledgers || {})[ym]) || {}).clients || []).forEach(c => {
+    const name = (c.name || "").trim(); if (!name) return; names.add(name);
+    const total = ledgerRowTotal(c);
+    const dk = `${ym}|${c.id}`;
+    if (c.status === "입금완료" && total > 0 && !c.settle && !/부분 입금/.test(c.memo || "") && direct.has(dk) && !multi.has(dk)) {
+      const ds = direct.get(dk), sum = ds.reduce((a, x) => a + Math.round(Number(x.amount) || 0), 0);
+      if (sum !== total && Number(c.linkAck) !== sum) wrong.push({ bill: { key: dk, ym, id: c.id, name, total }, sum, diff: sum - total,
+        deps: ds.map(x => ({ id: x.id, date: x.date || "", name: x.name || "", amount: Math.round(Number(x.amount) || 0), biz: depBizOf(x) })).sort((a, b) => String(a.date).localeCompare(String(b.date))) });
+    }
+    if (c.status !== "입금완료" || !(total > 0) || c.settle || /부분 입금/.test(c.memo || "") || linked.has(`${ym}|${c.id}`)) return;
+    const [y, mo] = ym.split("-").map(Number); if (!y || !mo) return;
+    const to = new Date(Date.UTC(y, mo, 0) + 120 * 864e5).toISOString().slice(0, 10);
+    bills.push({ key: `${ym}|${c.id}`, ym, id: c.id, name, total, from: `${ym}-01`, to });
+  }));
+  const nameList = [...names];
+  const pend = items.filter(x => x.status === "pending" && Math.round(Number(x.amount) || 0) > 0 && x.date).map(x => {
+    const saved = nameMap[payablesNameNorm(x.name)];
+    return { id: x.id, date: x.date, time: x.time || "", name: x.name || "", amount: Math.round(Number(x.amount) || 0), biz: depBizOf(x), saved: saved || "", known: saved ? [saved] : nameList.filter(n => payablesNameMatch(n, x.name)) };
+  }).sort((a, b) => String(a.date).localeCompare(String(b.date)) || String(a.time).localeCompare(String(b.time)) || String(a.id).localeCompare(String(b.id)));
+  const inWin = (d, b) => d.date >= b.from && d.date <= b.to;
+  const mine = (d, b) => d.known.includes(b.name);
+  // ① 이름이 맞는 입금들로 합이 딱 맞는 조합 찾기 (조합이 둘 이상이면 애매 → 추천 안 함)
+  const prop = [];
+  bills.forEach(b => {
+    const cs = pend.filter(d => mine(d, b) && inWin(d, b) && d.amount <= b.total);
+    if (!cs.length || cs.length > 16) return;
+    let found = null, count = 0;
+    const walk = (i, left, acc) => { if (count > 1) return; if (left === 0) { count++; found = acc.slice(); return; } if (i >= cs.length || left < 0) return; acc.push(cs[i]); walk(i + 1, left - cs[i].amount, acc); acc.pop(); walk(i + 1, left, acc); };
+    walk(0, b.total, []);
+    if (count === 1 && found.length) prop.push({ bill: b, deps: found });
+  });
+  const useCnt = new Map(); prop.forEach(p => p.deps.forEach(d => useCnt.set(d.id, (useCnt.get(d.id) || 0) + 1)));
+  const sure = prop.filter(p => p.deps.every(d => useCnt.get(d.id) === 1));
+  const usedDep = new Set(), usedBill = new Set();
+  sure.forEach(p => { usedBill.add(p.bill.key); p.deps.forEach(d => usedDep.add(d.id)); });
+  // ② 이름을 모르는 입금 — 금액이 같은 청구·입금이 서로 하나뿐일 때만
+  const restBills = bills.filter(b => !usedBill.has(b.key));
+  const strangers = pend.filter(d => !usedDep.has(d.id) && d.known.length === 0);
+  const amount = [];
+  strangers.forEach(d => {
+    const bs = restBills.filter(b => b.total === d.amount && inWin(d, b));
+    if (bs.length !== 1) return;
+    const b = bs[0];
+    if (strangers.filter(o => o.amount === b.total && inWin(o, b)).length !== 1) return;
+    if (pend.some(o => !usedDep.has(o.id) && mine(o, b) && inWin(o, b))) return;       // 그 거래처 이름으로 들어온 미처리 입금이 따로 있으면 직접 보게 한다
+    amount.push({ bill: b, deps: [d] });
+  });
+  amount.forEach(p => { usedBill.add(p.bill.key); p.deps.forEach(d => usedDep.add(d.id)); });
+  // ③ 이름은 맞는데 자동으로 못 맞춘 청구 — 직접 맞추기
+  const byNew = (a, b) => b.bill.ym.localeCompare(a.bill.ym) || b.bill.total - a.bill.total;
+  const manual = bills.filter(b => !usedBill.has(b.key)).map(b => ({ bill: b, deps: pend.filter(d => !usedDep.has(d.id) && mine(d, b) && inWin(d, b)) })).filter(p => p.deps.length).sort(byNew);
+  return { sure: sure.sort(byNew), amount: amount.sort(byNew), manual, wrong: wrong.sort(byNew),
+    count: sure.length + amount.length + manual.length + wrong.length, urgent: sure.length + amount.length + wrong.length };
+}
+// 점검에서 고른 짝을 연결한다 — 장부(이미 입금완료)는 건드리지 않고, 입금만 그 청구에 붙여 처리완료로 바꾼다.
+// 저장하는 순간에도 그 입금이 아직 미처리일 때만 바꾼다.
+function applyAuditLinks(pairs, { setBankDeposits }) {
+  const now = Date.now();
+  const linkOf = new Map(), mapAdd = {};
+  pairs.forEach(p => p.deps.forEach(d => { linkOf.set(d.id, { client: p.bill.name, link: { kind: "ledger", ym: p.bill.ym, clientId: String(p.bill.id) } }); const k = payablesNameNorm(d.name); if (k) mapAdd[k] = p.bill.name; }));
+  setBankDeposits(prev => ({ ...(prev || {}),
+    items: (((prev || {}).items) || []).map(x => linkOf.has(x.id) && x.status === "pending" ? { ...x, status: "done", client: linkOf.get(x.id).client, link: linkOf.get(x.id).link, doneAt: now } : x),
+    nameMap: { ...(((prev || {}).nameMap) || {}), ...mapAdd } }));
+  return { bills: pairs.length, deps: linkOf.size };
+}
+function LedgerDepositAuditModal({ audit, onClose, onApply, onManual, onRematch, onAck }) {
+  const W = (n) => Math.round(n || 0).toLocaleString();
+  const [sel, setSel] = useState(() => new Set(audit.sure.map(p => p.bill.key)));
+  const all = [...audit.sure, ...audit.amount];
+  const picked = all.filter(p => sel.has(p.bill.key));
+  const toggle = (k) => setSel(prev => { const n = new Set(prev); if (n.has(k)) n.delete(k); else n.add(k); return n; });
+  const h = { fontSize: 13, fontWeight: 800, color: "var(--text1)", margin: "16px 0 4px" }, sub = { fontSize: 11.5, color: "var(--text3)", lineHeight: 1.5, marginBottom: 6 };
+  // 고를 수 있는 줄만 label 로 감싼다 — 단추가 든 줄을 label 로 감싸면 화면 읽기 프로그램이 단추 이름을 줄 전체로 읽는다
+  const pairRow = (p, i, canPick, Row = canPick ? "label" : "div") => (
+    <Row key={p.bill.key} style={{ display: "flex", alignItems: "flex-start", gap: 10, padding: "9px 12px", borderTop: i ? "1px solid var(--divider)" : "none", cursor: canPick ? "pointer" : "default", background: canPick && sel.has(p.bill.key) ? "var(--positive-bg, rgba(0,180,147,0.08))" : "transparent" }}>
+      {canPick && <input type="checkbox" checked={sel.has(p.bill.key)} onChange={() => toggle(p.bill.key)} aria-label={`${p.bill.ym} ${p.bill.name} ${W(p.bill.total)}원`} style={{ width: 18, height: 18, minHeight: 18, marginTop: 2, flexShrink: 0 }}/>}
+      <span style={{ flex: 1, minWidth: 0 }}>
+        <span style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "baseline" }}>
+          <span style={{ fontSize: 13, fontWeight: 800, color: "var(--text1)", overflowWrap: "anywhere" }}>{p.bill.name} <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text3)" }}>{p.bill.ym} 청구</span></span>
+          <span style={{ fontSize: 13.5, fontWeight: 800, color: "var(--text1)", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>{W(p.bill.total)}원</span>
+        </span>
+        {p.deps.map(d => (
+          <span key={d.id} style={{ display: "flex", justifyContent: "space-between", gap: 8, marginTop: 2, fontSize: 12, color: "var(--text2)" }}>
+            <span style={{ overflowWrap: "anywhere" }}>← 입금 {d.date} · {d.name}{d.biz && d.biz !== DEP_BIZ_DEFAULT ? ` · ${depBizLabel(d.biz)}` : ""}</span>
+            <span style={{ fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>{W(d.amount)}원</span>
+          </span>
+        ))}
+        {!canPick && <span style={{ display: "block", marginTop: 4, fontSize: 11.5, color: "var(--warning-text)", fontWeight: 700 }}>미처리 입금 합계 {W(p.deps.reduce((a, d) => a + d.amount, 0))}원 — 청구액과 달라 직접 골라야 합니다</span>}
+      </span>
+      {!canPick && <button type="button" onClick={() => onManual(p.bill)} style={{ ...hrBtn(false), height: 34, padding: "0 12px", fontSize: 12.5 }}>입금 맞추기</button>}
+    </Row>
+  );
+  const list = (rows, canPick) => <div style={{ border: "1px solid var(--divider)", borderRadius: 12, overflow: "hidden" }}>{rows.map((p, i) => pairRow(p, i, canPick))}</div>;
+  return (
+    <HrModal title="장부·입금내역 맞춤 점검" onClose={onClose} footer={<>
+      <span style={{ flex: 1, fontSize: 12, color: "var(--text3)" }}>고른 {picked.length}건 · 입금 {picked.reduce((a, p) => a + p.deps.length, 0)}건</span>
+      <button type="button" onClick={onClose} style={hrBtn(false)}>닫기</button>
+      <button type="button" disabled={!picked.length} onClick={() => picked.length && onApply(picked)} style={{ ...hrBtn(true), opacity: picked.length ? 1 : 0.4, cursor: picked.length ? "pointer" : "not-allowed" }}>고른 {picked.length}건 연결하기</button>
+    </>}>
+      <div style={{ fontSize: 13, color: "var(--text2)", lineHeight: 1.55 }}>장부는 「입금완료」인데 입금내역에서는 아직 미처리인 건을 찾았습니다. 연결하면 <b style={{ color: "var(--text1)" }}>입금내역의 입금만 그 청구에 붙어 처리완료</b>가 되고, 장부와 미수금 금액은 바뀌지 않습니다.</div>
+      {audit.wrong.length > 0 && <><div style={h}>연결된 입금 합계가 청구액과 다른 건 · {audit.wrong.length}건</div><div style={sub}>입금내역에서 금액이 다른 입금을 붙여 「입금완료」가 된 청구입니다. 「다시 맞추기」를 누르면 붙어 있던 입금을 미처리로 되돌리고, 이 청구에 쓸 입금을 다시 고릅니다. 수수료 차이 등으로 이대로가 맞다면 「그대로 두기」.</div>
+        <div style={{ border: "1px solid var(--divider)", borderRadius: 12, overflow: "hidden" }}>{audit.wrong.map((p, i) => (
+          <div key={p.bill.key} style={{ padding: "9px 12px", borderTop: i ? "1px solid var(--divider)" : "none" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "baseline" }}>
+              <span style={{ fontSize: 13, fontWeight: 800, color: "var(--text1)", overflowWrap: "anywhere" }}>{p.bill.name} <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text3)" }}>{p.bill.ym} 청구</span></span>
+              <span style={{ fontSize: 13.5, fontWeight: 800, color: "var(--text1)", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>{W(p.bill.total)}원</span>
+            </div>
+            {p.deps.map(d => <div key={d.id} style={{ display: "flex", justifyContent: "space-between", gap: 8, marginTop: 2, fontSize: 12, color: "var(--text2)" }}><span style={{ overflowWrap: "anywhere" }}>← 연결된 입금 {d.date} · {d.name}</span><span style={{ fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>{W(d.amount)}원</span></div>)}
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginTop: 6 }}>
+              <span style={{ flex: 1, minWidth: 150, fontSize: 11.5, fontWeight: 700, color: "var(--negative-text)" }}>연결된 입금 {W(p.sum)}원 — 청구보다 {W(Math.abs(p.diff))}원 {p.diff < 0 ? "적습니다" : "많습니다"}</span>
+              <button type="button" onClick={() => onAck(p)} style={{ ...hrBtn(false), height: 34, padding: "0 12px", fontSize: 12.5 }}>그대로 두기</button>
+              <button type="button" onClick={() => onRematch(p.bill)} style={{ ...hrBtn(true), height: 34, padding: "0 12px", fontSize: 12.5 }}>다시 맞추기</button>
+            </div>
+          </div>
+        ))}</div></>}
+      {audit.sure.length > 0 && <><div style={h}>이름과 금액이 모두 맞는 건 · {audit.sure.length}건</div><div style={sub}>입금자 이름이 그 거래처로 읽히고, 금액(여러 입금이면 합계)이 청구액과 1원까지 같습니다. 미리 골라 두었습니다.</div>{list(audit.sure, true)}</>}
+      {audit.amount.length > 0 && <><div style={h}>금액만 맞는 건 · {audit.amount.length}건 — 확인이 필요합니다</div><div style={sub}>입금자 이름이 거래처 이름과 다릅니다(대표자 개인 이름 등). 같은 금액의 청구와 입금이 서로 하나뿐인 것만 모았습니다. 맞는 것만 골라 주세요 — 연결하면 그 입금자 이름을 그 거래처로 기억합니다.</div>{list(audit.amount, true)}</>}
+      {audit.manual.length > 0 && <><div style={h}>직접 맞춰야 하는 건 · {audit.manual.length}건</div><div style={sub}>거래처 이름으로 들어온 미처리 입금은 있지만 금액이 청구액과 딱 맞지 않습니다(전표 단위로 나눠 낸 경우 등).</div>{list(audit.manual, false)}</>}
+    </HrModal>
+  );
+}
 // 장부 입금현황 단추(월별 장부 · 거래처별 미수금 공용). request(ym, 청구줄) 을 부르면 방향에 맞게 처리하고, modal 을 화면에 그려 두면 된다.
 function useLedgerPayToggle({ ledgers, setLedgers, clientAR, setClientAR, bankDeposits, setBankDeposits }) {
   const [pm, setPm] = useState(null);   // { ym, id } — 입금 맞추기 창을 띄운 청구
@@ -11841,10 +11983,24 @@ function useLedgerPayToggle({ ledgers, setLedgers, clientAR, setClientAR, bankDe
     if (!window.confirm(`${head}\n\n입금현황을 "미입금" → "입금완료" 로 변경하시겠습니까?\n\n(이 거래처 이름으로 들어온 미처리 입금이 없어, 입금내역 연결 없이 완료로만 바뀝니다)`)) return;
     setStatus(ym, c.id, "입금완료");
   };
+  // 이미 입금완료로 바꿔 둔 청구에 입금만 연결하기 (맞춤 점검의 「입금 맞추기」)
+  const openLink = (ym, id) => setPm({ ym, id, link: true });
+  // 금액이 안 맞게 닫힌 청구 다시 맞추기 — 붙어 있던 입금을 미처리로, 청구를 미입금으로 되돌린 뒤 곧바로 입금 맞추기 창을 연다
+  const rematch = (ym, id) => {
+    const c = ((((ledgers || {})[ym]) || {}).clients || []).find(x => String(x.id) === String(id));
+    if (!c || c.status !== "입금완료" || c.settle) return;
+    const linked = ledgerRowLinks(bankDeposits, ym, c.id);
+    if (linked.some(x => depLinkMonths(x.link).length > 1 || x.link.entryId != null)) { window.alert("이 청구는 여러 달을 한 번에 받은 입금에 묶여 있어 여기서 다시 맞출 수 없습니다. 입금내역에서 그 입금을 「되돌리기」 해 주세요."); return; }
+    const ids = new Set(linked.map(x => x.id));
+    setStatus(ym, c.id, "미입금");
+    if (ids.size) setBankDeposits(prev => ({ ...(prev || {}), items: (((prev || {}).items) || []).map(x => ids.has(x.id) ? { ...x, status: "pending", client: "", link: null } : x), nameMap: ((prev || {}).nameMap) || {} }));
+    setPm({ ym, id: c.id });
+  };
   const row = pm ? ((((ledgers || {})[pm.ym]) || {}).clients || []).find(c => String(c.id) === String(pm.id)) : null;
-  useEffect(() => { if (pm && (!row || row.status !== "미입금")) setPm(null); }, [pm, row && row.status]);
-  const modal = pm && row && row.status === "미입금" ? (
-    <LedgerPayMatchModal key={`${pm.ym}|${pm.id}`} ym={pm.ym} row={row} ledgers={ledgers} bankDeposits={bankDeposits} clientAR={clientAR}
+  const rowOk = !!row && (pm && pm.link ? row.status === "입금완료" && !row.settle && ledgerRowLinks(bankDeposits, pm.ym, row.id).length === 0 : row.status === "미입금");
+  useEffect(() => { if (pm && !rowOk) setPm(null); }, [pm, rowOk]);
+  const modal = pm && rowOk ? (
+    <LedgerPayMatchModal key={`${pm.ym}|${pm.id}`} ym={pm.ym} row={row} linkOnly={!!pm.link} ledgers={ledgers} bankDeposits={bankDeposits} clientAR={clientAR}
       onClose={() => setPm(null)}
       onPlain={() => { setStatus(pm.ym, row.id, "입금완료"); setPm(null); showToast(`${pm.ym} "${(row.name || "").trim()}" 입금 연결 없이 완료로 바꿨습니다`, "info"); }}
       onApply={(sel, mode) => {
@@ -11852,12 +12008,12 @@ function useLedgerPayToggle({ ledgers, setLedgers, clientAR, setClientAR, bankDe
         const r = applyLedgerPayMatch({ name, row: { ym: pm.ym, id: row.id, total: ledgerRowTotal(row) }, sel, mode, clientAR }, { setLedgers, setClientAR, setBankDeposits });
         if (!r) return;
         setPm(null);
-        showToast(`${pm.ym} "${name}" 입금완료 — 입금 ${r.count}건 연결${r.plan.over > 0 ? ` · 남는 ${W(r.plan.over)}원은 선입금으로` : ""}${r.plan.short > 0 ? (mode === "writeoff" ? ` · 차액 ${W(r.plan.short)}원 수수료·할인` : ` · 잔액 ${W(r.plan.short)}원 미수금으로`) : ""}`, "success");
+        showToast(`${pm.ym} "${name}" ${pm.link ? "입금 연결" : "입금완료"} — 입금 ${r.count}건 연결${r.plan.over > 0 ? ` · 남는 ${W(r.plan.over)}원은 선입금으로` : ""}${r.plan.short > 0 ? (mode === "writeoff" ? ` · 차액 ${W(r.plan.short)}원 수수료·할인` : ` · 잔액 ${W(r.plan.short)}원 미수금으로`) : ""}`, "success");
       }}/>
   ) : null;
-  return { request, modal };
+  return { request, modal, openLink, rematch };
 }
-function LedgerPayMatchModal({ ym, row, ledgers, bankDeposits, clientAR, onClose, onApply, onPlain }) {
+function LedgerPayMatchModal({ ym, row, linkOnly = false, ledgers, bankDeposits, clientAR, onClose, onApply, onPlain }) {
   const name = (row.name || "").trim(), total = ledgerRowTotal(row);
   const W = (n) => Math.round(n || 0).toLocaleString();
   const cands = React.useMemo(() => ledgerPayCandidates(name, total, bankDeposits, clientAR), [name, total, bankDeposits, clientAR]);
@@ -11874,6 +12030,9 @@ function LedgerPayMatchModal({ ym, row, ledgers, bankDeposits, clientAR, onClose
   const older = arUnpaidRows(name, ledgers).filter(r => r.ym < ym);
   const toggle = (k) => setSel(prev => { const n = new Set(prev); if (n.has(k)) n.delete(k); else n.add(k); return n; });
   const bankSum = picked.filter(c => c.kind === "bank").reduce((a, c, i) => a + c.amount, 0);
+  // 이 거래처 미수금이 얼마나 바뀌나 = (청구가 닫히는 만큼 −) + (새로 적는 은행 입금 −, 그중 이 청구에 쓰는 만큼 +) + (모자란 금액을 미수금으로 남기면 +)
+  const arDelta = (linkOnly ? 0 : -total) - bankSum + plan.used + (mode === "carry" ? plan.short : 0);
+  const arLine = arDelta === 0 ? "이 거래처 미수금은 그대로입니다" : `이 거래처 미수금이 ${W(Math.abs(arDelta))}원 ${arDelta < 0 ? "줄어듭니다" : "늘어납니다"}`;
   const state = !picked.length ? "none" : plan.unneeded.length ? "unneeded" : plan.short > 0 ? "short" : plan.over > 0 ? "over" : "exact";
   const canApply = state === "exact" || state === "over" || (state === "short" && (mode === "carry" || mode === "writeoff"));
   const splitC = plan.splitKey ? picked.find(c => c.key === plan.splitKey) : null;
@@ -11881,14 +12040,14 @@ function LedgerPayMatchModal({ ym, row, ledgers, bankDeposits, clientAR, onClose
   const box = (color, bg, children) => <div style={{ marginTop: 10, padding: "10px 12px", borderRadius: 10, background: bg, color, fontSize: 12.5, lineHeight: 1.55, fontWeight: 600 }}>{children}</div>;
   const sumRow = (label, value, strong) => <div style={{ display: "flex", justifyContent: "space-between", gap: 10, padding: "3px 0", fontSize: strong ? 14 : 13, fontWeight: strong ? 800 : 600, color: strong ? "var(--text1)" : "var(--text2)" }}><span>{label}</span><span style={{ fontVariantNumeric: "tabular-nums" }}>{value}</span></div>;
   return (
-    <HrModal title="입금 맞추기" onClose={onClose} footer={<>
-      <button type="button" onClick={onPlain} style={{ ...hrBtn(false), fontWeight: 700 }} title="입금내역의 입금은 그대로 두고 장부만 완료로 바꿉니다">입금 연결 없이 완료만</button>
+    <HrModal title={linkOnly ? "입금 연결하기" : "입금 맞추기"} onClose={onClose} footer={<>
+      {!linkOnly && <button type="button" onClick={onPlain} style={{ ...hrBtn(false), fontWeight: 700 }} title="입금내역의 입금은 그대로 두고 장부만 완료로 바꿉니다">입금 연결 없이 완료만</button>}
       <span style={{ flex: 1 }}/>
       <button type="button" onClick={onClose} style={hrBtn(false)}>닫기</button>
-      <button type="button" disabled={!canApply} onClick={() => canApply && onApply(picked, state === "short" ? mode : "exact")} style={{ ...hrBtn(true), opacity: canApply ? 1 : 0.4, cursor: canApply ? "pointer" : "not-allowed" }}>{picked.length ? `이 입금 ${picked.length}건으로 입금완료` : "입금을 골라 주세요"}</button>
+      <button type="button" disabled={!canApply} onClick={() => canApply && onApply(picked, state === "short" ? mode : "exact")} style={{ ...hrBtn(true), opacity: canApply ? 1 : 0.4, cursor: canApply ? "pointer" : "not-allowed" }}>{picked.length ? (linkOnly ? `이 입금 ${picked.length}건 연결하기` : `이 입금 ${picked.length}건으로 입금완료`) : "입금을 골라 주세요"}</button>
     </>}>
       <div style={{ fontSize: 13, color: "var(--text2)", lineHeight: 1.55 }}>
-        <b style={{ color: "var(--text1)" }}>{ym} · {name || "(이름없음)"}</b> 청구 <b style={{ color: "var(--text1)", fontVariantNumeric: "tabular-nums" }}>{W(total)}원</b>을 어떤 입금으로 받았는지 골라 주세요. 고른 입금은 입금내역에서도 같이 처리완료가 됩니다.
+        <b style={{ color: "var(--text1)" }}>{ym} · {name || "(이름없음)"}</b> 청구 <b style={{ color: "var(--text1)", fontVariantNumeric: "tabular-nums" }}>{W(total)}원</b>{linkOnly ? "은 장부에서 이미 입금완료로 바꿔 둔 청구입니다. 어떤 입금으로 받았는지 골라 주면 입금내역에서도 처리완료가 됩니다." : "을 어떤 입금으로 받았는지 골라 주세요. 고른 입금은 입금내역에서도 같이 처리완료가 됩니다."}
       </div>
       {older.length > 0 && box("var(--warning-text)", "var(--warning-bg, rgba(255,149,0,0.12))", <>이 거래처에는 더 오래된 미입금 청구가 있습니다 — {older.map(r => `${r.ym} ${W(r.total)}원`).join(", ")}. 아래 입금이 그 달 대금이 아닌지 먼저 확인해 주세요.</>)}
       <div style={{ marginTop: 12, border: "1px solid var(--divider)", borderRadius: 12, overflow: "hidden" }}>
@@ -11928,12 +12087,13 @@ function LedgerPayMatchModal({ ym, row, ledgers, bankDeposits, clientAR, onClose
         <div style={{ borderTop: "1px solid var(--divider)", margin: "5px 0" }}/>
         {sumRow("차이", state === "none" ? "—" : plan.short > 0 ? `${W(plan.short)}원 모자람` : plan.over > 0 ? `${W(plan.over)}원 더 많음` : "0원 · 정확히 맞음", true)}
       </div>
-      {state === "exact" && box("var(--positive-text)", "var(--positive-bg)", <>금액이 1원까지 맞습니다. 이 거래처 미수금이 {W(bankSum)}원 줄어듭니다{bankSum < plan.sum ? " (원장에 있던 입금은 이미 빠져 있습니다)" : ""}.</>)}
-      {state === "over" && box("var(--warning-text)", "var(--warning-bg, rgba(255,149,0,0.12))", <>입금이 {W(plan.over)}원 더 많습니다. 날짜순으로 채우고, 마지막 입금{splitC ? `(${splitC.date} ${W(splitC.amount)}원)` : ""}에서 남는 {W(plan.over)}원은 미수금 원장에 <b>선입금</b>으로 남겨 다음 청구에서 빼 줍니다. 이 거래처 미수금이 {W(bankSum)}원 줄어듭니다.</>)}
+      {state === "exact" && box("var(--positive-text)", "var(--positive-bg)", <>금액이 1원까지 맞습니다. {arLine}.</>)}
+      {state === "over" && box("var(--warning-text)", "var(--warning-bg, rgba(255,149,0,0.12))", <>입금이 {W(plan.over)}원 더 많습니다. 날짜순으로 채우고, 마지막 입금{splitC ? `(${splitC.date} ${W(splitC.amount)}원)` : ""}에서 남는 {W(plan.over)}원은 미수금 원장에 <b>선입금</b>으로 남겨 다음 청구에서 빼 줍니다. {arLine}.</>)}
       {state === "unneeded" && box("var(--negative-text)", "var(--negative-bg, rgba(255,59,48,0.10))", <>고른 입금 중 {plan.unneeded.length}건은 없어도 청구가 다 찹니다. 그 입금을 선택에서 빼 주세요 (다른 달 대금일 수 있습니다).</>)}
       {state === "short" && (
         <div style={{ marginTop: 10, padding: "10px 12px", borderRadius: 10, background: "var(--warning-bg, rgba(255,149,0,0.12))" }}>
           <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--warning-text)", lineHeight: 1.55 }}>{W(plan.short)}원이 모자랍니다. 나머지가 더 들어올 예정이면 완료로 바꾸지 말고 닫아 주세요. 그래도 완료로 바꾸려면 모자란 금액을 어떻게 볼지 골라 주세요.</div>
+          {(mode === "carry" || mode === "writeoff") && <div style={{ marginTop: 6, fontSize: 12, fontWeight: 700, color: "var(--text2)" }}>{arLine}.</div>}
           {[["carry", `모자란 ${W(plan.short)}원은 미수금으로 남기기`, "청구는 닫고, 같은 금액을 미수금 원장에 「청구 잔액」으로 적어 둡니다"], ["writeoff", `모자란 ${W(plan.short)}원은 수수료·할인으로 보고 받지 않기`, "미수금에서 그만큼 사라집니다"]].map(([v, t, d]) => (
             <label key={v} style={{ display: "flex", alignItems: "flex-start", gap: 8, marginTop: 8, cursor: "pointer" }}>
               <input type="radio" name="ledger-pay-short" checked={mode === v} onChange={() => setMode(v)} style={{ width: 17, height: 17, minHeight: 17, marginTop: 1, flexShrink: 0 }}/>
@@ -12272,7 +12432,24 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
     const name = (pickClient || "").trim();
     if (!name) { showToast("거래처를 선택하세요"); return; }
     let link = { kind: "none" };
-    const tg = depLinkTargets(pickLink);
+    let tg = depLinkTargets(pickLink);
+    // 금액이 다른 청구에 붙이는 경우 — 그대로 「입금완료」로 만들면 덜 받은 청구가 닫히거나 더 받은 돈이 사라진다.
+    //  더 많으면: 청구를 닫고 남는 돈을 선입금으로 남긴다 / 적으면: 청구는 미입금으로 두고 미수금 원장에 입금으로 적는다
+    if (tg.length === 1) {
+      const u = unpaidOf(name).find(x => x.ym === tg[0].ym && String(x.id) === String(tg[0].id));
+      const total = u ? Math.round(u.total) : null, amt = Math.round(Number(dep.amount) || 0);
+      if (total != null && total > 0 && amt !== total) {
+        if (amt > total) {
+          if (!window.confirm(`입금 ${fmt(amt)}원이 ${tg[0].ym} 청구 ${fmt(total)}원보다 ${fmt(amt - total)}원 많습니다.\n\n· ${tg[0].ym} 청구는 입금완료로 닫습니다\n· 남는 ${fmt(amt - total)}원은 미수금 원장에 선입금으로 남겨 다음 청구에서 뺍니다\n\n계속할까요?`)) return;
+          applyLedgerPayMatch({ name, row: { ym: tg[0].ym, id: tg[0].id, total }, sel: [depAsPayCand(dep)], mode: "exact", clientAR }, { setLedgers, setClientAR, setBankDeposits });
+          setOpenId(null); markJustDone([dep.id]);
+          showToast(`${fmt(amt)}원 → "${name}" ${tg[0].ym} 입금완료 · 남는 ${fmt(amt - total)}원은 선입금으로`, "success");
+          return;
+        }
+        if (!window.confirm(`입금 ${fmt(amt)}원이 ${tg[0].ym} 청구 ${fmt(total)}원보다 ${fmt(total - amt)}원 적습니다.\n\n· 청구는 「미입금」으로 둡니다 (덜 받은 청구를 닫지 않습니다)\n· 이 입금은 미수금 원장에 「입금」으로 적어 미수금에서 뺍니다\n· 나머지가 들어와 합이 맞으면 그때 청구를 닫을 수 있습니다\n\n계속할까요?`)) return;
+        pickLink = "ar"; tg = [];
+      }
+    }
     if (tg.length) {
       setLedgers(prev => {
         const next = { ...prev };
@@ -12570,12 +12747,30 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
     const rows = selectedPending;
     if (rows.length === 0) return;
     let link = null;
+    let asAR = false;   // 합계가 청구액보다 적으면 청구를 닫지 않고 미수금 원장에 입금으로만 적는다
     const btg = depLinkTargets(bulkLink);
     if (btg.length) {
       const ym = bulkTarget ? bulkTarget.ym : btg.map(x => x.ym).join(" + ");
-      if (bulkDiff !== 0 && !window.confirm(
+      if (bulkDiff !== 0 && btg.length === 1 && bulkTarget && Math.round(bulkTarget.total) > 0) {
+        // 합계가 청구액과 다름 — 그대로 닫지 않는다 (입금 맞추기와 같은 규칙)
+        const total = Math.round(bulkTarget.total);
+        const cands = rows.map(depAsPayCand).sort((a, b) => String(a.date).localeCompare(String(b.date)) || String(a.time).localeCompare(String(b.time)) || String(a.id).localeCompare(String(b.id)));
+        if (bulkDiff > 0) {
+          const plan = ledgerPayPlan(total, cands);
+          if (plan.unneeded.length) { showToast(`선택한 입금 중 ${plan.unneeded.length}건은 없어도 ${ym} 청구가 다 찹니다 — 그 입금은 빼고 다시 눌러 주세요`); return; }
+          if (!window.confirm(`선택한 ${rows.length}건 합계 ${fmt(selectedPendingTotal)}원이 ${ym} 청구 ${fmt(total)}원보다 ${fmt(bulkDiff)}원 많습니다.\n\n· ${ym} 청구는 입금완료로 닫습니다\n· 마지막 입금에서 남는 ${fmt(bulkDiff)}원은 미수금 원장에 선입금으로 남겨 다음 청구에서 뺍니다\n\n계속할까요?`)) return;
+          applyLedgerPayMatch({ name, row: { ym: btg[0].ym, id: btg[0].id, total }, sel: cands, mode: "exact", clientAR }, { setLedgers, setClientAR, setBankDeposits });
+          setSelectedIds(new Set()); setOpenId(null); markJustDone(rows.map(r => r.id));
+          showToast(`${rows.length}건 ${fmt(selectedPendingTotal)}원 → "${name}" ${ym} 입금완료 · 남는 ${fmt(bulkDiff)}원은 선입금으로`, "success");
+          return;
+        }
+        if (!window.confirm(`선택한 ${rows.length}건 합계 ${fmt(selectedPendingTotal)}원이 ${ym} 청구 ${fmt(total)}원보다 ${fmt(-bulkDiff)}원 적습니다.\n\n· 청구는 「미입금」으로 둡니다 (덜 받은 청구를 닫지 않습니다)\n· 이 입금들은 미수금 원장에 「입금」으로 적어 미수금에서 뺍니다\n· 나머지가 들어와 합이 맞으면 그때 청구를 닫을 수 있습니다\n\n계속할까요?`)) return;
+        asAR = true;
+      } else if (bulkDiff !== 0 && !window.confirm(
         `선택한 ${rows.length}건 합계 ${fmt(selectedPendingTotal)}원이\n${ym} 청구액 ${fmt(bulkTarget ? bulkTarget.total : 0)}원보다 ${fmt(Math.abs(bulkDiff || 0))}원 ${(bulkDiff || 0) > 0 ? "많습니다" : "적습니다"}.\n\n그래도 입금완료 처리할까요?`
       )) return;
+    }
+    if (btg.length && !asAR) {
       setLedgers(prev => {
         const next = { ...prev };
         btg.forEach(({ ym: y, id }) => { const m = next[y]; if (!m) return; next[y] = { ...m, clients: (m.clients || []).map(c => String(c.id) === String(id) ? { ...c, status: "입금완료" } : c) }; });
@@ -12588,7 +12783,7 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
     const linkOf = {};
     if (link) {
       rows.forEach(r => { linkOf[r.id] = link; });
-    } else if (bulkLink === "ar") {
+    } else if (bulkLink === "ar" || asAR) {
       setClientAR(prev => {
         const cur = prev[name] || { entries: [] };
         const add = rows.map((r, i) => ({ id: base + i, type: "입금", desc: `은행입금 (${r.name})`, amount: r.amount, date: r.date }));
@@ -12610,7 +12805,7 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
     setSelectedIds(new Set());
     setOpenId(null);
     markJustDone(rows.map(r => r.id));
-    showToast(`${rows.length}건 ${fmt(selectedPendingTotal)}원 → "${name}" 일괄 입금완료 처리했습니다`, "success");
+    showToast(asAR ? `${rows.length}건 ${fmt(selectedPendingTotal)}원 → "${name}" 미수금 원장에 입금으로 적었습니다 (청구는 미입금 유지)` : `${rows.length}건 ${fmt(selectedPendingTotal)}원 → "${name}" 일괄 입금완료 처리했습니다`, "success");
   };
 
   const chipStyle = (on) => ({
@@ -13715,6 +13910,9 @@ function LedgerTab({ ledgers, setLedgers, clientAR = {}, setClientAR, yearlyReve
   const [arDraft, setArDraft] = useState({ type:"청구", desc:"", amount:"", date:"" });
   const [showPaidHistory, setShowPaidHistory] = useViewState("ledger.paidOpen", () => new Set(), { revive: (x) => new Set(x) }); // 완납 내역 펼친 거래처 id 목록
   const payToggle = useLedgerPayToggle({ ledgers, setLedgers, clientAR, setClientAR, bankDeposits, setBankDeposits });
+  // 장부만 완료로 바꾸고 입금내역은 미처리로 남은 건 — 한꺼번에 찾아 맞춘다
+  const depAudit = React.useMemo(() => ledgerDepositAudit(ledgers, bankDeposits), [ledgers, bankDeposits]);
+  const [auditOpen, setAuditOpen] = useState(false);
 
   // 거래처별 AR 헬퍼: 거래처명을 키로 사용 → 모든 월에서 공유됨
   const getAR = (clientName) => {
@@ -14304,6 +14502,22 @@ function LedgerTab({ ledgers, setLedgers, clientAR = {}, setClientAR, yearlyReve
   return (
     <div style={{display:"flex",flexDirection:"column",gap:20}}>
       {payToggle.modal}
+      {auditOpen && depAudit.count > 0 && (
+        <LedgerDepositAuditModal audit={depAudit} onClose={() => setAuditOpen(false)}
+          onManual={(bill) => { setAuditOpen(false); payToggle.openLink(bill.ym, bill.id); }}
+          onRematch={(bill) => { setAuditOpen(false); payToggle.rematch(bill.ym, bill.id); }}
+          onAck={(p) => setLedgers(prev => { const m = (prev || {})[p.bill.ym]; if (!m) return prev; return { ...prev, [p.bill.ym]: { ...m, clients: (m.clients || []).map(c => String(c.id) === String(p.bill.id) ? { ...c, linkAck: p.sum } : c) } }; })}
+          onApply={(pairs) => { const r = applyAuditLinks(pairs, { setBankDeposits }); setAuditOpen(false); showToast(`청구 ${r.bills}건에 입금 ${r.deps}건을 연결했습니다 — 입금내역에서도 처리완료로 바뀌었어요`, "success"); }}/>
+      )}
+      {depAudit.urgent > 0 && (subTab === "monthly" || subTab === "deposits") && (
+        <div className="no-print" role="status" style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", padding: "10px 14px", borderRadius: 12, background: "var(--warning-bg, rgba(255,149,0,0.12))", border: "1px solid rgba(255,149,0,0.28)" }}>
+          <span style={{ flex: 1, minWidth: 200, fontSize: 13, fontWeight: 700, color: "var(--warning-text)", lineHeight: 1.5 }}>장부와 입금내역이 서로 안 맞는 건이 {depAudit.urgent}건 있습니다{depAudit.sure.length ? ` — 이 중 ${depAudit.sure.length}건은 이름·금액이 정확히 맞아 바로 연결할 수 있어요` : ""}</span>
+          <button type="button" onClick={() => setAuditOpen(true)} style={{ ...hrBtn(true), height: 36 }}>맞춰 보기</button>
+        </div>
+      )}
+      {depAudit.urgent === 0 && depAudit.manual.length > 0 && (subTab === "monthly" || subTab === "deposits") && (
+        <div className="no-print"><button type="button" onClick={() => setAuditOpen(true)} style={{ border: "none", background: "none", padding: 0, color: "var(--text3)", fontFamily: "inherit", fontSize: 12.5, fontWeight: 700, cursor: "pointer", textDecoration: "underline" }}>장부·입금내역 맞춤 점검 — 직접 확인해 볼 건 {depAudit.manual.length}건</button></div>
+      )}
       {/* 서브탭 토글 */}
       <div className="no-print subtab-strip" style={{ display: "flex", gap: 4, padding: 4, background: "var(--surface2)", borderRadius: 12, width: "fit-content" }}>
         {ledgerSubOrder.order.map(id => {
