@@ -7477,7 +7477,11 @@ function ProfitTaxView({ onBack, finance, setFinance, thisYear, monthValues, yea
       }
       if (!files.length) { setReadErr("PDF 또는 사진 파일을 골라 주세요"); return; }
       const r = await fetch("/api/fin/read", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ files, year: thisYear - 1 }) }).then(x => x.json()).catch(() => ({ ok: false, error: "서버에 연결하지 못했습니다" }));
-      if (!r.ok) { setReadErr(r.error || "읽지 못했습니다"); if (r.data && r.data.revenue) setDraft({ ...r.data, source: "ai" }); return; }
+      if (!r.ok) {
+        // 서버에 AI 키가 없으면 앱 안에서는 못 읽는다 — 할 수 있는 방법을 알려 준다
+        setReadErr(r.code === "no_key" ? "이 앱 서버에는 AI 키가 없어서 파일을 여기서 읽을 수 없어요. 「직접 입력」으로 여섯 줄을 넣거나, Claude 대화에 재무제표를 올리고 「앱에 반영해 줘」라고 하면 자동으로 들어옵니다." : (r.error || "읽지 못했습니다"));
+        if (r.data && r.data.revenue) setDraft({ ...r.data, source: "ai" }); return;
+      }
       setDraft({ ...r.data, year: r.data.year || thisYear - 1, source: "ai" });
     } catch (e) { setReadErr(e.message || "읽지 못했습니다"); }
     finally { setReading(false); if (fileRef.current) fileRef.current.value = ""; }
@@ -7661,7 +7665,7 @@ function ProfitTaxView({ onBack, finance, setFinance, thisYear, monthValues, yea
               <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 8 }}><button type="button" onClick={() => removeStmt(baseYear)} style={{ ...btn(false), height: 30, fontSize: 12, color: "var(--negative-text)" }}>{baseYear}년 재무제표 지우기</button></div>
             </div>
           )}
-          <div style={{ ...sub, marginTop: 10 }}>{stmt.source === "ai" ? "AI가 읽은 숫자" : "직접 넣은 숫자"}{stmt.entity ? ` · ${stmt.entity}` : ""} · {stmt.bizType || "개인"}사업자</div>
+          <div style={{ ...sub, marginTop: 10 }}>{stmt.source === "ai" ? "AI가 읽은 숫자" : stmt.source === "claude" ? "Claude 대화에서 읽어 넣은 숫자" : "직접 넣은 숫자"}{stmt.entity ? ` · ${stmt.entity}` : ""} · {stmt.bizType || "개인"}사업자</div>
         </div>
 
         {/* 가정 조절 */}
