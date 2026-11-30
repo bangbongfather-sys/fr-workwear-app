@@ -2166,9 +2166,9 @@ const SECTION_LABELS = {
   investments: "투자", cashFlows: "자금흐름", scheduledExpenses: "예정지출", purchaseSubTabs: "매입 거래처 탭",
   todos: "일정", notes: "중요 메모", recurringSchedules: "정기 일정", yearlyRevenue: "연매출",
   purchaseDateMemos: "매입일 메모", stock: "재고", payables: "미지급", bankDeposits: "입금내역",
-  prodTrash: "제품 휴지통", taxes: "세무", meetings: "회의", dailyNotes: "하루 기록", weeklyGoals: "주간 목표", planner: "플래너", employees: "직원", payrolls: "급여대장", leaves: "휴가", hrSettings: "인사 설정",
+  prodTrash: "제품 휴지통", taxes: "세무", meetings: "회의", dailyNotes: "하루 기록", weeklyGoals: "주간 목표", planner: "플래너", employees: "직원", payrolls: "급여대장", leaves: "휴가", hrSettings: "인사 설정", finance: "재무제표·세금 예상",
 };
-const CLOUD_SECTIONS = ["materials", "laborItems", "products", "apiKey", "quoteHistory", "orders", "clients", "suppliers", "purchaseOrders", "fabricIntakes", "monthlySales", "bids", "ledgers", "clientAR", "accounts", "investments", "cashFlows", "scheduledExpenses", "purchaseSubTabs", "todos", "notes", "recurringSchedules", "yearlyRevenue", "purchaseDateMemos", "stock", "payables", "bankDeposits", "prodTrash", "companySeal", "taxes", "meetings", "dailyNotes", "weeklyGoals", "planner", "employees", "payrolls", "leaves", "hrSettings"];
+const CLOUD_SECTIONS = ["materials", "laborItems", "products", "apiKey", "quoteHistory", "orders", "clients", "suppliers", "purchaseOrders", "fabricIntakes", "monthlySales", "bids", "ledgers", "clientAR", "accounts", "investments", "cashFlows", "scheduledExpenses", "purchaseSubTabs", "todos", "notes", "recurringSchedules", "yearlyRevenue", "purchaseDateMemos", "stock", "payables", "bankDeposits", "prodTrash", "companySeal", "taxes", "meetings", "dailyNotes", "weeklyGoals", "planner", "employees", "payrolls", "leaves", "hrSettings", "finance"];
 
 
 // ─── 통합 검색 매칭 유틸 ───
@@ -7813,7 +7813,7 @@ function useFxRate() {
   return { fx, fxErr, fxPrev, krw, diff, pct, flat, up, updStr, live, basis };
 }
 
-function DashboardTab({ products, setProducts, materials, setMaterials, laborItems, setLaborItems, orders, setOrders, monthlySales, setMonthlySales, darkMode, setTab, setActiveProdId, clients = [], ledgers = {}, clientAR = {}, accounts = [], fabricIntakes = [], scheduledExpenses = [], stock = null }) {
+function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, setProducts, materials, setMaterials, laborItems, setLaborItems, orders, setOrders, monthlySales, setMonthlySales, darkMode, setTab, setActiveProdId, clients = [], ledgers = {}, clientAR = {}, accounts = [], fabricIntakes = [], scheduledExpenses = [], stock = null }) {
   const [newOrder, setNewOrder] = useState({ date: new Date().toISOString().slice(0,10), productName: "", qty: "1", unitPrice: "", client: "", clientId: "", note: "", paymentDue: "", paidDate: "" });
   const [selectedOrderIds, setSelectedOrderIds] = useState(new Set());
   const [showOrderForm, setShowOrderForm] = useState(false);
@@ -25189,6 +25189,8 @@ function App() {
   const [payrolls, setPayrolls] = useState(() => load("frw_payrolls", {}));
   const [leaves, setLeaves] = useState(() => load("frw_leaves", []));
   const [hrSettings, setHrSettings] = useState(() => load("frw_hr_settings", {}));
+  // 재무제표(손익계산서)와 순이익·종합소득세 예상 입력값 — 숫자는 코드가 아니라 여기(앱 자료)에만 둔다
+  const [finance, setFinance] = useState(() => { const v = load("frw_finance", {}); return v && typeof v === "object" && !Array.isArray(v) ? v : {}; });
   const [taxes, setTaxes] = useState(() => load("frw_taxes", [])); // 세무 관리 — 사업장별 세금 납부 기록
   // 2026년 7월 1차 건강보험료 고지 등록 (1회) — 국민건강보험공단 고지 내역서 기준.
   // 고지금액 35,766,480 = 건강 31,658,730 + 요양 4,107,750 (5인 개인별 합계와 일치 검산 완료).
@@ -25870,6 +25872,7 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
     if (d.payrolls !== undefined && d.payrolls && typeof d.payrolls === "object" && !Array.isArray(d.payrolls)) setPayrolls(d.payrolls);
     if (d.leaves !== undefined && Array.isArray(d.leaves)) setLeaves(d.leaves.filter(Boolean));
     if (d.hrSettings !== undefined && d.hrSettings && typeof d.hrSettings === "object" && !Array.isArray(d.hrSettings)) setHrSettings(d.hrSettings);
+    if (d.finance !== undefined && d.finance && typeof d.finance === "object" && !Array.isArray(d.finance)) setFinance(d.finance);
     if (d.taxes !== undefined) setTaxes(d.taxes);
     if (d.meetings !== undefined && Array.isArray(d.meetings)) setMeetings(d.meetings);
     if (d.recurringSchedules !== undefined) setRecurringSchedules(d.recurringSchedules);
@@ -26179,15 +26182,17 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
       } catch { /* 못 받으면 예전처럼 충돌로 둔다 */ }
     }
     // 그 밖의 섹션(일정·장부·발주·매입…) — 끊긴 동안 이 기기에서 고친 것을 서버 최신본과 합친다 (기준값이 있을 때만)
-    const mergedGeneric = [];
+    const mergedGeneric = []; let fullCloud = null;
     for (const s of [...conflicts]) {
       if (MERGE_SECTIONS.includes(s) || SYNC_NO_MERGE.has(s) || !serverRevs || serverRevs[s] == null) continue;
       const box = getSyncBase(s); if (!box) continue;
       try {
+        // 그 섹션만 받아 본다. 서버가 아직 옛 버전이라 못 주면(404) 전체를 받아 그 섹션을 꺼낸다.
+        let theirs;
         const r = await fetch(`${FB_URL}/section/${s}`, { cache: "no-store" });
-        if (!r.ok) continue;
-        const raw = await r.json();
-        const g = syncMergeSafe(box.v, cur[s], raw == null ? null : fbUnescapeKeys(raw), serverSigs && serverSigs[s]);
+        if (r.ok) { const raw = await r.json(); theirs = raw == null ? null : fbUnescapeKeys(raw); }
+        else { if (!fullCloud) fullCloud = await cloudLoad(); if (!fullCloud) continue; theirs = fullCloud[s] === undefined ? null : fullCloud[s]; }
+        const g = syncMergeSafe(box.v, cur[s], theirs, serverSigs && serverSigs[s]);
         if (!g.ok) continue;
         mergedVals[s] = g.value; mergedGeneric.push(s);
         conflicts.splice(conflicts.indexOf(s), 1);
@@ -26305,8 +26310,9 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
     save("frw_bank_deposits", bankDeposits);
     save("frw_prod_trash", prodTrash);
     save("frw_company_seal", companySeal);
+    save("frw_finance", finance);
     // 섹션 key → 현재 값 매핑 (클라우드 top-level key 기준). dirty 판별·부분 푸시·백업에 공통 사용.
-    const cur = { materials, laborItems, products, apiKey, quoteHistory: savedQuotes, orders, clients, suppliers, purchaseOrders, fabricIntakes, monthlySales, bids, ledgers, clientAR, accounts, investments, cashFlows, scheduledExpenses, purchaseSubTabs, todos, notes, recurringSchedules, yearlyRevenue, purchaseDateMemos, stock, payables, bankDeposits, prodTrash, companySeal, taxes, meetings, dailyNotes, weeklyGoals, planner, employees, payrolls, leaves, hrSettings };
+    const cur = { materials, laborItems, products, apiKey, quoteHistory: savedQuotes, orders, clients, suppliers, purchaseOrders, fabricIntakes, monthlySales, bids, ledgers, clientAR, accounts, investments, cashFlows, scheduledExpenses, purchaseSubTabs, todos, notes, recurringSchedules, yearlyRevenue, purchaseDateMemos, stock, payables, bankDeposits, prodTrash, companySeal, taxes, meetings, dailyNotes, weeklyGoals, planner, employees, payrolls, leaves, hrSettings, finance };
     // 저장 페이로드는 항상 이 최신 스냅샷으로 만든다 (타이머가 걸린 시점의 옛 값이 아니라).
     latestSnapshot.current = cur;
     // 화면 값과 「그 값이 서버 몇 번째 판인지」를 같은 때에 보관한다 (따로 보관하면 어긋난 채 꺼질 수 있다)
@@ -26331,7 +26337,7 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
     markDirtyPersist();
     if (syncTimer.current) clearTimeout(syncTimer.current);
     syncTimer.current = setTimeout(() => { syncTimer.current = null; runSave(0); }, 600);
-  }, [materials, laborItems, products, apiKey, savedQuotes, orders, clients, suppliers, purchaseOrders, fabricIntakes, monthlySales, bids, ledgers, clientAR, accounts, investments, cashFlows, scheduledExpenses, purchaseSubTabs, todos, notes, recurringSchedules, yearlyRevenue, purchaseDateMemos, stock, payables, bankDeposits, prodTrash, companySeal, taxes, meetings, dailyNotes, weeklyGoals, planner, employees, payrolls, leaves, hrSettings, onlineRetryTick]);
+  }, [materials, laborItems, products, apiKey, savedQuotes, orders, clients, suppliers, purchaseOrders, fabricIntakes, monthlySales, bids, ledgers, clientAR, accounts, investments, cashFlows, scheduledExpenses, purchaseSubTabs, todos, notes, recurringSchedules, yearlyRevenue, purchaseDateMemos, stock, payables, bankDeposits, prodTrash, companySeal, taxes, meetings, dailyNotes, weeklyGoals, planner, employees, payrolls, leaves, hrSettings, finance, onlineRetryTick]);
 
   // 미저장 변경이 있는 채로 탭/창을 닫으려 하면 경고 (저장 대기·재시도 중이거나 에러 상태)
   useEffect(() => {
@@ -27532,6 +27538,9 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
       );
       case "dashboard": return (
         <DashboardTab
+          finance={finance}
+          setFinance={setFinance}
+          yearlyRevenue={yearlyRevenue}
           products={products}
           setProducts={setProducts}
           materials={materials}

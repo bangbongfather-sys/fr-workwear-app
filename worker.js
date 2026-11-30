@@ -496,8 +496,9 @@ async function handleFirebaseSync(request, env, url) {
   } else if (url.pathname === "/api/sync/sigs") {
     // 섹션별 내용 지문 {n,m} — 저장 전에 "사고 수준으로 줄어드는 저장"인지 판정하는 데 쓴다.
     fbPath = "/frw/_sigs.json";
-  } else if (/^\/api\/sync\/section\/(bankDeposits|clientAR|planner)$/.test(url.pathname)) {
-    // 충돌 자동 병합용 — 그 섹션만 읽는다(GET 전용, 입금내역·미수금 원장·플래너만)
+  } else if (/^\/api\/sync\/section\/[A-Za-z][A-Za-z0-9]{1,40}$/.test(url.pathname)) {
+    // 충돌 자동 병합용 — 그 섹션만 읽는다(GET 전용). 예전엔 입금내역·미수금 원장·플래너만 열려 있어,
+    // 끊긴 동안 고친 일정·장부 등을 다시 연결됐을 때 합치지 못했다(앱이 켜진 채 연결된 경우). 이름은 글자·숫자만(_revs 등 내부 키 제외).
     if (request.method !== "GET") return new Response(JSON.stringify({ error: "GET 만 됩니다" }), { status: 405, headers: corsHeaders });
     fbPath = `/frw/${url.pathname.split("/").pop()}.json`;
   } else if (url.pathname === "/api/sync/revs") {
