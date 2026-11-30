@@ -2166,9 +2166,9 @@ const SECTION_LABELS = {
   investments: "투자", cashFlows: "자금흐름", scheduledExpenses: "예정지출", purchaseSubTabs: "매입 거래처 탭",
   todos: "일정", notes: "중요 메모", recurringSchedules: "정기 일정", yearlyRevenue: "연매출",
   purchaseDateMemos: "매입일 메모", stock: "재고", payables: "미지급", bankDeposits: "입금내역",
-  prodTrash: "제품 휴지통", taxes: "세무", meetings: "회의", dailyNotes: "하루 기록", weeklyGoals: "주간 목표", planner: "플래너", employees: "직원", payrolls: "급여대장", leaves: "휴가", hrSettings: "인사 설정",
+  prodTrash: "제품 휴지통", taxes: "세무", meetings: "회의", dailyNotes: "하루 기록", weeklyGoals: "주간 목표", planner: "플래너", employees: "직원", payrolls: "급여대장", leaves: "휴가", hrSettings: "인사 설정", finance: "재무제표·세금 예상",
 };
-const CLOUD_SECTIONS = ["materials", "laborItems", "products", "apiKey", "quoteHistory", "orders", "clients", "suppliers", "purchaseOrders", "fabricIntakes", "monthlySales", "bids", "ledgers", "clientAR", "accounts", "investments", "cashFlows", "scheduledExpenses", "purchaseSubTabs", "todos", "notes", "recurringSchedules", "yearlyRevenue", "purchaseDateMemos", "stock", "payables", "bankDeposits", "prodTrash", "companySeal", "taxes", "meetings", "dailyNotes", "weeklyGoals", "planner", "employees", "payrolls", "leaves", "hrSettings"];
+const CLOUD_SECTIONS = ["materials", "laborItems", "products", "apiKey", "quoteHistory", "orders", "clients", "suppliers", "purchaseOrders", "fabricIntakes", "monthlySales", "bids", "ledgers", "clientAR", "accounts", "investments", "cashFlows", "scheduledExpenses", "purchaseSubTabs", "todos", "notes", "recurringSchedules", "yearlyRevenue", "purchaseDateMemos", "stock", "payables", "bankDeposits", "prodTrash", "companySeal", "taxes", "meetings", "dailyNotes", "weeklyGoals", "planner", "employees", "payrolls", "leaves", "hrSettings", "finance"];
 
 
 // ─── 통합 검색 매칭 유틸 ───
@@ -7325,6 +7325,436 @@ function PriceIncreaseSimulator({ products, materials, laborItems, darkMode, set
   );
 }
 
+// ══ 실 순이익 · 종합소득세 예상 (재무제표 기준) ══
+// 전년 재무제표(손익계산서)의 원가율·판관비 구조를 올해 매출에 대입해 순이익을 예상하고, 개인사업자 종합소득세를 계산한다.
+// 재무제표 숫자는 앱 자료(finance)에만 둔다 — 코드(공개 저장소)에는 넣지 않는다.
+// 종합소득세 기본세율 — 2023년 이후 귀속(과세표준 상한, 세율, 누진공제). 세법이 바뀌면 이 표만 고치면 된다.
+const FIN_TAX_BRACKETS = [[14e6, 0.06, 0], [50e6, 0.15, 1.26e6], [88e6, 0.24, 5.76e6], [150e6, 0.35, 15.44e6], [300e6, 0.38, 19.94e6], [500e6, 0.40, 25.94e6], [1000e6, 0.42, 35.94e6], [Infinity, 0.45, 65.94e6]];
+function finIncomeTax(base) {
+  const b = Math.max(0, Number(base) || 0);
+  const i = FIN_TAX_BRACKETS.findIndex(x => b <= x[0]);
+  const r = FIN_TAX_BRACKETS[i];
+  return { tax: Math.max(0, Math.floor(b * r[1] - r[2])), rate: r[1], idx: i, from: i ? FIN_TAX_BRACKETS[i - 1][0] : 0, upTo: r[0] };
+}
+// 노란우산공제 소득공제 한도 (2025년 납입분부터): 사업소득금액 4천만 이하 600만 · 1억 이하 400만 · 그 위 200만
+const finYellowCap = (bizIncome) => (bizIncome <= 40e6 ? 6e6 : bizIncome <= 100e6 ? 4e6 : 2e6);
+// 성실신고확인 대상 수입금액 기준(업종별)
+const FIN_SINCERITY = { 제조: 7.5e8, 도소매: 15e8, 서비스: 5e8 };
+// 판관비 중 고정비 비중 — 세부 계정이 충분히(합계의 60% 이상) 읽혔을 때만 자동 계산, 아니면 null
+function finFixedShare(stmt) {
+  const items = ((stmt && stmt.sgaItems) || []).filter(x => x && x.amount > 0);
+  const sum = items.reduce((s, x) => s + x.amount, 0);
+  if (!stmt || !(stmt.sga > 0) || sum < stmt.sga * 0.6) return null;
+  const fixed = items.reduce((s, x) => s + (x.kind === "고정" ? x.amount : x.kind === "변동" ? 0 : x.amount / 2), 0);
+  return fixed / sum;
+}
+// 올해 연말 매출 예상 — 지난 달까지 실적 ÷ (작년에 같은 기간이 한 해에서 차지한 비중). 이번 달이 80% 넘게 지났으면 이번 달도 실적으로 본다.
+function finProjectYear(monthValues, lastYearMonthly, now = new Date()) {
+  const mv = (monthValues || []).map(v => Number(v) || 0), ly = (lastYearMonthly || []).map(v => Number(v) || 0);
+  const dim = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+  const done = Math.min(12, now.getMonth() + (now.getDate() / dim >= 0.8 ? 1 : 0));
+  const ytdAll = mv.reduce((s, v) => s + v, 0), ytdDone = mv.slice(0, done).reduce((s, v) => s + v, 0);
+  const lyTotal = ly.reduce((s, v) => s + v, 0), lyDone = ly.slice(0, done).reduce((s, v) => s + v, 0);
+  if (done >= 12) return { ytd: ytdAll, projected: ytdAll, done, method: "실적" };
+  if (done === 0 || ytdDone <= 0) return { ytd: ytdAll, projected: ytdAll, done, method: "실적 부족" };
+  const share = lyTotal > 0 ? lyDone / lyTotal : 0;
+  const projected = share >= 0.05 ? ytdDone / share : ytdDone * 12 / done;
+  return { ytd: ytdAll, projected: Math.max(projected, ytdAll), done, share, method: share >= 0.05 ? "작년 계절 흐름" : "월평균" };
+}
+// 손익·세금 예상 — stmt: 기준 재무제표, plan: 사용자가 조절한 가정, revenue: 올해 예상 매출(공급가)
+function finForecast(stmt, plan, revenue) {
+  const p = plan || {}, n = (v, d = 0) => { const x = Number(v); return Number.isFinite(x) ? x : d; };
+  const S0 = n(stmt.revenue), S = Math.max(0, n(revenue));
+  const cogsRate0 = S0 > 0 ? n(stmt.cogs) / S0 : 0;
+  const cogsRate = Math.max(0, cogsRate0 + n(p.cogsAdjPt) / 100);
+  const autoFixed = finFixedShare(stmt);
+  const fixedShare = Math.max(0, Math.min(1, p.fixedShare != null && p.fixedShare !== "" ? n(p.fixedShare) / 100 : autoFixed != null ? autoFixed : 0.7));
+  const sga0 = n(stmt.sga);
+  const sgaFixed = sga0 * fixedShare * (1 + n(p.fixedGrowth) / 100);
+  const sgaVar = S0 > 0 ? sga0 * (1 - fixedShare) * (S / S0) : sga0 * (1 - fixedShare);
+  const nonOpIncome = p.nonOpIncome != null && p.nonOpIncome !== "" ? n(p.nonOpIncome) : n(stmt.nonOpIncome);
+  const nonOpExpense = p.nonOpExpense != null && p.nonOpExpense !== "" ? n(p.nonOpExpense) : n(stmt.nonOpExpense);
+  const pl = (rate) => { const cogs = S * rate, sga = sgaFixed + sgaVar; const op = S - cogs - sga; return { revenue: S, cogs, gross: S - cogs, sga, op, nonOpIncome, nonOpExpense, pre: op + nonOpIncome - nonOpExpense }; };
+  const base = pl(cogsRate), band = Math.abs(n(p.band, 1.5)) / 100;
+  // 종합소득세 (개인사업자)
+  const tax = (pre) => {
+    const biz = pre + n(p.adjust);                                  // 사업소득금액 ≈ 당기순이익 ± 세무조정
+    const total = biz + n(p.otherIncome);                            // 다른 종합소득(근로·임대·이자배당 등)
+    const dPerson = 1.5e6 * Math.max(1, Math.round(n(p.dependents, 1)));
+    const dPension = Math.max(0, n(p.pension));
+    const yellowCap = finYellowCap(biz), dYellow = Math.min(Math.max(0, n(p.yellow)), yellowCap);
+    const dOther = Math.max(0, n(p.otherDeduct));
+    const deduct = dPerson + dPension + dYellow + dOther;
+    const taxBase = Math.max(0, total - deduct);
+    const t = finIncomeTax(taxBase);
+    const cPensionRate = total <= 45e6 ? 0.15 : 0.12, cPensionBase = Math.min(Math.max(0, n(p.pensionAcct)), 9e6);
+    const cPension = cPensionBase * cPensionRate;
+    const cStd = 70000;                                              // 표준세액공제(사업자)
+    const cSincere = Math.min(Math.max(0, n(p.sincerityFee)) * 0.6, 1.2e6);   // 성실신고확인비용 세액공제(60%, 한도 120만)
+    const cOther = Math.max(0, n(p.otherCredit));
+    const credits = Math.min(t.tax, cPension + cStd + cSincere + cOther);
+    const decided = Math.max(0, t.tax - credits);
+    const local = Math.floor(decided * 0.1);
+    const totalTax = decided + local, prepaid = Math.max(0, n(p.prepaid));
+    return { biz, total, dPerson, dPension, dYellow, yellowCap, dOther, deduct, taxBase, calc: t.tax, rate: t.rate, idx: t.idx, from: t.from, upTo: t.upTo,
+      cPension, cPensionRate, cPensionBase, cStd, cSincere, cOther, credits, decided, local, totalTax, prepaid, due: totalTax - prepaid,
+      after: pre - totalTax, effRate: pre > 0 ? totalTax / pre : 0, interim: Math.floor(decided / 2) };
+  };
+  const t = tax(base.pre);
+  const low = pl(cogsRate + band), high = pl(Math.max(0, cogsRate - band));
+  return { S0, cogsRate0, cogsRate, autoFixed, fixedShare, sga0, sgaFixed, sgaVar, base, tax: t,
+    low: { ...low, tax: tax(low.pre) }, high: { ...high, tax: tax(high.pre) }, band,
+    sincere: S >= (FIN_SINCERITY[p.industry || "제조"] || 7.5e8) };
+}
+// 대시보드 카드와 상세 화면이 같은 숫자를 쓰도록 한곳에서 계산한다
+function finContext(finance, thisYear, monthValues, yearlyRevenue) {
+  const fin = finance && typeof finance === "object" ? finance : {};
+  const statements = fin.statements && typeof fin.statements === "object" ? fin.statements : {};
+  const years = Object.keys(statements).map(Number).filter(y => statements[y] && statements[y].revenue > 0).sort((a, b) => b - a);
+  const plan = fin.plan && typeof fin.plan === "object" ? fin.plan : {};
+  const baseYear = years.includes(Number(plan.baseYear)) ? Number(plan.baseYear) : (years.find(y => y < thisYear) || years[0] || null);
+  const stmt = baseYear ? statements[baseYear] : null;
+  const lyRow = (yearlyRevenue || []).find(y => y && y.year === thisYear - 1), baseRow = baseYear ? (yearlyRevenue || []).find(y => y && y.year === baseYear) : null;
+  const sumRow = (r) => (r ? (Array.isArray(r.monthly) ? r.monthly.reduce((a, v) => a + (Number(v) || 0), 0) : Number(r.total) || 0) : 0);
+  const proj = finProjectYear(monthValues, lyRow && lyRow.monthly);
+  const appBase = sumRow(baseRow);
+  const growth = appBase > 0 && proj.projected > 0 ? proj.projected / appBase : null;      // 앱에서 본 매출 추세(같은 기준끼리 비교)
+  const autoRevenue = stmt ? (growth != null ? stmt.revenue * growth : proj.projected / 1.1) : 0;
+  const manualRev = plan.revenueMode === "manual" && Number(plan.revenueManual) > 0;
+  const revenue = manualRev ? Number(plan.revenueManual) : autoRevenue;
+  const fc = stmt ? finForecast(stmt, plan, revenue) : null;
+  return { years, plan, baseYear, stmt, proj, appBase, growth, autoRevenue, manualRev, revenue, fc };
+}
+const finWon = (v) => `${Math.round(Number(v) || 0).toLocaleString("ko-KR")}원`;
+const finEok = (v) => { const x = Number(v) || 0, a = Math.abs(x); return a >= 1e8 ? `${(x / 1e8).toFixed(2)}억` : a >= 1e4 ? `${Math.round(x / 1e4).toLocaleString("ko-KR")}만` : `${Math.round(x).toLocaleString("ko-KR")}`; };
+const finPct = (v, d = 1) => `${((Number(v) || 0) * 100).toFixed(d)}%`;
+// 금액 입력 칸 — 쉼표를 찍어 보여 주고 숫자만 받는다(음수 허용 선택)
+function FinNum({ value, onChange, placeholder = "0", allowNeg = false, width = 150, ariaLabel, suffix = "원" }) {
+  const show = value === "" || value == null ? "" : Number(value).toLocaleString("ko-KR");
+  return (
+    <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+      <input type="text" inputMode={allowNeg ? "text" : "numeric"} aria-label={ariaLabel} value={show} placeholder={placeholder}
+        onChange={e => { const raw = e.target.value.replace(/[^\d-]/g, ""); const neg = allowNeg && raw.startsWith("-"); const digits = raw.replace(/-/g, ""); onChange(digits === "" ? (neg ? "-" : "") : (neg ? -1 : 1) * Number(digits)); }}
+        style={{ width, height: 36, minHeight: 36, padding: "0 10px", fontSize: 13.5, textAlign: "right", fontVariantNumeric: "tabular-nums", borderRadius: 9 }}/>
+      {suffix && <span style={{ fontSize: 12, color: "var(--text3)" }}>{suffix}</span>}
+    </span>
+  );
+}
+function ProfitTaxView({ onBack, finance, setFinance, thisYear, monthValues, yearlyRevenue, darkMode }) {
+  const { years, plan, baseYear, stmt, proj, appBase, growth, autoRevenue, manualRev, revenue, fc } = React.useMemo(() => finContext(finance, thisYear, monthValues, yearlyRevenue), [finance, thisYear, monthValues, yearlyRevenue]);
+  const [editing, setEditing] = useState(false);       // 재무제표 숫자 고치기
+  const [draft, setDraft] = useState(null);            // 직접 입력·AI 읽기 결과(저장 전)
+  const [reading, setReading] = useState(false);
+  const [readErr, setReadErr] = useState("");
+  const [showStmt, setShowStmt] = useState(false);
+  const fileRef = useRef(null);
+  const setPlan = (patch) => setFinance(prev => { const f = prev && typeof prev === "object" ? prev : {}; return { ...f, plan: { ...(f.plan || {}), ...patch } }; });
+  const saveStmt = (s) => {
+    const y = Number(s.year) || thisYear - 1;
+    const clean = { year: y, entity: String(s.entity || "").slice(0, 60), bizType: s.bizType || "개인", revenue: Math.round(Number(s.revenue) || 0), cogs: Math.round(Number(s.cogs) || 0), sga: Math.round(Number(s.sga) || 0),
+      nonOpIncome: Math.round(Number(s.nonOpIncome) || 0), nonOpExpense: Math.round(Number(s.nonOpExpense) || 0), incomeTax: Math.round(Number(s.incomeTax) || 0), netIncome: Math.round(Number(s.netIncome) || 0),
+      sgaItems: (s.sgaItems || []).filter(x => x && x.name && x.amount).slice(0, 25), cogsItems: (s.cogsItems || []).filter(x => x && x.name && x.amount).slice(0, 12),
+      source: s.source || "manual", confidence: s.confidence || "", memo: String(s.memo || "").slice(0, 600), savedAt: Date.now() };
+    if (!(clean.revenue > 0)) { showToast("매출액을 넣어 주세요"); return false; }
+    setFinance(prev => { const f = prev && typeof prev === "object" ? prev : {}; return { ...f, statements: { ...(f.statements || {}), [y]: clean }, plan: { ...(f.plan || {}), baseYear: y } }; });
+    showToast(`${y}년 재무제표를 저장했습니다`, "success");
+    return true;
+  };
+  const removeStmt = (y) => { if (!window.confirm(`${y}년 재무제표를 지울까요?`)) return; setFinance(prev => { const f = prev && typeof prev === "object" ? prev : {}; const st = { ...(f.statements || {}) }; delete st[y]; return { ...f, statements: st }; }); };
+  const readFiles = async (fileList) => {
+    const list = Array.from(fileList || []).slice(0, 8); if (!list.length) return;
+    setReading(true); setReadErr("");
+    try {
+      const files = [];
+      for (const f of list) {
+        if (f.type === "application/pdf") {
+          const data = await new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(String(fr.result).split(",")[1] || ""); fr.onerror = () => rej(new Error("파일을 읽지 못했습니다")); fr.readAsDataURL(f); });
+          files.push({ name: f.name, type: "application/pdf", data });
+        } else if (f.type.startsWith("image/")) {
+          const url = await compressImage(f, 2200, 0.86);
+          files.push({ name: f.name, type: "image/jpeg", data: String(url).split(",")[1] || "" });
+        }
+      }
+      if (!files.length) { setReadErr("PDF 또는 사진 파일을 골라 주세요"); return; }
+      const r = await fetch("/api/fin/read", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ files, year: thisYear - 1 }) }).then(x => x.json()).catch(() => ({ ok: false, error: "서버에 연결하지 못했습니다" }));
+      if (!r.ok) { setReadErr(r.error || "읽지 못했습니다"); if (r.data && r.data.revenue) setDraft({ ...r.data, source: "ai" }); return; }
+      setDraft({ ...r.data, year: r.data.year || thisYear - 1, source: "ai" });
+    } catch (e) { setReadErr(e.message || "읽지 못했습니다"); }
+    finally { setReading(false); if (fileRef.current) fileRef.current.value = ""; }
+  };
+  const card = { padding: "18px 20px", borderRadius: 22 };
+  const h3 = { fontSize: 14, fontWeight: 800, color: "var(--text1)", display: "flex", alignItems: "center", gap: 8 };
+  const sub = { fontSize: 12, color: "var(--text3)", lineHeight: 1.6 };
+  const btn = (primary) => ({ height: 38, padding: "0 16px", borderRadius: 11, border: primary ? "none" : "1px solid var(--border)", background: primary ? "var(--accent)" : "var(--surface)", color: primary ? "#fff" : "var(--text1)", fontSize: 13, fontWeight: 700, cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap" });
+  const row = (label, right, opt = {}) => (
+    <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 0", borderTop: opt.first ? "none" : "1px solid var(--divider)", flexWrap: "wrap" }}>
+      <div style={{ flex: "1 1 180px", minWidth: 0 }}>
+        <div style={{ fontSize: 13, fontWeight: opt.strong ? 800 : 600, color: "var(--text1)" }}>{label}</div>
+        {opt.hint && <div style={{ fontSize: 11.5, color: "var(--text3)", marginTop: 2, lineHeight: 1.5 }}>{opt.hint}</div>}
+      </div>
+      <div style={{ fontSize: opt.strong ? 15 : 13.5, fontWeight: opt.strong ? 800 : 600, color: opt.color || "var(--text1)", fontVariantNumeric: "tabular-nums", textAlign: "right" }}>{right}</div>
+    </div>
+  );
+  const header = (
+    <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+      <button type="button" onClick={onBack} style={btn(false)}>← 대시보드</button>
+      <div style={{ flex: 1, minWidth: 200 }}>
+        <div style={{ fontSize: 20, fontWeight: 800, color: "var(--text1)", letterSpacing: "-0.01em" }}>실 순이익 · 종합소득세 예상</div>
+        <div style={sub}>{stmt ? `${baseYear}년 재무제표의 원가·비용 구조를 ${thisYear}년 매출에 대입한 예상입니다` : "전년 재무제표(손익계산서)를 넣으면 올해 순이익과 종합소득세를 예상합니다"}</div>
+      </div>
+      <input ref={fileRef} type="file" accept="application/pdf,image/*" multiple style={{ display: "none" }} onChange={e => readFiles(e.target.files)}/>
+      <button type="button" disabled={reading} onClick={() => fileRef.current && fileRef.current.click()} style={{ ...btn(true), opacity: reading ? 0.6 : 1 }}>{reading ? "AI가 읽는 중… (최대 2분)" : stmt ? "재무제표 다시 올리기" : "재무제표 올리기 (PDF·사진)"}</button>
+      <button type="button" onClick={() => setDraft({ year: thisYear - 1, bizType: "개인", source: "manual", sgaItems: [], cogsItems: [] })} style={btn(false)}>직접 입력</button>
+    </div>
+  );
+  // ── 재무제표 입력·확인 양식 (AI 읽기 결과 또는 직접 입력) ──
+  const stmtForm = (d, setD, onSave, onCancel) => {
+    const v = (k) => (d[k] === "" || d[k] == null ? "" : d[k]);
+    const num = (k) => Number(d[k]) || 0;
+    const diff = num("revenue") - num("cogs") - num("sga") + num("nonOpIncome") - num("nonOpExpense") - num("incomeTax") - num("netIncome");
+    const hasNet = d.netIncome !== "" && d.netIncome != null;
+    const F = (label, k, hint, neg) => row(label, <FinNum ariaLabel={label} value={v(k)} allowNeg={!!neg} onChange={x => setD({ ...d, [k]: x })}/>, { hint });
+    return (
+      <div className="card" style={{ ...card, border: "1.5px solid rgba(219,107,46,0.55)" }}>
+        <div style={{ ...h3, marginBottom: 4 }}><Icon name="quote" size={16}/>{d.source === "ai" ? "AI가 읽은 손익계산서 — 원본과 맞는지 확인해 주세요" : "손익계산서 직접 입력"}</div>
+        {d.source === "ai" && <div style={{ ...sub, marginBottom: 6 }}>읽은 확실도 <b style={{ color: "var(--text1)" }}>{d.confidence || "보통"}</b>{d.entity ? ` · ${d.entity}` : ""}{d.memo ? <> · <span style={{ color: "var(--warning-text)" }}>{d.memo}</span></> : null}</div>}
+        {row("회계연도", <span style={{ display: "inline-flex", gap: 8, alignItems: "center" }}>
+          <input type="number" aria-label="회계연도" value={d.year || ""} onChange={e => setD({ ...d, year: Number(e.target.value) || "" })} style={{ width: 90, height: 36, minHeight: 36, textAlign: "right", fontSize: 13.5, borderRadius: 9 }}/>
+          <select aria-label="사업자 구분" value={d.bizType || "개인"} onChange={e => setD({ ...d, bizType: e.target.value })} style={{ height: 36, minHeight: 36, fontSize: 13, borderRadius: 9 }}><option value="개인">개인사업자</option><option value="법인">법인</option></select>
+        </span>, { first: true })}
+        {F("매출액", "revenue", "부가세를 뺀 금액(손익계산서 맨 윗줄)")}
+        {F("매출원가", "cogs", "기초재고 + 당기매입·제조원가 − 기말재고")}
+        {F("판매비와관리비", "sga", "급여·임차료·운반비 등 합계")}
+        {F("영업외수익", "nonOpIncome", "이자수익·잡이익 등")}
+        {F("영업외비용", "nonOpExpense", "이자비용·잡손실 등")}
+        {(d.bizType === "법인") && F("법인세비용", "incomeTax")}
+        {F("당기순이익", "netIncome", "손실이면 − 를 붙여 주세요", true)}
+        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginTop: 12 }}>
+          {hasNet && num("revenue") > 0 && (Math.abs(diff) < 10
+            ? <span style={{ fontSize: 12.5, fontWeight: 800, color: "var(--positive-text)" }}>✓ 검산 맞음 (매출 − 원가 − 판관비 ± 영업외 = 순이익)</span>
+            : <span style={{ fontSize: 12.5, fontWeight: 800, color: "var(--warning-text)" }}>⚠ 검산 차이 {finWon(diff)} — 숫자를 다시 확인해 주세요</span>)}
+          <span style={{ flex: 1 }}/>
+          <button type="button" onClick={onCancel} style={btn(false)}>취소</button>
+          <button type="button" onClick={() => { const net = hasNet ? num("netIncome") : num("revenue") - num("cogs") - num("sga") + num("nonOpIncome") - num("nonOpExpense") - num("incomeTax"); onSave({ ...d, netIncome: net }); }} style={btn(true)}>이 숫자로 저장</button>
+        </div>
+      </div>
+    );
+  };
+  if (draft) return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 14, maxWidth: 860 }}>
+      {header}
+      {readErr && <div className="card" style={{ ...card, padding: "12px 16px", color: "var(--negative-text)", fontSize: 13, fontWeight: 700 }}>{readErr}</div>}
+      {stmtForm(draft, setDraft, (s) => { if (saveStmt(s)) { setDraft(null); setReadErr(""); } }, () => { setDraft(null); setReadErr(""); })}
+    </div>
+  );
+  if (!stmt) return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 14, maxWidth: 860 }}>
+      {header}
+      {readErr && <div className="card" style={{ ...card, padding: "12px 16px", color: "var(--negative-text)", fontSize: 13, fontWeight: 700 }}>{readErr}</div>}
+      <div className="card" style={{ ...card, padding: "28px 24px" }}>
+        <div style={{ fontSize: 16, fontWeight: 800, color: "var(--text1)" }}>{thisYear - 1}년 재무제표를 넣어 주세요</div>
+        <div style={{ ...sub, marginTop: 8, fontSize: 13 }}>
+          세무사에게 받은 결산 재무제표(손익계산서가 있는 PDF나 사진)를 올리면 AI가 매출·원가·판관비·순이익을 읽어 채웁니다. 읽은 숫자는 저장 전에 확인하고 고칠 수 있습니다.<br/>
+          파일은 읽는 데만 쓰고 보관하지 않으며, 숫자만 이 앱 자료에 저장됩니다. 파일이 없으면 「직접 입력」으로 여섯 줄만 넣어도 됩니다.
+        </div>
+        <div style={{ display: "flex", gap: 8, marginTop: 16, flexWrap: "wrap" }}>
+          <button type="button" disabled={reading} onClick={() => fileRef.current && fileRef.current.click()} style={{ ...btn(true), opacity: reading ? 0.6 : 1 }}>{reading ? "AI가 읽는 중… (최대 2분)" : "재무제표 올리기 (PDF·사진)"}</button>
+          <button type="button" onClick={() => setDraft({ year: thisYear - 1, bizType: "개인", source: "manual", sgaItems: [], cogsItems: [] })} style={btn(false)}>직접 입력</button>
+        </div>
+      </div>
+    </div>
+  );
+  const B = fc.base, T = fc.tax, isCorp = stmt.bizType === "법인";
+  const margin0 = stmt.revenue > 0 ? stmt.netIncome / stmt.revenue : 0, marginNow = B.revenue > 0 ? B.pre / B.revenue : 0;
+  const tile = (label, value, hint, opt = {}) => (
+    <div className="card" style={{ ...card, flex: opt.hero ? "1.4 1 260px" : "1 1 200px", minWidth: 0, ...(opt.hero ? { background: "#B4531D", color: "#fff" } : {}) }}>
+      <div style={{ fontSize: 12.5, fontWeight: 700, color: opt.hero ? "rgba(255,255,255,0.9)" : "var(--text2)" }}>{label}</div>
+      <div style={{ fontSize: opt.hero ? 34 : 24, fontWeight: 800, letterSpacing: "-0.02em", marginTop: 6, color: opt.hero ? "#fff" : (opt.color || "var(--text1)"), lineHeight: 1.15 }}>{value}</div>
+      {hint && <div style={{ fontSize: 12, marginTop: 6, lineHeight: 1.5, color: opt.hero ? "rgba(255,255,255,0.88)" : "var(--text3)" }}>{hint}</div>}
+    </div>
+  );
+  // 손익 비교 표의 한 줄 — 금액과 매출 대비 비율, 비율 막대
+  const plRow = (label, a, b, opt = {}) => {
+    const ra = stmt.revenue > 0 ? a / stmt.revenue : 0, rb = B.revenue > 0 ? b / B.revenue : 0;
+    return (
+      <tr style={{ borderTop: "1px solid var(--divider)" }}>
+        <td style={{ padding: "9px 8px 9px 0", fontSize: 13, fontWeight: opt.strong ? 800 : 600, color: "var(--text1)", whiteSpace: "nowrap" }}>{label}</td>
+        <td style={{ padding: "9px 8px", textAlign: "right", fontVariantNumeric: "tabular-nums", fontSize: 13, color: "var(--text2)", whiteSpace: "nowrap" }}>{finEok(a)}<span style={{ color: "var(--text3)", fontSize: 11.5 }}> · {finPct(ra)}</span></td>
+        <td style={{ padding: "9px 8px", textAlign: "right", fontVariantNumeric: "tabular-nums", fontSize: 13.5, fontWeight: opt.strong ? 800 : 700, color: "var(--text1)", whiteSpace: "nowrap" }}>{finEok(b)}<span style={{ color: "var(--text3)", fontSize: 11.5, fontWeight: 500 }}> · {finPct(rb)}</span></td>
+        <td style={{ padding: "9px 0 9px 8px", width: "28%", minWidth: 90 }}>
+          <div aria-hidden="true" style={{ height: 8, borderRadius: 4, background: "var(--surface2)", overflow: "hidden" }}><div style={{ width: `${Math.max(0, Math.min(100, Math.abs(rb) * 100))}%`, height: "100%", borderRadius: 4, background: opt.bar || "rgba(219,107,46,0.75)" }}/></div>
+        </td>
+      </tr>
+    );
+  };
+  // 절세 점검 — 입력값으로 계산되는 것만
+  const tips = [];
+  if (!isCorp) {
+    const mr = T.rate * 1.1;
+    const yRoom = Math.max(0, T.yellowCap - (Number(plan.yellow) || 0));
+    if (yRoom > 0) tips.push({ t: `노란우산공제 — 소득공제 한도 ${finEok(T.yellowCap)}원 중 ${finEok(Number(plan.yellow) || 0)}원 납입`, d: `남은 ${finEok(yRoom)}원을 12월 안에 넣으면 세금이 약 ${finEok(yRoom * mr)}원 줄어요 (지방세 포함)` });
+    const pRoom = Math.max(0, 9e6 - (Number(plan.pensionAcct) || 0));
+    if (pRoom > 0) tips.push({ t: `연금저축·IRP — 세액공제 한도 900만원 중 ${finEok(Number(plan.pensionAcct) || 0)}원 납입`, d: `남은 ${finEok(pRoom)}원을 넣으면 세금이 약 ${finEok(pRoom * T.cPensionRate * 1.1)}원 줄어요 (공제율 ${Math.round(T.cPensionRate * 100)}% + 지방세)` });
+    if (T.taxBase > 0 && T.from > 0 && T.taxBase - T.from < 20e6) tips.push({ t: `세율 구간 경계 근처 — 과세표준이 ${finEok(T.taxBase - T.from)}원 줄면 한 단계 아래 세율`, d: `지금 ${Math.round(T.rate * 100)}% 구간(${finEok(T.from)}원 초과)에 ${finEok(T.taxBase - T.from)}원 걸쳐 있어요` });
+    tips.push({ t: `지금 구간에서는 비용 100만원마다 세금 약 ${finEok(1e6 * mr)}원`, d: `연말 전에 써야 할 필요경비(증빙 있는 것)가 있으면 올해 안에 처리하는 편이 유리해요 — 한계세율 ${Math.round(T.rate * 100)}% + 지방세` });
+    if (fc.sincere) tips.push({ t: "성실신고확인 대상 가능성 — 신고·납부 기한이 6월 30일", d: `매출 ${finEok(B.revenue)}원이 ${plan.industry || "제조"}업 기준(${finEok(FIN_SINCERITY[plan.industry || "제조"])}원)을 넘어요. 확인 비용의 60%(한도 120만원) 세액공제, 의료비·교육비·월세 세액공제도 받을 수 있어요` });
+    if (T.interim > 0) tips.push({ t: `내년 11월 중간예납 예상 약 ${finEok(T.interim)}원`, d: "올해 결정세액의 절반이 내년 11월에 미리 고지돼요 — 자금 계획에 넣어 두세요" });
+  }
+  const P = (k) => (plan[k] === "" || plan[k] == null ? "" : plan[k]);
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+      {header}
+      {readErr && <div className="card" style={{ ...card, padding: "12px 16px", color: "var(--negative-text)", fontSize: 13, fontWeight: 700 }}>{readErr}</div>}
+      {editing && stmtForm({ ...stmt, ...(typeof editing === "object" ? editing : {}) }, (d) => setEditing(d), (s) => { if (saveStmt({ ...s, source: stmt.source })) setEditing(false); }, () => setEditing(false))}
+
+      {/* 결과 요약 */}
+      <div style={{ display: "flex", gap: 14, flexWrap: "wrap", alignItems: "stretch" }}>
+        {tile(isCorp ? `${thisYear}년 예상 순이익 (세전)` : `${thisYear}년 세후 실 순이익 예상`, `${finEok(isCorp ? B.pre : T.after)}원`,
+          isCorp ? `법인 재무제표라 종합소득세는 계산하지 않았어요 · 매출 대비 ${finPct(marginNow)}` : `세전 순이익 ${finEok(B.pre)}원 − 종합소득세·지방세 ${finEok(T.totalTax)}원 · 원가율 ±${(fc.band * 100).toFixed(1)}%p 면 ${finEok(fc.low.tax.after)}~${finEok(fc.high.tax.after)}원`, { hero: true })}
+        {tile(`${thisYear}년 예상 매출 (공급가)`, `${finEok(B.revenue)}원`, manualRev ? "직접 넣은 값" : growth != null ? `${baseYear}년 재무제표 매출 ${finEok(stmt.revenue)}원 × 앱 매출 추세 ${growth >= 1 ? "+" : ""}${((growth - 1) * 100).toFixed(1)}%` : `앱 매출 예상 ÷ 1.1 (${proj.method})`)}
+        {tile("예상 순이익 (세전)", `${finEok(B.pre)}원`, `매출 대비 ${finPct(marginNow)} · ${baseYear}년은 ${finPct(margin0)} (${finEok(stmt.netIncome)}원)`, { color: B.pre >= 0 ? "var(--positive-text)" : "var(--negative-text)" })}
+        {!isCorp && tile("종합소득세 + 지방소득세", `${finEok(T.totalTax)}원`, `과세표준 ${finEok(T.taxBase)}원 · ${Math.round(T.rate * 100)}% 구간 · 순이익의 ${finPct(T.effRate)}${T.prepaid > 0 ? ` · 기납부 빼고 ${finEok(T.due)}원` : ""}`)}
+      </div>
+
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(340px, 1fr))", gap: 14, alignItems: "start" }}>
+        {/* 손익 구조 비교 */}
+        <div className="card" style={card}>
+          <div style={{ ...h3, justifyContent: "space-between", flexWrap: "wrap" }}>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}><Icon name="barChart" size={16}/>손익 구조 — {baseYear}년 실적과 {thisYear}년 예상</span>
+            <span style={{ display: "inline-flex", gap: 6 }}>
+              {years.length > 1 && <select aria-label="기준 재무제표" value={baseYear} onChange={e => setPlan({ baseYear: Number(e.target.value) })} style={{ height: 32, minHeight: 32, fontSize: 12.5, borderRadius: 8 }}>{years.map(y => <option key={y} value={y}>{y}년 기준</option>)}</select>}
+              <button type="button" onClick={() => setShowStmt(v => !v)} style={{ ...btn(false), height: 32, padding: "0 12px", fontSize: 12 }}>{showStmt ? "세부 닫기" : "판관비 세부"}</button>
+              <button type="button" onClick={() => setEditing(true)} style={{ ...btn(false), height: 32, padding: "0 12px", fontSize: 12 }}>숫자 고치기</button>
+            </span>
+          </div>
+          <div style={{ overflowX: "auto", marginTop: 8 }}>
+            {/* 좁은 화면(휴대폰)에서는 비율 막대 칸을 빼서 「올해 예상」 칸이 옆으로 밀려 잘리지 않게 */}
+            <style>{`@media (max-width: 560px) { .fin-pl { min-width: 0 !important; } .fin-pl th:nth-child(4), .fin-pl td:nth-child(4), .fin-pl .fin-pl-wide { display: none; } .fin-pl th, .fin-pl td { padding-left: 4px !important; padding-right: 4px !important; white-space: normal !important; } }`}</style>
+            <table className="fin-pl" style={{ width: "100%", borderCollapse: "collapse", minWidth: 420 }}>
+              <thead><tr>
+                <th style={{ textAlign: "left", padding: "6px 8px 6px 0", fontSize: 11.5, color: "var(--text3)", fontWeight: 700 }}>항목</th>
+                <th style={{ textAlign: "right", padding: "6px 8px", fontSize: 11.5, color: "var(--text3)", fontWeight: 700 }}>{baseYear}년 실적<span className="fin-pl-wide"> · 매출 대비</span></th>
+                <th style={{ textAlign: "right", padding: "6px 8px", fontSize: 11.5, color: "var(--text3)", fontWeight: 700 }}>{thisYear}년 예상<span className="fin-pl-wide"> · 매출 대비</span></th>
+                <th style={{ textAlign: "left", padding: "6px 0 6px 8px", fontSize: 11.5, color: "var(--text3)", fontWeight: 700 }}>올해 비율</th>
+              </tr></thead>
+              <tbody>
+                {plRow("매출액", stmt.revenue, B.revenue, { strong: true, bar: "rgba(127,127,127,0.45)" })}
+                {plRow("매출원가", stmt.cogs, B.cogs)}
+                {plRow("판매비와관리비", stmt.sga, B.sga)}
+                {plRow("영업이익", stmt.revenue - stmt.cogs - stmt.sga, B.op, { strong: true, bar: "#00A37A" })}
+                {plRow("영업외 (수익 − 비용)", stmt.nonOpIncome - stmt.nonOpExpense, B.nonOpIncome - B.nonOpExpense, { bar: "rgba(127,127,127,0.45)" })}
+                {plRow("순이익 (세전)", stmt.netIncome + (stmt.incomeTax || 0), B.pre, { strong: true, bar: "#00A37A" })}
+              </tbody>
+            </table>
+          </div>
+          {showStmt && (
+            <div style={{ marginTop: 12, borderTop: "1px solid var(--divider)", paddingTop: 10 }}>
+              <div style={{ ...sub, marginBottom: 6 }}>판관비 세부 — 「고정」은 매출이 변해도 그대로, 「변동」은 매출을 따라 움직인다고 봅니다. 눌러서 바꿀 수 있어요.</div>
+              {(stmt.sgaItems || []).length === 0 ? <div style={sub}>세부 계정이 없어요. 재무제표를 올리면 AI가 읽어 채웁니다.</div> : (stmt.sgaItems || []).map((it, i) => (
+                <div key={i} style={{ display: "flex", alignItems: "center", gap: 8, padding: "5px 0", fontSize: 12.5 }}>
+                  <span style={{ flex: 1, minWidth: 0, color: "var(--text1)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{it.name}</span>
+                  <span style={{ fontVariantNumeric: "tabular-nums", color: "var(--text2)" }}>{finWon(it.amount)}</span>
+                  <button type="button" title="눌러서 고정 → 변동 → 혼합 순으로 바꾸기" onClick={() => { const next = it.kind === "고정" ? "변동" : it.kind === "변동" ? "혼합" : "고정"; setFinance(prev => { const f = prev || {}; const st = { ...(f.statements || {}) }; st[baseYear] = { ...st[baseYear], sgaItems: st[baseYear].sgaItems.map((x, k) => k === i ? { ...x, kind: next } : x) }; return { ...f, statements: st }; }); }}
+                    style={{ width: 46, height: 26, borderRadius: 8, border: "1px solid var(--border)", background: "var(--surface2)", color: "var(--text1)", fontSize: 11.5, fontWeight: 700, cursor: "pointer", fontFamily: "inherit" }}>{it.kind || "혼합"}</button>
+                </div>
+              ))}
+              <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 8 }}><button type="button" onClick={() => removeStmt(baseYear)} style={{ ...btn(false), height: 30, fontSize: 12, color: "var(--negative-text)" }}>{baseYear}년 재무제표 지우기</button></div>
+            </div>
+          )}
+          <div style={{ ...sub, marginTop: 10 }}>{stmt.source === "ai" ? "AI가 읽은 숫자" : "직접 넣은 숫자"}{stmt.entity ? ` · ${stmt.entity}` : ""} · {stmt.bizType || "개인"}사업자</div>
+        </div>
+
+        {/* 가정 조절 */}
+        <div className="card" style={card}>
+          <div style={h3}><Icon name="settings" size={16}/>가정 — 바꾸면 위 숫자가 바로 다시 계산돼요</div>
+          {row(`${thisYear}년 매출 (공급가)`, <span style={{ display: "inline-flex", gap: 6, alignItems: "center", flexWrap: "wrap", justifyContent: "flex-end" }}>
+            <select aria-label="매출 넣는 방식" value={manualRev ? "manual" : "auto"} onChange={e => setPlan({ revenueMode: e.target.value, ...(e.target.value === "manual" && !(Number(plan.revenueManual) > 0) ? { revenueManual: Math.round(autoRevenue / 1e6) * 1e6 } : {}) })} style={{ height: 36, minHeight: 36, fontSize: 12.5, borderRadius: 9 }}><option value="auto">자동</option><option value="manual">직접</option></select>
+            {manualRev ? <FinNum ariaLabel="올해 매출" value={P("revenueManual")} onChange={x => setPlan({ revenueManual: x })}/> : <b>{finEok(autoRevenue)}원</b>}
+          </span>, { first: true, hint: growth != null ? `자동 = ${baseYear}년 재무제표 매출 × 앱에서 본 매출 추세(올해 연말 예상 ${finEok(proj.projected)} ÷ ${baseYear}년 ${finEok(appBase)}). 연말 예상은 ${proj.done}월까지 실적을 ${proj.method}으로 늘린 값` : `자동 = 앱의 올해 매출 예상(${finEok(proj.projected)}) ÷ 1.1` })}
+          {row("원가율 조정", <span style={{ display: "inline-flex", gap: 8, alignItems: "center" }}>
+            <input type="range" aria-label="원가율 조정" min={-8} max={8} step={0.5} value={Number(plan.cogsAdjPt) || 0} onChange={e => setPlan({ cogsAdjPt: Number(e.target.value) })} style={{ width: 130 }}/>
+            <b style={{ minWidth: 92, textAlign: "right" }}>{finPct(fc.cogsRate)} <span style={{ color: "var(--text3)", fontWeight: 600, fontSize: 11.5 }}>({(Number(plan.cogsAdjPt) || 0) >= 0 ? "+" : ""}{(Number(plan.cogsAdjPt) || 0).toFixed(1)}%p)</span></b>
+          </span>, { hint: `${baseYear}년 원가율 ${finPct(fc.cogsRate0)} — 원단값·공임이 올랐으면 +, 단가를 올렸으면 − 쪽으로` })}
+          {row("판관비 중 고정비 비중", <span style={{ display: "inline-flex", gap: 8, alignItems: "center" }}>
+            <input type="range" aria-label="고정비 비중" min={0} max={100} step={5} value={Math.round(fc.fixedShare * 100)} onChange={e => setPlan({ fixedShare: Number(e.target.value) })} style={{ width: 130 }}/>
+            <b style={{ minWidth: 44, textAlign: "right" }}>{Math.round(fc.fixedShare * 100)}%</b>
+            {plan.fixedShare != null && plan.fixedShare !== "" && <button type="button" onClick={() => setPlan({ fixedShare: "" })} style={{ ...btn(false), height: 28, padding: "0 8px", fontSize: 11.5 }}>자동</button>}
+          </span>, { hint: fc.autoFixed != null ? `자동 = 판관비 세부 계정으로 계산한 ${Math.round(fc.autoFixed * 100)}% (급여·임차료 등은 고정, 운반비 등은 변동)` : "세부 계정이 없어 기본 70%로 봅니다" })}
+          {row("고정비 증가율", <span style={{ display: "inline-flex", gap: 4, alignItems: "center" }}><input type="number" aria-label="고정비 증가율" step={1} value={P("fixedGrowth")} placeholder="0" onChange={e => setPlan({ fixedGrowth: e.target.value === "" ? "" : Number(e.target.value) })} style={{ width: 80, height: 36, minHeight: 36, textAlign: "right", fontSize: 13.5, borderRadius: 9 }}/><span style={{ fontSize: 12, color: "var(--text3)" }}>%</span></span>, { hint: "직원을 늘렸거나 임차료·급여가 오른 만큼" })}
+          {row("세무조정 (순이익 → 소득금액)", <FinNum ariaLabel="세무조정" value={P("adjust")} allowNeg onChange={x => setPlan({ adjust: x })}/>, { hint: "접대비 한도초과·감가상각 차이 등. 모르면 0 — 작년 신고서의 「소득금액 − 당기순이익」을 넣으면 가장 정확해요" })}
+        </div>
+      </div>
+
+      {!isCorp && (
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(340px, 1fr))", gap: 14, alignItems: "start" }}>
+          {/* 세금 계산 내역 */}
+          <div className="card" style={card}>
+            <div style={h3}><Icon name="calc" size={16}/>종합소득세 계산 내역 ({thisYear}년 귀속 예상)</div>
+            {row("사업소득금액", finWon(T.biz), { first: true, hint: "예상 순이익(세전) ± 세무조정" })}
+            {row("다른 종합소득", <FinNum ariaLabel="다른 종합소득" value={P("otherIncome")} onChange={x => setPlan({ otherIncome: x })}/>, { hint: "근로·임대·이자배당(2천만 초과분) 등 소득금액. 없으면 0" })}
+            {row("인적공제", <span style={{ display: "inline-flex", gap: 6, alignItems: "center" }}><input type="number" aria-label="공제 대상 인원" min={1} max={12} value={P("dependents") === "" ? 1 : P("dependents")} onChange={e => setPlan({ dependents: Math.max(1, Number(e.target.value) || 1) })} style={{ width: 64, height: 36, minHeight: 36, textAlign: "right", fontSize: 13.5, borderRadius: 9 }}/><span style={{ fontSize: 12, color: "var(--text3)" }}>명 × 150만 = {finEok(T.dPerson)}원</span></span>, { hint: "본인 포함 기본공제 대상(배우자·부양가족)" })}
+            {row("국민연금 납부액", <FinNum ariaLabel="국민연금" value={P("pension")} onChange={x => setPlan({ pension: x })}/>, { hint: "올해 낸 금액 전액 공제" })}
+            {row("노란우산공제 납입액", <FinNum ariaLabel="노란우산" value={P("yellow")} onChange={x => setPlan({ yellow: x })}/>, { hint: `한도 ${finEok(T.yellowCap)}원까지 공제 → ${finEok(T.dYellow)}원 반영` })}
+            {row("그 밖의 소득공제", <FinNum ariaLabel="기타 소득공제" value={P("otherDeduct")} onChange={x => setPlan({ otherDeduct: x })}/>, {})}
+            {row("과세표준", finWon(T.taxBase), { strong: true, hint: `종합소득금액 ${finEok(T.total)}원 − 소득공제 ${finEok(T.deduct)}원` })}
+            <div aria-hidden="true" style={{ display: "flex", gap: 2, margin: "4px 0 2px" }}>
+              {FIN_TAX_BRACKETS.map((b, i) => <div key={i} title={`${Math.round(b[1] * 100)}%`} style={{ flex: 1, height: 8, borderRadius: 3, background: i < T.idx ? "rgba(219,107,46,0.4)" : i === T.idx ? "#DB6B2E" : "var(--surface2)" }}/>)}
+            </div>
+            <div style={{ display: "flex", gap: 2, fontSize: 10.5, color: "var(--text3)", fontVariantNumeric: "tabular-nums" }}>
+              {FIN_TAX_BRACKETS.map((b, i) => <div key={i} style={{ flex: 1, textAlign: "center", fontWeight: i === T.idx ? 800 : 500, color: i === T.idx ? "var(--text1)" : "var(--text3)" }}>{Math.round(b[1] * 100)}%</div>)}
+            </div>
+            {row("산출세액", finWon(T.calc), { hint: `${Math.round(T.rate * 100)}% 구간 (과세표준 ${finEok(T.from)}원 초과${Number.isFinite(T.upTo) ? ` ~ ${finEok(T.upTo)}원` : ""})` })}
+            {row("연금저축·IRP 납입액", <FinNum ariaLabel="연금계좌" value={P("pensionAcct")} onChange={x => setPlan({ pensionAcct: x })}/>, { hint: `한도 900만원 × ${Math.round(T.cPensionRate * 100)}% → 세액공제 ${finEok(T.cPension)}원` })}
+            {row("성실신고확인 비용", <FinNum ariaLabel="성실신고확인 비용" value={P("sincerityFee")} onChange={x => setPlan({ sincerityFee: x })}/>, { hint: `60%(한도 120만원) 세액공제 → ${finEok(T.cSincere)}원` })}
+            {row("그 밖의 세액공제·감면", <FinNum ariaLabel="기타 세액공제" value={P("otherCredit")} onChange={x => setPlan({ otherCredit: x })}/>, { hint: "자녀·기부금·중소기업 특별세액감면 등" })}
+            {row("결정세액", finWon(T.decided), { strong: true, hint: `산출세액 − 세액공제 ${finEok(T.credits)}원 (표준세액공제 7만원 포함)` })}
+            {row("지방소득세 (10%)", finWon(T.local), {})}
+            {row("총 부담세액", finWon(T.totalTax), { strong: true, color: "#DB6B2E" })}
+            {row("이미 낸 세금", <FinNum ariaLabel="기납부세액" value={P("prepaid")} onChange={x => setPlan({ prepaid: x })}/>, { hint: "11월 중간예납 · 원천징수된 세금" })}
+            {row(`내년 ${fc.sincere ? "6" : "5"}월 납부 예상`, finWon(T.due), { strong: true, color: T.due >= 0 ? "var(--text1)" : "var(--positive-text)", hint: T.due < 0 ? "환급 예상" : `${fc.sincere ? "성실신고확인 대상이면 6월 30일" : "5월 31일"}까지` })}
+            {row("업종 (성실신고 기준)", <select aria-label="업종" value={plan.industry || "제조"} onChange={e => setPlan({ industry: e.target.value })} style={{ height: 36, minHeight: 36, fontSize: 13, borderRadius: 9 }}><option value="제조">제조 (7.5억)</option><option value="도소매">도소매 (15억)</option><option value="서비스">서비스 (5억)</option></select>, {})}
+          </div>
+
+          {/* 절세 점검 + 범위 */}
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div className="card" style={card}>
+              <div style={h3}><Icon name="lightbulb" size={16}/>연말 전에 볼 것</div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 10 }}>
+                {tips.map((x, i) => (
+                  <div key={i} style={{ padding: "10px 12px", borderRadius: 12, background: "var(--surface2)" }}>
+                    <div style={{ fontSize: 13, fontWeight: 800, color: "var(--text1)", lineHeight: 1.5 }}>{x.t}</div>
+                    <div style={{ fontSize: 12, color: "var(--text2)", marginTop: 3, lineHeight: 1.6 }}>{x.d}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+            <div className="card" style={card}>
+              <div style={h3}><Icon name="trendingUp" size={16}/>원가율에 따른 범위</div>
+              <div style={{ overflowX: "auto", marginTop: 8 }}>
+                <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 380, fontVariantNumeric: "tabular-nums" }}>
+                  <thead><tr>{["", `원가율 +${(fc.band * 100).toFixed(1)}%p`, "기본", `원가율 −${(fc.band * 100).toFixed(1)}%p`].map((t, i) => <th key={i} style={{ textAlign: i ? "right" : "left", padding: "6px 6px", fontSize: 11.5, color: "var(--text3)", fontWeight: 700 }}>{t}</th>)}</tr></thead>
+                  <tbody>
+                    {[["순이익 (세전)", fc.low.pre, B.pre, fc.high.pre], ["세금 (지방세 포함)", fc.low.tax.totalTax, T.totalTax, fc.high.tax.totalTax], ["세후 실 순이익", fc.low.tax.after, T.after, fc.high.tax.after]].map((r, i) => (
+                      <tr key={i} style={{ borderTop: "1px solid var(--divider)" }}>
+                        <td style={{ padding: "8px 6px", fontSize: 12.5, fontWeight: i === 2 ? 800 : 600, color: "var(--text1)" }}>{r[0]}</td>
+                        {[1, 2, 3].map(k => <td key={k} style={{ padding: "8px 6px", textAlign: "right", fontSize: 13, fontWeight: k === 2 || i === 2 ? 800 : 600, color: "var(--text1)" }}>{finEok(r[k])}</td>)}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+      <div style={{ ...sub, padding: "0 4px 8px" }}>
+        이 화면은 전년 재무제표 구조가 올해도 비슷하다고 보고 낸 <b>예상치</b>입니다. 실제 세금은 결산·세무조정 뒤에 정해지니 신고 전에는 세무사 확인이 필요합니다.
+        세율은 2023년 이후 귀속 종합소득세 기본세율(6~45%)을 썼고, 건강보험료·이월결손금·기장세액공제·각종 감면은 넣은 값 말고는 반영하지 않았습니다.{isCorp ? " 법인은 종합소득세가 아니라 법인세 대상이라 세금 계산을 빼고 순이익만 예상했습니다." : ""}
+      </div>
+    </div>
+  );
+}
+
 function SalesDetailView({ onBack, thisYear, months12, monthLabels, monthValues, monthlyRevOrders, monthlyRevLedger = {}, monthSource = [], monthlySales, setMonthlySales, orders, darkMode }) {
   const chartRef = useRef(null);
   const chartInst = useRef(null);
@@ -7813,7 +8243,7 @@ function useFxRate() {
   return { fx, fxErr, fxPrev, krw, diff, pct, flat, up, updStr, live, basis };
 }
 
-function DashboardTab({ products, setProducts, materials, setMaterials, laborItems, setLaborItems, orders, setOrders, monthlySales, setMonthlySales, darkMode, setTab, setActiveProdId, clients = [], ledgers = {}, clientAR = {}, accounts = [], fabricIntakes = [], scheduledExpenses = [], stock = null }) {
+function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, setProducts, materials, setMaterials, laborItems, setLaborItems, orders, setOrders, monthlySales, setMonthlySales, darkMode, setTab, setActiveProdId, clients = [], ledgers = {}, clientAR = {}, accounts = [], fabricIntakes = [], scheduledExpenses = [], stock = null }) {
   const [newOrder, setNewOrder] = useState({ date: new Date().toISOString().slice(0,10), productName: "", qty: "1", unitPrice: "", client: "", clientId: "", note: "", paymentDue: "", paidDate: "" });
   const [selectedOrderIds, setSelectedOrderIds] = useState(new Set());
   const [showOrderForm, setShowOrderForm] = useState(false);
@@ -8237,6 +8667,9 @@ function DashboardTab({ products, setProducts, materials, setMaterials, laborIte
       darkMode={darkMode}
     />;
   }
+  if (detailView === "profit") {
+    return <ProfitTaxView onBack={() => setDetailView(null)} finance={finance} setFinance={setFinance} thisYear={thisYear} monthValues={monthValues} yearlyRevenue={yearlyRevenue} darkMode={darkMode}/>;
+  }
   if (detailView === "orders") {
     return <OrdersDetailView
       onBack={()=>setDetailView(null)}
@@ -8435,7 +8868,18 @@ function DashboardTab({ products, setProducts, materials, setMaterials, laborIte
             {kpi("kpi_unpaid", "총 미수금", Math.round(totalUnpaidAmt).toLocaleString()+"원", unpaidCount+"곳 (장부 자동연동)", null,
               { hero: true, grow: 1.3, action: { label: "거래처별 미수금 보기", onClick: () => { save("frw_ledger_subtab", "ar"); setTab && setTab("ledger"); } } })}
             {kpi("kpi_cash", "현금 잔고", Math.round(cashTotal).toLocaleString()+"원", cashCount>0?cashCount+"개 계좌 합계":"등록된 계좌 없음", cashTotal>0?"var(--positive-text)":null, { icon: "treasury" })}
-            {kpi("kpi_profit", "추정 매출이익", (yearSupply>0 && avgMarginMix>0)?Math.round(estimatedProfit).toLocaleString()+"원":"—", (yearSupply>0 && avgMarginMix>0)?`${thisYear}년 공급가 ${Math.round(yearSupply/10000).toLocaleString()}만원 × 마진 ${avgMarginMix.toFixed(1)}% (등급 비중 A50·B20·C20·D10 · 원가=원단+공임+관리비 · 운영비 미반영)`:"연매출 또는 제품 마진 입력 필요", (yearSupply>0 && avgMarginMix>0)?(estimatedProfit>0?"var(--positive-text)":"var(--negative-text)"):null, { icon: "coins" })}
+            {(() => {
+              // 재무제표가 들어 있으면 그 구조로 낸 「세후 실 순이익 예상」을, 없으면 예전 「추정 매출이익」(제품 마진 평균)을 보여 준다
+              const fx = finContext(finance, thisYear, monthValues, yearlyRevenue);
+              const open = { label: fx.stmt ? "계산 내역 · 세금 보기" : "재무제표로 실 순이익 · 종소세 예상", onClick: () => setDetailView("profit") };
+              if (fx.stmt && fx.fc) {
+                const corp = fx.stmt.bizType === "법인", v = corp ? fx.fc.base.pre : fx.fc.tax.after;
+                return kpi("kpi_profit", corp ? "예상 순이익 (세전)" : "세후 실 순이익 예상", Math.round(v).toLocaleString() + "원",
+                  corp ? `${fx.baseYear}년 재무제표 기준 · 매출 ${finEok(fx.fc.base.revenue)}원 예상` : `${fx.baseYear}년 재무제표 기준 · 세전 ${finEok(fx.fc.base.pre)}원 − 종소세·지방세 ${finEok(fx.fc.tax.totalTax)}원`,
+                  v > 0 ? "var(--positive-text)" : "var(--negative-text)", { icon: "coins", wideMobile: true, action: open });
+              }
+              return kpi("kpi_profit", "추정 매출이익", (yearSupply>0 && avgMarginMix>0)?Math.round(estimatedProfit).toLocaleString()+"원":"—", (yearSupply>0 && avgMarginMix>0)?`${thisYear}년 공급가 ${Math.round(yearSupply/10000).toLocaleString()}만원 × 마진 ${avgMarginMix.toFixed(1)}% (등급 비중 A50·B20·C20·D10 · 원가=원단+공임+관리비 · 운영비 미반영)`:"연매출 또는 제품 마진 입력 필요", (yearSupply>0 && avgMarginMix>0)?(estimatedProfit>0?"var(--positive-text)":"var(--negative-text)"):null, { icon: "coins", wideMobile: true, action: open });
+            })()}
             {(() => {
               // 환율 카드 — 값/등락/갱신시각. 로딩·오류도 카드 안에서 그대로 알린다.
               if (fxErr && !fx) return kpi("kpi_fx", "원/달러 환율", "—", `불러오지 못했습니다 · ${fxErr}`, "var(--negative-text)", { icon: "trendingUp", wideMobile: true });
@@ -25189,6 +25633,8 @@ function App() {
   const [payrolls, setPayrolls] = useState(() => load("frw_payrolls", {}));
   const [leaves, setLeaves] = useState(() => load("frw_leaves", []));
   const [hrSettings, setHrSettings] = useState(() => load("frw_hr_settings", {}));
+  // 재무제표(손익계산서)와 순이익·종합소득세 예상 입력값 — 숫자는 코드가 아니라 여기(앱 자료)에만 둔다
+  const [finance, setFinance] = useState(() => { const v = load("frw_finance", {}); return v && typeof v === "object" && !Array.isArray(v) ? v : {}; });
   const [taxes, setTaxes] = useState(() => load("frw_taxes", [])); // 세무 관리 — 사업장별 세금 납부 기록
   // 2026년 7월 1차 건강보험료 고지 등록 (1회) — 국민건강보험공단 고지 내역서 기준.
   // 고지금액 35,766,480 = 건강 31,658,730 + 요양 4,107,750 (5인 개인별 합계와 일치 검산 완료).
@@ -25870,6 +26316,7 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
     if (d.payrolls !== undefined && d.payrolls && typeof d.payrolls === "object" && !Array.isArray(d.payrolls)) setPayrolls(d.payrolls);
     if (d.leaves !== undefined && Array.isArray(d.leaves)) setLeaves(d.leaves.filter(Boolean));
     if (d.hrSettings !== undefined && d.hrSettings && typeof d.hrSettings === "object" && !Array.isArray(d.hrSettings)) setHrSettings(d.hrSettings);
+    if (d.finance !== undefined && d.finance && typeof d.finance === "object" && !Array.isArray(d.finance)) setFinance(d.finance);
     if (d.taxes !== undefined) setTaxes(d.taxes);
     if (d.meetings !== undefined && Array.isArray(d.meetings)) setMeetings(d.meetings);
     if (d.recurringSchedules !== undefined) setRecurringSchedules(d.recurringSchedules);
@@ -26179,15 +26626,17 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
       } catch { /* 못 받으면 예전처럼 충돌로 둔다 */ }
     }
     // 그 밖의 섹션(일정·장부·발주·매입…) — 끊긴 동안 이 기기에서 고친 것을 서버 최신본과 합친다 (기준값이 있을 때만)
-    const mergedGeneric = [];
+    const mergedGeneric = []; let fullCloud = null;
     for (const s of [...conflicts]) {
       if (MERGE_SECTIONS.includes(s) || SYNC_NO_MERGE.has(s) || !serverRevs || serverRevs[s] == null) continue;
       const box = getSyncBase(s); if (!box) continue;
       try {
+        // 그 섹션만 받아 본다. 서버가 아직 옛 버전이라 못 주면(404) 전체를 받아 그 섹션을 꺼낸다.
+        let theirs;
         const r = await fetch(`${FB_URL}/section/${s}`, { cache: "no-store" });
-        if (!r.ok) continue;
-        const raw = await r.json();
-        const g = syncMergeSafe(box.v, cur[s], raw == null ? null : fbUnescapeKeys(raw), serverSigs && serverSigs[s]);
+        if (r.ok) { const raw = await r.json(); theirs = raw == null ? null : fbUnescapeKeys(raw); }
+        else { if (!fullCloud) fullCloud = await cloudLoad(); if (!fullCloud) continue; theirs = fullCloud[s] === undefined ? null : fullCloud[s]; }
+        const g = syncMergeSafe(box.v, cur[s], theirs, serverSigs && serverSigs[s]);
         if (!g.ok) continue;
         mergedVals[s] = g.value; mergedGeneric.push(s);
         conflicts.splice(conflicts.indexOf(s), 1);
@@ -26305,8 +26754,9 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
     save("frw_bank_deposits", bankDeposits);
     save("frw_prod_trash", prodTrash);
     save("frw_company_seal", companySeal);
+    save("frw_finance", finance);
     // 섹션 key → 현재 값 매핑 (클라우드 top-level key 기준). dirty 판별·부분 푸시·백업에 공통 사용.
-    const cur = { materials, laborItems, products, apiKey, quoteHistory: savedQuotes, orders, clients, suppliers, purchaseOrders, fabricIntakes, monthlySales, bids, ledgers, clientAR, accounts, investments, cashFlows, scheduledExpenses, purchaseSubTabs, todos, notes, recurringSchedules, yearlyRevenue, purchaseDateMemos, stock, payables, bankDeposits, prodTrash, companySeal, taxes, meetings, dailyNotes, weeklyGoals, planner, employees, payrolls, leaves, hrSettings };
+    const cur = { materials, laborItems, products, apiKey, quoteHistory: savedQuotes, orders, clients, suppliers, purchaseOrders, fabricIntakes, monthlySales, bids, ledgers, clientAR, accounts, investments, cashFlows, scheduledExpenses, purchaseSubTabs, todos, notes, recurringSchedules, yearlyRevenue, purchaseDateMemos, stock, payables, bankDeposits, prodTrash, companySeal, taxes, meetings, dailyNotes, weeklyGoals, planner, employees, payrolls, leaves, hrSettings, finance };
     // 저장 페이로드는 항상 이 최신 스냅샷으로 만든다 (타이머가 걸린 시점의 옛 값이 아니라).
     latestSnapshot.current = cur;
     // 화면 값과 「그 값이 서버 몇 번째 판인지」를 같은 때에 보관한다 (따로 보관하면 어긋난 채 꺼질 수 있다)
@@ -26331,7 +26781,7 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
     markDirtyPersist();
     if (syncTimer.current) clearTimeout(syncTimer.current);
     syncTimer.current = setTimeout(() => { syncTimer.current = null; runSave(0); }, 600);
-  }, [materials, laborItems, products, apiKey, savedQuotes, orders, clients, suppliers, purchaseOrders, fabricIntakes, monthlySales, bids, ledgers, clientAR, accounts, investments, cashFlows, scheduledExpenses, purchaseSubTabs, todos, notes, recurringSchedules, yearlyRevenue, purchaseDateMemos, stock, payables, bankDeposits, prodTrash, companySeal, taxes, meetings, dailyNotes, weeklyGoals, planner, employees, payrolls, leaves, hrSettings, onlineRetryTick]);
+  }, [materials, laborItems, products, apiKey, savedQuotes, orders, clients, suppliers, purchaseOrders, fabricIntakes, monthlySales, bids, ledgers, clientAR, accounts, investments, cashFlows, scheduledExpenses, purchaseSubTabs, todos, notes, recurringSchedules, yearlyRevenue, purchaseDateMemos, stock, payables, bankDeposits, prodTrash, companySeal, taxes, meetings, dailyNotes, weeklyGoals, planner, employees, payrolls, leaves, hrSettings, finance, onlineRetryTick]);
 
   // 미저장 변경이 있는 채로 탭/창을 닫으려 하면 경고 (저장 대기·재시도 중이거나 에러 상태)
   useEffect(() => {
@@ -27532,6 +27982,9 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
       );
       case "dashboard": return (
         <DashboardTab
+          finance={finance}
+          setFinance={setFinance}
+          yearlyRevenue={yearlyRevenue}
           products={products}
           setProducts={setProducts}
           materials={materials}

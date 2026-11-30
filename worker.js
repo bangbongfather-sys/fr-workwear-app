@@ -28,6 +28,7 @@ import { invoiceOcr } from "./worker-src/invoice.js";
 import { handleMcp, ecountStatus, ecountRelayKey, ecountRelayPush, ecountRequest, ecountPending, stockMoves } from "./worker-src/mcp.js";
 import { upcomingPays, payLines } from "./worker-src/hr.js";
 import { handleVoicePublic, handleVoiceApp } from "./worker-src/voice.js";
+import { finRead } from "./worker-src/finance.js";
 import { websalesPending, websalesPush, websalesRequest, websalesCancel, websalesBrief, websalesGhAuth, websalesAuthNeed, websalesAuthTake, websalesAuthGive } from "./worker-src/websales.js";
 import { handleFxApi } from "./worker-src/fx.js";
 import { newsFeed } from "./worker-src/news.js";
@@ -247,6 +248,11 @@ export default {
       catch (e) { return new Response(JSON.stringify({ ok: false, error: `서버 처리 실패: ${e?.message ?? e}` }), { status: 500, headers: corsHeaders }); }
     }
     // 명세서 사진 읽기 (매입 현황 「명세서 찍어 입고」) — GET: 서버 키 있는지 / POST {images,supplier,names}: 읽은 품목 (로그인 필요)
+    // 재무제표(손익계산서) PDF·사진 → 항목 읽기 (경영 대시보드 「실 순이익·종합소득세 예상」, 로그인 필요). 파일은 보관하지 않는다.
+    if (url.pathname === "/api/fin/read" && request.method === "POST") {
+      let b = {}; try { b = await request.json(); } catch { return new Response(JSON.stringify({ ok: false, error: "본문을 읽지 못했습니다" }), { status: 400, headers: corsHeaders }); }
+      return new Response(JSON.stringify(await finRead(env, b)), { headers: corsHeaders });
+    }
     if (url.pathname === "/api/intake/ocr") {
       if (request.method !== "POST") return new Response(JSON.stringify({ configured: !!env.ANTHROPIC_API_KEY }), { headers: corsHeaders });
       let b = {}; try { b = await request.json(); } catch { return new Response(JSON.stringify({ ok: false, error: "본문을 읽지 못했습니다" }), { status: 400, headers: corsHeaders }); }
@@ -496,8 +502,9 @@ async function handleFirebaseSync(request, env, url) {
   } else if (url.pathname === "/api/sync/sigs") {
     // 섹션별 내용 지문 {n,m} — 저장 전에 "사고 수준으로 줄어드는 저장"인지 판정하는 데 쓴다.
     fbPath = "/frw/_sigs.json";
-  } else if (/^\/api\/sync\/section\/(bankDeposits|clientAR|planner)$/.test(url.pathname)) {
-    // 충돌 자동 병합용 — 그 섹션만 읽는다(GET 전용, 입금내역·미수금 원장·플래너만)
+  } else if (/^\/api\/sync\/section\/[A-Za-z][A-Za-z0-9]{1,40}$/.test(url.pathname)) {
+    // 충돌 자동 병합용 — 그 섹션만 읽는다(GET 전용). 예전엔 입금내역·미수금 원장·플래너만 열려 있어,
+    // 끊긴 동안 고친 일정·장부 등을 다시 연결됐을 때 합치지 못했다(앱이 켜진 채 연결된 경우). 이름은 글자·숫자만(_revs 등 내부 키 제외).
     if (request.method !== "GET") return new Response(JSON.stringify({ error: "GET 만 됩니다" }), { status: 405, headers: corsHeaders });
     fbPath = `/frw/${url.pathname.split("/").pop()}.json`;
   } else if (url.pathname === "/api/sync/revs") {
