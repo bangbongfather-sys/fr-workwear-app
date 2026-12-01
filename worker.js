@@ -29,7 +29,7 @@ import { handleMcp, ecountStatus, ecountRelayKey, ecountRelayPush, ecountRequest
 import { upcomingPays, payLines } from "./worker-src/hr.js";
 import { handleVoicePublic, handleVoiceApp } from "./worker-src/voice.js";
 import { finRead } from "./worker-src/finance.js";
-import { websalesPending, websalesPush, websalesRequest, websalesCancel, websalesBrief, websalesGhAuth, websalesAuthNeed, websalesAuthTake, websalesAuthGive } from "./worker-src/websales.js";
+import { websalesPending, websalesPush, websalesRequest, websalesCancel, websalesBrief, websalesGhAuth, websalesAuthNeed, websalesAuthTake, websalesAuthGive, websalesAuthState } from "./worker-src/websales.js";
 import { handleFxApi } from "./worker-src/fx.js";
 import { newsFeed } from "./worker-src/news.js";
 import { handleBankApi } from "./worker-src/bank.js";
@@ -121,7 +121,7 @@ async function handleAuthApi(request, env, url) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
     // CORS preflight
@@ -241,7 +241,16 @@ export default {
       if (url.pathname.endsWith("/auth")) {
         if (request.method !== "POST") return new Response(JSON.stringify(await websalesAuthTake(env)), { headers: corsHeaders });
         let a = {}; try { a = await request.json(); } catch {}
-        return new Response(JSON.stringify(await websalesAuthNeed(env, a)), { headers: corsHeaders });
+        const need = await websalesAuthNeed(env, a);
+        // 앱을 닫아 둔 사람에게도 알린다 — 문자 자동 전달(아이폰 단축어)이 몇 초 안에 번호를 넘기면 알림은 보내지 않는다.
+        if (need && need.ok && !need.ready && ctx && ctx.waitUntil) ctx.waitUntil((async () => { try {
+          await new Promise((r) => setTimeout(r, a && a.error ? 800 : 7000));
+          if (await websalesAuthState(env) !== "need") return;
+          const hint = a && a.hint ? `${String(a.hint).slice(0, 20)} 번호로 ` : "";
+          await pushBroadcast(env, a && a.error ? "이카운트 인증번호가 맞지 않아요" : "이카운트 인증번호가 필요해요",
+            `${hint}온 문자의 숫자 6자리를 넣어 주세요. 이 알림을 누르면 입력 칸이 열려요 (4분 안).`, "/?tab=sales", undefined, "nj-ecount-auth");
+        } catch {} })());
+        return new Response(JSON.stringify(need), { headers: corsHeaders });
       }
       let b = {}; try { b = await request.json(); } catch { return new Response(JSON.stringify({ error: "본문을 읽지 못했습니다" }), { status: 400, headers: corsHeaders }); }
       try { return new Response(JSON.stringify(await websalesPush(env, b, dev)), { headers: corsHeaders }); }
@@ -989,11 +998,11 @@ async function pushSubId(endpoint) {
 }
 
 // 모든 구독에 같은 글을 보내고, 만료된 구독은 지운다.
-async function pushBroadcast(env, title, body, url, badge) {
+async function pushBroadcast(env, title, body, url, badge, tag) {
   const subs = (await fbGet(env, PUSH_PATH)) || {};
   const ids = Object.keys(subs);
   if (!ids.length) return { skip: "등록된 기기 없음" };
-  const payload = JSON.stringify({ title, body, url: url || "/", ...(typeof badge === "number" ? { badge } : {}) });
+  const payload = JSON.stringify({ title, body, url: url || "/", ...(typeof badge === "number" ? { badge } : {}), ...(tag ? { tag } : {}) });
   let sent = 0, gone = 0; const errors = [];
   for (const id of ids) {
     const r = await sendWebPush(subs[id], payload, env);

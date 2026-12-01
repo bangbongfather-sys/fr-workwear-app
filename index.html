@@ -20151,6 +20151,48 @@ function CommandPalette({ onClose, tabs, onNav, commands, search, sideIds = null
 }
 
 // ── 이카운트 문자 인증 카드 (판매 로봇이 로그인할 때 인증번호를 물으면) — 판매 현황 화면과 앱 전체(다른 화면)에서 같이 쓴다 ──
+// 판매 현황 문자 인증을 「앱을 닫아 둬도」 되게 하는 두 가지 방법 안내
+//  ① 인증 문자 자동 전달 — 아이폰 단축어가 이카운트 인증 문자를 서버로 넘기면 로봇이 바로 이어 간다(번호를 칠 필요가 없다)
+//  ② 폰 알림 — 번호가 필요할 때 알림이 오고, 누르면 입력 칸이 열린다(아이폰 웹 앱은 알림 안에서 바로 글자를 넣을 수 없다)
+function EcountAuthAwayModal({ onClose }) {
+  const [cfg, setCfg] = useState(null);
+  useEffect(() => { let dead = false; fetch("/api/bank/smskey/status", { cache: "no-store" }).then(r => r.ok ? r.json() : null).then(j => { if (!dead) setCfg(j || { enabled: false }); }).catch(() => { if (!dead) setCfg({ enabled: false }); }); return () => { dead = true; }; }, []);
+  const hookUrl = cfg && cfg.token ? `${location.origin}/api/bank/sms/${cfg.token}` : "";
+  const copy = async () => { try { await navigator.clipboard.writeText(hookUrl); showToast("주소를 복사했습니다 — 단축어에 붙여 넣으세요", "success"); } catch { showToast(hookUrl); } };
+  const h = { fontSize: 14, fontWeight: 800, color: "var(--text1)", margin: "0 0 4px" }, sub = { fontSize: 12.5, color: "var(--text2)", lineHeight: 1.6 };
+  const step = (n, body) => <li style={{ display: "flex", gap: 9, fontSize: 12.5, lineHeight: 1.6, color: "var(--text2)" }}><span style={{ flexShrink: 0, width: 20, height: 20, borderRadius: 10, background: "var(--surface2)", color: "var(--text1)", fontSize: 11.5, fontWeight: 800, display: "inline-flex", alignItems: "center", justifyContent: "center", marginTop: 1 }}>{n}</span><span>{body}</span></li>;
+  const box = { padding: "14px 14px", borderRadius: 14, border: "1px solid var(--divider)", background: "var(--surface2)" };
+  // 판매 현황의 유리 카드 안에서 그리면 창이 그 카드에 갇혀(아래 메뉴 줄에 가려) 버린다 → 화면 맨 위층(body)에 띄운다
+  return ReactDOM.createPortal(
+    <HrModal title="앱을 닫아 둬도 인증되게 하기" onClose={onClose} footer={<><span style={{ flex: 1 }}/><button type="button" onClick={onClose} style={hrBtn(true)}>닫기</button></>}>
+      <div style={sub}>판매 로봇이 이카운트에 들어갈 때 문자 인증을 요구하면, 지금은 이 화면에서 번호를 넣어야 합니다. 아래 둘 중 하나를 해 두면 앱을 닫아 둬도 됩니다.</div>
+      <div style={{ ...box, marginTop: 12 }}>
+        <div style={h}>① 인증 문자 자동 전달 <span style={{ fontSize: 11.5, fontWeight: 700, color: "var(--positive-text)" }}>· 번호를 칠 필요 없음 (권장)</span></div>
+        <div style={sub}>아이폰이 이카운트 인증 문자를 받는 순간 <b>단축어</b>가 서버로 넘기고, 로봇이 그 번호로 바로 이어 갑니다. 은행 입금 문자 자동 등록과 같은 방식이고 같은 주소를 씁니다.</div>
+        <div style={{ marginTop: 8, fontSize: 12.5, fontWeight: 700, color: cfg && cfg.authAt ? (cfg.authOk ? "var(--positive-text)" : "var(--warning-text)") : "var(--text3)" }}>
+          {!cfg ? "확인하는 중…" : !cfg.enabled ? "아직 은행 문자 자동 등록이 꺼져 있어요 — 장부 › 입금내역에서 먼저 켜 주세요" : cfg.authAt ? `인증 문자를 마지막으로 받은 때: ${String(cfg.authAt).replace("T", " ").slice(0, 16)} — ${cfg.authNote || (cfg.authOk ? "로봇에 건넸습니다" : "건네지 못했습니다")}` : "아직 인증 문자가 넘어온 적이 없어요 — 아래대로 한 번만 만들어 두면 됩니다"}
+        </div>
+        {cfg && cfg.enabled && (
+          <ol style={{ listStyle: "none", margin: "10px 0 0", padding: 0, display: "flex", flexDirection: "column", gap: 7 }}>
+            {step(1, <><button type="button" onClick={copy} style={{ ...hrBtn(false), height: 30, padding: "0 10px", fontSize: 12 }}>주소 복사</button> 를 누릅니다. 이 주소는 비밀번호와 같습니다. 남에게 보내지 마세요.</>)}
+            {step(2, <>아이폰 <b>단축어</b> 앱 → 아래 <b>자동화</b> → <b>+</b> → <b>메시지</b></>)}
+            {step(3, <><b>메시지 포함</b>에 이카운트 인증 문자에 <b>항상 들어 있는 낱말</b>을 넣습니다 — 받은 문자를 열어 보고 <code>이카운트</code>나 <code>ECOUNT</code>처럼 그 문자에만 있는 낱말로 하세요. → <b>즉시 실행</b> 선택(실행 전 확인 끄기) → 다음<br/><span style={{ fontSize: 11.5, color: "var(--text3)" }}>그냥 <code>인증번호</code>로 하면 은행·카드 등 다른 곳의 인증 문자까지 서버로 넘어가니 피해 주세요.</span></>)}
+            {step(4, <><b>새로운 빈 자동화</b> → 동작 검색에서 <b>URL 콘텐츠 가져오기</b> 추가 → URL 칸에 복사한 주소 붙여 넣기</>)}
+            {step(5, <>그 동작의 <b>›</b>를 눌러 방법 <b>POST</b>, 본문 요청 <b>JSON</b> → 필드 추가 <b>텍스트</b>: 키 <code>text</code>, 값은 키보드 위 변수에서 <b>단축어 입력</b>(메시지 내용) 선택 → 완료</>)}
+            {step(6, <>다음에 「최신 내역 반영하기」를 누르고 앱을 닫아 보세요. 문자가 오면 저절로 진행되고, 이 창의 「마지막으로 받은 때」가 바뀝니다.</>)}
+          </ol>
+        )}
+        <div style={{ ...sub, fontSize: 11.5, color: "var(--text3)", marginTop: 8 }}>서버는 「인증」이라는 말과 6자리 숫자가 하나 든 문자만, 그리고 로봇이 기다리는 중일 때만 씁니다. 번호와 문자 내용은 기록하지 않습니다.</div>
+      </div>
+      <div style={{ ...box, marginTop: 12 }}>
+        <div style={h}>② 폰 알림 <span style={{ fontSize: 11.5, fontWeight: 700, color: "var(--text3)" }}>· 번호가 필요할 때 알려 줌</span></div>
+        <div style={sub}>인증번호가 필요해지면 폰에 「이카운트 인증번호가 필요해요」 알림이 옵니다. <b>알림을 누르면 판매 현황의 입력 칸이 바로 열립니다.</b> 아이폰의 웹 앱은 알림 안에서 바로 글자를 넣는 기능이 없어, 입력은 열린 화면에서 합니다. ①을 해 두면 번호가 자동으로 넘어가 이 알림은 오지 않습니다.</div>
+        <div style={{ marginTop: 10 }}><PhonePushCard/></div>
+      </div>
+    </HrModal>,
+    document.body
+  );
+}
 function SalesOtpCard({ au, code, setCode, sending, onSend, onCancel, onClose }) {
   const [, setTick] = useState(0);
   useEffect(() => { const t = setInterval(() => setTick(x => x + 1), 1000); return () => clearInterval(t); }, []);
@@ -20309,6 +20351,7 @@ function SalesTab({ pendingFile = null, clearPending, darkMode = false, clientsD
   // 「최신 내역 반영하기」 — 판매 로봇(맥)에 맡긴다. 기본 기간: 이번 달(월초 7일까지는 지난달부터) ~ 이번 달 말일.
   const [robot, setRobot] = useState(null);   // 판매 로봇 상태 { mac, req, last }
   const [robotCode, setRobotCode] = useState("");        // 이카운트 추가 보안 인증 — 문자로 온 인증번호
+  const [awayOpen, setAwayOpen] = useState(false);       // 「앱을 닫아 둬도 인증되게」 안내 창
   const [robotSending, setRobotSending] = useState(false);
   const [authPopClosed, setAuthPopClosed] = useState(0);   // 닫은 인증 팝업(그 요청의 at) — 번호가 틀려 다시 물으면 at 이 바뀌어 다시 뜬다
   const [, setAuthTick] = useState(0);
@@ -21374,7 +21417,9 @@ function SalesTab({ pendingFile = null, clearPending, darkMode = false, clientsD
                   : ghOk ? "이카운트가 문자로 본인 인증을 요구하면 여기에 인증번호 칸이 떠요 — 이 화면을 잠시 열어 두세요."
                   : ghCan ? "맥이 2분 안에 시작하지 않으면 다른 로봇이 이어받아요. 그때는 문자 인증번호를 물어볼 수 있어요."
                   : "이 화면을 닫아도 계속 진행돼요."}
+                {" "}<button type="button" onClick={() => setAwayOpen(true)} style={{ border: "none", background: "none", padding: 0, color: "var(--accent)", fontFamily: "inherit", fontSize: 12, fontWeight: 700, cursor: "pointer", textDecoration: "underline" }}>앱을 닫아 둬도 인증되게 하기</button>
               </div>
+              {awayOpen && <EcountAuthAwayModal onClose={() => setAwayOpen(false)}/>}
             </div>
             {need && (
               <form onSubmit={e => { e.preventDefault(); robotSendCode(); }} style={{ display: "flex", gap: 8, alignItems: "center" }}>
