@@ -1314,6 +1314,12 @@
     /* 펼친 듀오 가로 + 유리: 영상처럼 위 메뉴 줄의 판(바탕 막대)을 없애고 단추만 유리 알약으로 떠 있게 */
     body.glass.fold-landscape:not(.rail-r) .app-header { border-color: transparent !important; box-shadow: none !important; background: transparent !important; }
     body.glass.fold-landscape:not(.rail-r) .app-header::before, body.glass.fold-landscape:not(.rail-r) .app-header::after { display: none !important; }
+    /* 화면을 내리면 본문 글자·카드가 떠 있는 단추 바로 뒤로 지나가 글자끼리 겹쳐 보였다 → 판(막대)은 그대로 없이,
+       단추 줄 뒤만 위에서 아래로 옅어지는 흐림을 깐다. 맨 위에 있을 땐 풍경이 그대로 보이게 내렸을 때만(body.scrolled). */
+    body.glass.fold-landscape.scrolled:not(.rail-r) .app-header::after { display: block !important; left: -12px; right: -12px; height: auto;
+      top: calc(-1 * max(12px, env(safe-area-inset-top)) - 4px); bottom: -26px; z-index: -1;
+      background: linear-gradient(to bottom, rgba(12,14,22,0.46), rgba(12,14,22,0.18) 62%, rgba(12,14,22,0)); -webkit-backdrop-filter: blur(16px) saturate(1.2); backdrop-filter: blur(16px) saturate(1.2);
+      -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 56%, transparent 100%); mask-image: linear-gradient(to bottom, #000 0%, #000 56%, transparent 100%); }
     body.glass.fold-landscape:not(.rail-r) .app-header .header-top button:not(.ai-ask):not(.hdr-install), body.glass.fold-landscape:not(.rail-r) .app-header .header-top .sync-badge {
       background: rgba(18,20,28,0.42) !important; border: 1px solid rgba(255,255,255,0.16) !important; -webkit-backdrop-filter: blur(16px) saturate(1.4); backdrop-filter: blur(16px) saturate(1.4);
       box-shadow: 0 6px 18px rgba(0,0,0,0.22), inset 0 1px 0 rgba(255,255,255,0.12) !important; }
@@ -26195,12 +26201,19 @@ function App() {
   const [sideMenu, setSideMenu] = useState(false);                         // 헤더 「서브창」 메뉴
   const [vw, setVw] = useState(() => window.innerWidth);
   const [vh, setVh] = useState(() => window.innerHeight);
-  useEffect(() => { const on = () => { setVw(window.innerWidth); setVh(window.innerHeight); }; window.addEventListener("resize", on); window.addEventListener("orientationchange", on); return () => { window.removeEventListener("resize", on); window.removeEventListener("orientationchange", on); }; }, []);
+  useEffect(() => { const on = () => { setVw(window.innerWidth); setVh(window.innerHeight); }; window.addEventListener("resize", on); window.addEventListener("orientationchange", on);
+    // 사파리는 주소 줄이 접히고 펴질 때 창 크기 알림을 빠뜨리기도 한다 → 「보이는 화면」 크기가 바뀔 때도, 돌린 직후에도 한 번 더 잰다
+    const vvp = window.visualViewport; if (vvp) vvp.addEventListener("resize", on);
+    const late = () => { setTimeout(on, 350); setTimeout(on, 900); }; window.addEventListener("orientationchange", late); window.addEventListener("pageshow", on); return () => { if (vvp) vvp.removeEventListener("resize", on); window.removeEventListener("orientationchange", late); window.removeEventListener("pageshow", on); window.removeEventListener("resize", on); window.removeEventListener("orientationchange", on); }; }, []);
   // ── 폴더블(아이폰 듀오 등) 펼친 화면 — 손가락 화면 + 거의 정사각형(짧은 변 560 이상 · 긴 변 1100 이하).
   // 접은 화면(폭 ~460)은 지금 핸드폰 화면 그대로. 펼치면: 아이콘+이름 레일 상시 표시(햄버거·하단 독 대신),
   // 최소 폭 1024 해제, 서브창은 가로면 좌우 반반 · 세로면 위아래. iPad(긴 변 1133 이상)는 해당 없음.
   const coarse = typeof window !== "undefined" && window.matchMedia && window.matchMedia("(pointer: coarse)").matches;
-  const foldMode = coarse && Math.min(vw, vh) >= 560 && Math.max(vw, vh) <= 1100;
+  // 높이는 사파리의 주소 줄·탭 줄만큼 줄어든다(가로로 쥔 듀오: 671 → 550 안팎). 예전엔 「짧은 변 560 이상」을 창 크기로만 봐서,
+  // 주소 줄이 보이면 펼친 듀오를 못 알아보고 PC 화면(본문 최소 폭 1024 → 오른쪽이 잘리고, 내리면 메뉴·배경이 갈라짐)으로 그렸다.
+  // 기기 화면 자체의 짧은 변(주소 줄과 무관)이 560 이상이면, 창 높이가 줄어도 펼친 폴더블로 본다. 접은 화면(짧은 변 ~460)·핸드폰 가로는 해당 없음.
+  const scrShort = typeof window !== "undefined" && window.screen ? Math.min(window.screen.width || 0, window.screen.height || 0) : 0;
+  const foldMode = coarse && Math.max(vw, vh) <= 1100 && (Math.min(vw, vh) >= 560 || (scrShort >= 560 && vw >= 560 && vh >= 360));
   const foldLandscape = foldMode && vw > vh;
   useEffect(() => {
     document.body.classList.toggle("fold", foldMode);
@@ -26235,6 +26248,14 @@ function App() {
     document.body.classList.toggle("rail-r", railR);
     document.body.style.setProperty("--inset-r", `${insetR}px`);
   }, [railR, insetR]);
+  // 화면을 내렸는지 표시(body.scrolled) — 떠 있는 단추 줄 뒤 흐림처럼 「내렸을 때만」 보여야 하는 꾸밈에 쓴다
+  useEffect(() => {
+    let on = null, raf = 0;
+    const read = () => { raf = 0; const v = (window.scrollY || document.documentElement.scrollTop || 0) > 12; if (v !== on) { on = v; document.body.classList.toggle("scrolled", v); } };
+    const onScroll = () => { if (!raf) raf = requestAnimationFrame(read); };
+    read(); window.addEventListener("scroll", onScroll, { passive: true });
+    return () => { window.removeEventListener("scroll", onScroll); if (raf) cancelAnimationFrame(raf); };
+  }, []);
   // 사파리(터치)에서 입력 칸을 눌렀다 뗀 뒤 '보이는 화면'이 '기준 화면'보다 아래로 밀린 채 남는 일이 있다.
   // 그러면 위 메뉴 줄·왼쪽 레일·배경 사진(화면에 붙여 둔 것들)만 위로 올라가, 화면이 위아래로 갈라지고 아래쪽 바탕색이 달라 보인다.
   // 키보드가 내려갔는데도 밀림이 남아 있으면, 지금 보이는 자리 그대로 스크롤 기준을 다시 맞춘다.
