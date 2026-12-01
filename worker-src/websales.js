@@ -169,6 +169,10 @@ export async function websalesAuthNeed(env, b = {}) {          // 로봇 → 서
   await fbPut(env, REQ, { ...req, claim: req.claim ? { ...req.claim, ts: Date.now() } : req.claim, auth: { state: "need", hint: clip(b.hint, 30), at: Date.now(), error: clip(b.error, 120) } });
   return { ok: true };
 }
+export async function websalesAuthState(env) {                 // 지금 인증 단계 — "need"(번호 기다림) | "given" | "taken" | ""
+  const req = await fbGet(env, REQ).catch(() => null);
+  return req && req.atMs && req.auth ? String(req.auth.state || "") : "";
+}
 export async function websalesAuthTake(env) {                  // 로봇 → 서버: 넣은 번호가 있으면 받아 간다
   const req = await fbGet(env, REQ).catch(() => null);
   if (!req || !req.atMs) return { cancelled: true };

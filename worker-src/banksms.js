@@ -162,7 +162,8 @@ export async function handleBankSmsPublic(request, env, url) {
   text = text.slice(0, 4000);   // 여러 통이 붙어 와도 다 읽게
   // 이카운트 추가 보안 인증 문자(판매 로봇이 로그인할 때) — 판매 로봇에 건네고 끝. 은행 문자 기록에는 남기지 않는다.
   const auth = await websalesAuthFromSms(env, text);
-  if (auth) return json(auth);
+  // 받은 때와 결과만 남긴다(번호·문자 내용은 남기지 않는다) — 앱에서 「자동 전달이 되고 있는지」 보여 주려고
+  if (auth) { try { await fbPatch(env, SMS_CFG_PATH, { authAt: kstNow(), authOk: !!auth.ok, authNote: String(auth.note || "").slice(0, 60) }); } catch {} return json(auth); }
   const now = kstNow();
   const segs = splitBankSms(text, now.slice(0, 10)).slice(0, 10);
   const results = [];
@@ -177,7 +178,7 @@ export async function handleBankSmsAdmin(request, env, url) {
   const p = url.pathname.replace(/\/+$/, "");
   if (p === "/api/bank/smskey/status") {
     const log = (await fbGet(env, SMS_LOG_PATH)) || [];
-    return json({ enabled: !!cfg.token, token: cfg.token || null, biz: cfg.biz || "nj", acctHint: cfg.acctHint || "", at: cfg.at || null, lastAt: cfg.lastAt || null,
+    return json({ enabled: !!cfg.token, token: cfg.token || null, biz: cfg.biz || "nj", acctHint: cfg.acctHint || "", at: cfg.at || null, lastAt: cfg.lastAt || null, authAt: cfg.authAt || null, authOk: cfg.authOk !== false, authNote: cfg.authNote || "",
       log: (Array.isArray(log) ? log : Object.values(log)).filter(Boolean).slice(0, 15) });
   }
   if (p === "/api/bank/smskey/issue" && request.method === "POST") {
