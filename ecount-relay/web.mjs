@@ -14,6 +14,7 @@
 // 실행: node web.mjs check            — 회사 앱에 걸린 요청이 있을 때만 실행 (1분마다 launchd 가 부름)
 //       node web.mjs probe            — 지금 바로 정찰 (로그인 → 판매조회 메뉴까지 화면을 찍어 보냄)
 //       node web.mjs import 2024-12-13 2024-12-31
+//       node web.mjs stock            — 재고현황을 읽어 회사 앱 「재고 현황」에 반영 (맥 없이도 — GitHub 로봇)
 import { chromium } from "playwright-core";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -22,13 +23,14 @@ import { fileURLToPath } from "node:url";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 
-const VERSION = "2026-11-20-sms6";
+const VERSION = "2026-12-02-stock1";
 // 기다리는 시간(시험 때만 줄인다): 인증번호 기다림 횟수(1.5초마다), 첫 화면 「판매조회」 기다림(ms)
 const AUTH_POLLS = Number(process.env.NJ_AUTH_POLLS) || 176, HOME_WAIT = Number(process.env.NJ_HOME_WAIT) || 40000;
 const GH = !!process.env.GITHUB_ACTIONS;   // GitHub Actions 에서 도는 중
 const APP = process.env.NJ_APP || "https://fr-workwear-app.njsafety91.workers.dev";
 const DIR = process.env.NJ_DIR || (GH ? join(process.env.RUNNER_TEMP || "/tmp", "nj-ecount") : join(homedir(), "Library/Application Support/nj-ecount"));
 const LOGIN_URL = process.env.NJ_LOGIN_URL || "https://login.ecount.com/Login/";
+const LOGIN_HOST = (() => { try { return new URL(LOGIN_URL).hostname; } catch { return ""; } })();
 const CHROME = process.env.NJ_CHROME || (GH ? "/usr/bin/google-chrome" : "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
 const DEV = GH ? "github" : "office-mac";
 
@@ -81,7 +83,7 @@ if (cmd === "check") {
   const p = await api("/api/ecount/websales/pending");
   if (GH && p && p.error) { say("회사 앱이 받아 주지 않았습니다:", p.error); process.exit(1); }
   if (!p || !p.pending) { if (GH) say(p && p.busy ? "다른 로봇이 이미 처리 중 — 끝" : "걸린 요청 없음 — 끝"); process.exit(0); }
-  job = { mode: p.mode || "probe", from: p.from || "", to: p.to || "" };
+  job = { mode: p.mode || "probe", from: p.from || "", to: p.to || "", alsoStock: !!p.alsoStock };
   say("요청 받음", JSON.stringify(job));
   if (!GH) try {
     const self = fileURLToPath(import.meta.url);
@@ -90,17 +92,38 @@ if (cmd === "check") {
     if (latest.includes("NJ SAFETY") && latest !== readFileSync(self, "utf8")) {
       writeFileSync(self, latest);
       say("최신 로봇으로 바꿔 실행");
-      const rr = spawnSync(process.execPath, [self, job.mode, job.from, job.to], { stdio: "inherit", env: process.env });
+      const rr = spawnSync(process.execPath, [self, job.mode, job.from, job.to], { stdio: "inherit", env: { ...process.env, NJ_ALSO_STOCK: job.alsoStock ? "1" : "" } });
       process.exit(rr.status == null ? 1 : rr.status);
     }
   } catch (e) { say("최신본 확인 실패(있던 것으로 계속):", e.message); }
-} else job = { mode: cmd === "import" ? "import" : cmd === "authcheck" ? "authcheck" : "probe", from: a1, to: a2 };
+} else job = { mode: ["import", "authcheck", "stock"].includes(cmd) ? cmd : "probe", from: a1, to: a2, alsoStock: process.env.NJ_ALSO_STOCK === "1" };
 
 const COM = kc("nj-ecount-com"), ID = kc("nj-ecount-web-id"), PW = kc("nj-ecount-web-pw");
 const t0 = Date.now();
 const steps = [], shots = [], net = [], dialogs = [];
 let phase = 1;   // 어느 단계에서 주고받은 자료인지 (4 이상 = 판매조회 화면)
 let listReq = null;   // 판매조회 목록 요청 { url, headers, body }
+let stockCand = null; // 재고현황 목록 요청과 응답 { url, method, headers, body, list, total, keys } — phase 10~11 에 온 응답 중 품목코드(PROD_CD) 줄 목록
+const cleanH = (hs) => { const h = {}; for (const [k, v] of Object.entries(hs || {})) if (!/^(cookie|host|content-length|origin|referer|user-agent|accept-encoding|connection|sec-)/i.test(k)) h[k] = v; return h; };
+// 응답(JSON) 안에서 품목코드 열이 있는 가장 긴 줄 목록 찾기 — 이카운트는 열 이름 앞에 「표이름.」을 붙이기도 한다(SELL.PROD_DES 처럼)
+const colOf = (k) => String(k).split(".").pop().toUpperCase();
+function findRows(j) {
+  let best = null;
+  const walk = (o, d) => {
+    if (!o || typeof o !== "object" || d > 6) return;
+    if (Array.isArray(o)) {
+      const f = o.find((x) => x && typeof x === "object" && !Array.isArray(x));
+      if (f && Object.keys(f).some((k) => colOf(k) === "PROD_CD")) { if (!best || o.length > best.length) best = o; }
+      else for (const x of o.slice(0, 5)) walk(x, d + 1);
+      return;
+    }
+    for (const v of Object.values(o)) walk(v, d + 1);
+  };
+  walk(j, 0);
+  const D = j && j.Data;
+  return best ? { list: best, total: D && D.TotalCount != null && Number.isFinite(Number(D.TotalCount)) ? Number(D.TotalCount) : null } : null;
+}
+const unb64 = (raw) => { if (/^[A-Za-z0-9+/=\s]{40,}$/.test(String(raw).slice(0, 200))) { try { const t = Buffer.from(raw, "base64").toString("utf8"); if (/^[\[{]/.test(t.trim())) return t; } catch {} } return raw; };
 let browser = null, page = null;
 const out = { mode: job.mode, from: job.from, to: job.to, ok: false, error: "", version: VERSION };
 
@@ -180,6 +203,52 @@ async function fetchRange(from, to, dm, tweak = null) {
   return { rows, total, outside, keys, how: how.join(", ") };
 }
 
+// 붙잡은 재고현황 요청을 쪽 크기만 크게(·재고 0 품목도 포함) 해 다시 보내 전부 받는다 — 화면 안에서, 읽기만.
+// 다시 받기가 안 되면 화면이 처음 받은 목록으로(그게 전부일 때만). 결과는 서버의 재고 반영(buildStockItems)이 읽는 모양으로 바꿔 보낸다.
+async function stockAll(c) {
+  let body = c.body || ""; const how = [];
+  const sizeRe = /("(?:PAGE_?SIZE|PageSize|pageSize|ROW_?COUNT|RowCount|rowCount|PAGE_ROW_CNT|LIMIT_?CNT)"\s*:\s*)(\d+)/g;
+  const zeroRe = /("(?:ZERO_?FLAG|ZERO_?YN|ZERO_?QTY_?YN|ZERO_?CHK\w*|INCLUDE_?ZERO\w*)"\s*:\s*)"N"/gi;
+  const pageRe = /("(?:PAGE_?CURRENT|PAGE_?NO|PageNo|pageNo|PAGE_?INDEX|PageIndex|pageIndex|CURRENT_?PAGE|CurrentPage)"\s*:\s*)(\d+)/;
+  if (sizeRe.test(body)) { body = body.replace(sizeRe, (_, k) => `${k}1000`); how.push("쪽 크기 1000"); }
+  if (zeroRe.test(body)) { body = body.replace(zeroRe, (_, k) => `${k}"Y"`); how.push("재고 0 품목 포함"); }
+  let rows = [], total = null, replayErr = "";
+  if (c.method === "POST" && body) {
+    for (let pg = 1; pg <= 40; pg++) {
+      const b = pageRe.test(body) ? body.replace(pageRe, (_, k) => `${k}${pg}`) : body;
+      const txt = await page.evaluate(async ({ url, headers, b }) => { const r = await fetch(url, { method: "POST", headers, body: b, credentials: "include" }); return `${r.status}\n` + await r.text(); }, { url: c.url, headers: c.headers, b });
+      const st = txt.slice(0, txt.indexOf("\n")); const raw = unb64(txt.slice(txt.indexOf("\n") + 1));
+      let got = null; try { got = findRows(JSON.parse(raw)); } catch {}
+      if (!got) { replayErr = `${pg}쪽 응답을 읽지 못함 (${st})`; break; }
+      if (got.total != null) total = got.total;
+      rows.push(...got.list);
+      if (!got.list.length || !pageRe.test(body) || (total != null && rows.length >= total)) break;
+    }
+  } else replayErr = "다시 보낼 수 없는 요청";
+  if (replayErr) { rows = c.list.slice(); total = c.total; how.push(`다시 받기 안 됨(${replayErr}) — 화면이 받은 목록 그대로`); }
+  const R = rows.map((o) => { const n = {}; for (const [k, v] of Object.entries(o || {})) { const kk = colOf(k); if (!(kk in n) || n[kk] === "" || n[kk] == null) n[kk] = v; } return n; });
+  const first = R.find((x) => String(x.PROD_CD ?? "").trim()) || {};
+  const keys = Object.keys(first).join(", ").slice(0, 600);
+  if (total != null && rows.length < total) return { error: `이카운트는 ${total}줄이라는데 ${rows.length}줄만 받았습니다 — 반영하지 않았습니다`, keys, how: how.join(", ") };
+  if (total == null && [10, 15, 20, 25, 30, 40, 50, 100, 200, 300, 500, 1000].includes(rows.length)) return { error: `받은 줄 수(${rows.length})가 한 쪽 크기와 같아 전부인지 알 수 없습니다 — 반영하지 않았습니다`, keys, how: how.join(", ") };
+  const qtyKey = ["BAL_QTY", "STOCK_QTY", "INV_QTY", "QTY", "TOT_QTY", "BAL_QTY_SUM"].find((k) => k in first);
+  if (!qtyKey) return { error: `재고 목록에서 수량 열을 찾지 못했습니다 — 열 이름: ${keys}`, keys, how: how.join(", ") };
+  const num = (v) => Number(String(v ?? "").replace(/[,\s]/g, ""));
+  const inv = [], whs = new Map();
+  for (const x of R) {
+    const code = String(x.PROD_CD ?? "").trim(); if (!code) continue;      // 합계 줄 등
+    const qv = String(x[qtyKey] ?? "").trim(), q = num(qv); if (qv === "" || !Number.isFinite(q)) continue;
+    const wh = String(x.WH_CD ?? x.WH_DES ?? "").trim();
+    // 같은 품목이 여러 줄이면 창고가 서로 달라야 합친다 — 창고 구분이 없으면(소계 줄 등) 두 번 세게 되므로 반영하지 않는다
+    const s = whs.get(code);
+    if (s && (!wh || s.has(wh) || s.has(""))) return { error: `같은 품목이 창고 구분 없이 여러 줄 와서 합칠 수 없습니다 (품목코드 ${code}) — 반영하지 않았습니다`, keys, how: how.join(", ") };
+    whs.set(code, (s || new Set()).add(wh));
+    inv.push({ PROD_CD: code, BAL_QTY: q, PROD_DES: String(x.PROD_DES ?? x.PROD_NM ?? "").trim(), SIZE_DES: String(x.SIZE_DES ?? x.PROD_SIZE ?? x.SPEC ?? "").trim(), UNIT: String(x.UNIT ?? x.UNIT_DES ?? "").trim(), ...(wh ? { WH: wh } : {}) });
+  }
+  if (!inv.length) return { error: "재고 목록에 품목 줄이 없습니다 — 반영하지 않았습니다", keys, how: how.join(", ") };
+  return { inv, rows: rows.length, total, qtyKey, keys, how: how.join(", ") };
+}
+
 try {
   if (!COM || !ID || !PW) { out.error = GH ? "GitHub 저장소 Secrets 에 이카운트 회사코드·아이디·비밀번호(ECOUNT_COM_CODE · ECOUNT_WEB_ID · ECOUNT_WEB_PW)가 없습니다" : "맥 키체인에 이카운트 회사코드·아이디·비밀번호가 없습니다 — 판매 로봇 설치를 다시 실행하세요"; await finish(); }
   if (!existsSync(CHROME)) { out.error = `Chrome 을 찾지 못했습니다: ${CHROME}`; await finish(); }
@@ -191,8 +260,7 @@ try {
   // 판매조회 목록 요청(GetListXFormSlipCommon)을 붙잡아 둔다 — 같은 요청을 기간만 바꿔 다시 보내려고
   page.on("request", (q) => {
     try { if (/GetListXFormSlipCommon/i.test(q.url()) && q.method() === "POST" && !listReq) {
-      const h = {}; for (const [k, v] of Object.entries(q.headers())) if (!/^(cookie|host|content-length|origin|referer|user-agent|accept-encoding|connection|sec-)/i.test(k)) h[k] = v;
-      listReq = { url: q.url(), headers: h, body: q.postData() || "" };
+      listReq = { url: q.url(), headers: cleanH(q.headers()), body: q.postData() || "" };
     } } catch {}
   });
   page.on("dialog", async (d) => { dialogs.push(`[${d.type()}] ${d.message()}`); try { await d.dismiss(); } catch {} });
@@ -201,14 +269,20 @@ try {
     try {
       const rt = r.request().resourceType(); if (!["xhr", "fetch", "document"].includes(rt)) return;
       const u = r.url(); let host = ""; try { host = new URL(u).hostname; } catch {}
-      if (!/(^|\.)ecount\.com$/.test(host) || /resource(v3)?\.ecount\.com/.test(host) || net.length >= 80) return;
+      if (!(/(^|\.)ecount\.com$/.test(host) || host === LOGIN_HOST) || /resource(v3)?\.ecount\.com/.test(host)) return;   // LOGIN_HOST: 시험(가짜 이카운트) 때
+      if (net.length >= 80 && !(phase === 10 || phase === 11)) return;   // 기록은 80개까지 — 재고현황을 여는 동안은 자료를 붙잡아야 해서 계속 읽는다
       const ct = r.headers()["content-type"] || "";
       let body = ""; if (/json|text\/plain|keypack/.test(ct) && rt !== "document") { body = await r.text(); }
       // 이카운트는 응답을 base64 로 감싸 보내는 경우가 많다 — 풀어서 기록
       if (/^[A-Za-z0-9+/=\s]{40,}$/.test(body.slice(0, 200))) { try { const t = Buffer.from(body, "base64").toString("utf8"); if (/^[\[{]/.test(t.trim())) body = t; } catch {} }
       if (/passwd|password|PWD/i.test(body)) body = "(비밀번호 관련 응답 — 기록 안 함)";
-      const key = (phase >= 4 && /Sale|ESD|ESQ|Slip|Search|GetList/i.test(u)) || /second_auth/i.test(u);
-      net.push({ url: u, status: r.status(), type: `${rt} ${ct.split(";")[0]}`, body: body.slice(0, key ? 6000 : 500), key, phase });
+      // 재고현황 화면을 여는 중(phase 10~11)이면 품목코드 줄 목록이 든 응답을 붙잡는다 (가장 긴 것)
+      if ((phase === 10 || phase === 11) && rt !== "document" && /^[\[{]/.test(body.trim())) {
+        try { const got = findRows(JSON.parse(body)); if (got && got.list.length && (!stockCand || got.list.length > stockCand.list.length)) { const q = r.request();
+          stockCand = { url: u, method: q.method(), headers: cleanH(q.headers()), body: q.postData() || "", list: got.list, total: got.total, keys: Object.keys(got.list[0] || {}).join(", ").slice(0, 400) }; } } catch {}
+      }
+      const key = (phase >= 4 && /Sale|ESD|ESQ|Slip|Search|GetList/i.test(u)) || (phase >= 10 && /Inventory|Stock|Bal|GetList|ESZ|ESA|Prod/i.test(u)) || /second_auth/i.test(u);
+      if (net.length < 80 || (key && net.length < 95)) net.push({ url: u, status: r.status(), type: `${rt} ${ct.split(";")[0]}`, body: body.slice(0, key ? 6000 : 500), key, phase });
     } catch {}
   });
 
@@ -217,6 +291,49 @@ try {
   const until = async (fn, ms, step = 300) => { const t = Date.now(); for (;;) { let v = null; try { v = await fn(); } catch {} if (v) return v; if (Date.now() - t > ms) return null; await sleep(step); } };
   // 로그인이 끝났는지 — 주소가 로그인 화면(…/Login/, …/login/erp_login, …/erp_login_processor)을 벗어났는가
   const loggedIn = () => { try { const u = new URL(page.url()); return /^https?:$/.test(u.protocol) && !/login/i.test(u.pathname); } catch { return false; } };
+  // ── 재고현황 읽기 (mode "stock", 또는 판매 반영 끝에 「재고도 같이」) ──
+  // 이카운트 웹 「재고현황」을 열면 화면이 스스로 목록을 불러온다 — 그 응답 중 품목코드·수량 줄 목록을 붙잡아(stockCand) 전부 받는다.
+  // 읽기만 한다. 반영 전 검사(품목 수·총 수량·기존 품목과 겹치는 정도)는 회사 앱 서버가 한 번 더 한다. afterLogin = 막 로그인해 첫 화면을 기다려야 함
+  const readStock = async (afterLogin) => {
+    const t1 = Date.now();
+    stockCand = null;
+    const exact = (label) => async () => { for (const f of page.frames()) { try { const l = f.getByText(label, { exact: true }); const n = await l.count(); for (let i = 0; i < n; i++) if (await l.nth(i).isVisible()) return l.nth(i); } catch {} } return null; };
+    if (afterLogin) {
+      const ready = async () => (await exact("재고현황")()) || (await exact("판매조회")()) || (await findVisible(["#inputFavMSearch"]));
+      let ok = await until(ready, HOME_WAIT, 400);
+      if (!ok && loggedIn()) { await snap("S1 첫 화면 (1번째)", "메뉴가 안 보여 새로 고침", true); await page.reload({ waitUntil: "domcontentloaded", timeout: 45000 }).catch(() => {}); ok = await until(ready, HOME_WAIT, 400); }
+    }
+    let link = await until(exact("재고현황"), 1500, 300);
+    await snap("S1 재고현황 찾기", link ? "" : "첫 화면에 「재고현황」 글자가 없어 메뉴 검색으로", !link);
+    if (!link) {
+      const search = await findVisible(["#inputFavMSearch", "input[placeholder*='메뉴']"]);
+      if (!search) return { error: "재고현황으로 가는 글자·메뉴 검색 칸을 찾지 못했습니다 (화면 사진을 보고 맞춰야 함)" };
+      await search.click().catch(() => {}); await search.fill("").catch(() => {}); await search.type("재고현황", { delay: 120 });
+      link = await until(async () => { for (const f of page.frames()) { try { const l = f.locator("li, a, [role=option]").filter({ hasText: /^\s*재고현황\s*$/ }); const n = await l.count(); for (let i = 0; i < n; i++) if (await l.nth(i).isVisible()) return l.nth(i); } catch {} } return null; }, 6000, 400);
+      await snap("S1 메뉴 검색 목록", link ? "" : "딱 「재고현황」인 메뉴가 안 보임");
+      if (!link) return { error: "메뉴 검색에서 「재고현황」을 찾지 못했습니다 (화면 사진을 보고 맞춰야 함)" };
+    }
+    await link.scrollIntoViewIfNeeded().catch(() => {});
+    phase = 10;
+    await link.click();
+    await until(() => stockCand, 25000, 250);
+    if (!stockCand) {   // 스스로 안 불러오면 검색(F8)을 눌러 본다 (읽기만)
+      await snap("S2 재고현황 화면 (검색 전)", "목록 자료가 안 와서 검색(F8)을 눌러 봄");
+      phase = 11;
+      const b = await findVisible(["button:has-text('검색(F8)')", "a:has-text('검색(F8)')", "button:has-text('검색')", "button:has-text('조회')"]);
+      if (b) await b.click().catch(() => {}); else await page.keyboard.press("F8").catch(() => {});
+      await until(() => stockCand, 20000, 250);
+    }
+    await sleep(800);   // 더 긴 목록이 뒤따라 오면 그걸 쓴다
+    phase = 12;
+    await snap("S2 재고현황 화면");
+    if (!stockCand) return { error: "재고현황 화면에서 품목코드·수량이 든 목록 자료를 찾지 못했습니다 (주고받은 자료 기록을 보고 맞춰야 함)" };
+    const r = await stockAll(stockCand);
+    let path = ""; try { path = new URL(stockCand.url).pathname; } catch {}
+    steps.push({ name: "S3 재고 자료", note: r.error || "", text: `${Math.round((Date.now() - t1) / 1000)}초 · 요청: ${path} (${stockCand.method})\n바꾼 곳: ${r.how || "-"}\n받은 줄: ${r.rows ?? "?"} · 품목 줄: ${r.inv ? r.inv.length : 0} · 이카운트 전체: ${r.total ?? "?"} · 수량 열: ${r.qtyKey || "?"}\n열 이름: ${r.keys || stockCand.keys}\n요청 본문: ${String(stockCand.body).slice(0, 1500)}` });
+    if (r.error) return { error: r.error };
+    return { stock: { inv: r.inv, total: r.total, qtyKey: r.qtyKey, keys: r.keys, how: r.how } };
+  };
   await page.goto(LOGIN_URL, { waitUntil: "domcontentloaded", timeout: 45000 });
   await until(async () => loggedIn() || (await findVisible(["input[type=password]"])), 15000);
   await snap("1 로그인 화면");
@@ -305,6 +422,13 @@ try {
     if (!loggedIn()) await fail(`로그인이 안 됐습니다${dialogs.length ? ` — ${dialogs.join(" / ")}` : " — 화면 사진의 안내 문구를 확인해 주세요"}`);
   } else await snap("2 이미 로그인돼 있음", "", false);
 
+  if (job.mode === "stock") {
+    const r = await readStock(true);
+    if (r.error) await fail(r.error);
+    out.stock = r.stock; out.ok = true;
+    await finish();
+  }
+
   // ── 2. 판매조회 찾아가기 (정찰) — 첫 화면 「이카운트 시작하기」의 「판매조회」 글자를 누른다 ──
   const closeAlert = async () => { const ok = await findVisible(["button:has-text('확인')", "a:has-text('확인')"]); if (ok) await ok.click().catch(() => {}); };
   phase = 3;
@@ -384,6 +508,10 @@ try {
     } catch (e) { ent.why = `작성일 조회 오류: ${e.message}`; }
     out.entered = ent;
     steps.push({ name: "8 날짜별 입력 전표", note: ent.ok ? "" : ent.why, text: `${ent.how}\n${Object.entries(ent.days).map(([d, r]) => `${d}: ${r.length}건`).join(" · ")}` });
+    // 「재고도 같이」 — 판매 반영 요청에 재고 새로고침이 붙었으면(시작 때 또는 도는 중에) 같은 로그인으로 재고현황도 읽는다. 실패해도 판매 반영은 그대로.
+    let also = !!job.alsoStock;
+    if (!also && CAN_AUTH) { const q = await api("/api/ecount/websales/auth").catch(() => null); also = !!(q && q.alsoStock); }
+    if (also) { try { const r = await readStock(false); if (r.error) out.stockErr = r.error; else out.stock = r.stock; } catch (e) { out.stockErr = `재고 읽기 오류: ${e.message}`; } }
   }
   out.ok = true;
   await finish();
