@@ -144,6 +144,36 @@ export async function salesCadence(env, from, to) {
   return { from, to, coveredFrom, coveredTo, clients };
 }
 
+// 거래처별 월별 매출 — 판매 현황 「거래처」 탭에서 거래처를 고르면 달마다 얼마였는지 본다.
+//   반품(마이너스)도 그대로 더한다(판매 현황 합계와 같은 기준). 전표 수 = 전표 목록 엑셀은 줄마다 1건, 품목 줄 엑셀은 같은 날·같은 거래처를 1건.
+//   한 번에 모든 거래처를 돌려준다(거래처를 바꿔도 다시 받지 않게). covered = 엑셀이 들어온 기간(그 밖의 달은 「판매 없음」이 아니라 「아직 안 올림」).
+export async function salesMonthly(env, from, to) {
+  const S = env.FIREBASE_DB_SECRET;
+  const q = `orderBy=${encodeURIComponent('"$key"')}&startAt=${encodeURIComponent(JSON.stringify(from))}&endAt=${encodeURIComponent(JSON.stringify(to))}`;
+  const [rr, mr] = await Promise.all([fetch(url(SALES_PATH, S, q)), fetch(url(META_PATH, S))]);
+  if (!rr.ok) throw new Error(`Firebase ${rr.status}`);
+  const byDay = (await rr.json()) || {};
+  const meta = mr.ok ? await mr.json() : null;
+  const cl = {};                // 거래처 → { "YYYY-MM": [합계, 전표 수] }
+  for (const d of Object.keys(byDay).sort()) {
+    const ym = d.slice(0, 7);
+    const list = Array.isArray(byDay[d]) ? byDay[d] : Object.values(byDay[d] || {});
+    const seen = new Set();
+    for (const r of list) {
+      if (!r) continue;
+      const c = r.c || "(거래처 없음)";
+      const amt = r.total || r.supply || 0;
+      const m = (cl[c] = cl[c] || {}); const cell = (m[ym] = m[ym] || [0, 0]);
+      cell[0] += amt;
+      if (r.slip) cell[1]++; else if (!seen.has(c)) { seen.add(c); cell[1]++; }
+    }
+  }
+  for (const c of Object.keys(cl)) for (const ym of Object.keys(cl[c])) cl[c][ym][0] = Math.round(cl[c][ym][0]);
+  const covered = (meta && Array.isArray(meta.imports) ? meta.imports : []).filter((i) => i && i.from && i.to && i.to >= from && i.from <= to)
+    .map((i) => ({ from: i.from < from ? from : i.from, to: i.to > to ? to : i.to }));
+  return { from, to, covered, clients: cl };
+}
+
 // 재주문 레이더 표시 — 「연락함」·「나중에」(그날까지 목록에서 숨김). 맥·집 PC·핸드폰이 같이 보게 서버에 둔다.
 //   /frw_reorder_marks/<거래처(fbEsc)> = { at:"YYYY-MM-DD HH:mm", kind:"contact"|"snooze", until?:"YYYY-MM-DD", note? }
 // ── 날짜별 「그날 이카운트에 입력한 전표」 (전표 날짜와 상관없이) ──
