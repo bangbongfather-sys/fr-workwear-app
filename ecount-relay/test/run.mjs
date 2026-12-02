@@ -41,6 +41,17 @@ const SC = [
   { name: "실패해야 함 · 문자(SMS) 인증 수단이 없음", fake: { noSms: true }, args: ["import", FROM, TO], check: (r, st) => [[!r.ok, "실패로 끝남"], [/SMS/.test(r.error), `이유: ${r.error}`], [!st.ev.includes("sms-sent"), "문자 안 보냄"]] },
   { name: "실패해야 함 · 인증번호가 끝내 안 들어옴", fake: { noCode: true }, args: ["import", FROM, TO], check: (r) => [[!r.ok, "실패로 끝남"], [/시간 안에/.test(r.error), `이유: ${r.error}`], [!r.rows || !r.rows.length, "반영 안 함"]] },
   { name: "실패해야 함 · 비밀번호가 틀림", fake: {}, args: ["import", FROM, TO], password: "wrong", check: (r, st) => [[!r.ok, "실패로 끝남"], [/로그인이 안 됐습니다/.test(r.error), `이유: ${r.error}`], [!st.ev.includes("sms-sent"), "문자 안 보냄"]] },
+  // 재고현황 — 맥 없이 로봇이 이카운트 웹 재고현황을 읽는다 (재고 0 품목 포함으로 바꿔 · 쪽 크기 키워 · 여러 쪽 · base64 응답 · 합계 줄 빼고)
+  { name: "재고 · 문자 인증 뒤 재고현황 전부 읽기", fake: { smsDelay: 1000 }, args: ["stock"],
+    check: (r, st, ALL, STOCK) => { const inv = (r.stock && r.stock.inv) || []; const want = STOCK.reduce((t, x) => t + x.qty, 0), got = inv.reduce((t, x) => t + x.BAL_QTY, 0);
+      return [[r.ok, `성공 ${r.error || ""}`], [inv.length === STOCK.length, `품목 ${inv.length}/${STOCK.length} (재고 0 포함)`], [got === want, `총 수량 ${got}/${want}`],
+        [inv.every((x) => x.PROD_CD && !x.PROD_CD.includes(".")), "품목코드 열 이름 정리"], [st.ev.includes("stock-list 1000/1/Y"), "쪽 크기 1000 · 재고 0 포함으로 다시 받음"], [!r.rows, "판매는 안 건드림"]]; } },
+  { name: "재고 · 첫 화면에 「재고현황」 글자 없음 → 메뉴 검색", fake: { smsDelay: 0, noStockLink: true }, args: ["stock"],
+    check: (r, st, ALL, STOCK) => [[r.ok, `성공 ${r.error || ""}`], [((r.stock && r.stock.inv) || []).length === STOCK.length, "품목 수"]] },
+  { name: "재고 · 판매 반영에 「재고도 같이」(도는 중에 붙음)", fake: { smsDelay: 0, alsoStock: true }, args: ["import", FROM, TO],
+    check: (r, st, ALL, STOCK) => [[r.ok, "판매 성공"], [r.rows.length === expRows(ALL, FROM, TO).length, "판매 전표 수"], [((r.stock && r.stock.inv) || []).length === STOCK.length, `재고도 읽음 ${r.stockErr || ""}`], [st.ev.filter((e) => e === "sms-sent").length === 1, "문자는 한 번만"]] },
+  { name: "실패해야 함 · 재고 — 같은 품목이 창고 구분 없이 두 줄", fake: { smsDelay: 0, stockDup: true }, args: ["stock"],
+    check: (r) => [[!r.ok, "실패로 끝남"], [/창고 구분 없이/.test(r.error), `이유: ${r.error}`], [!r.stock, "재고 자료 안 보냄"]] },
   { name: "아침 점검(authcheck) — 문자 칸까지만, 문자는 안 보냄", fake: { smsDelay: 3000 }, args: ["authcheck"], check: (r, st) => [[r.ok, "성공"], [r.mode === "authcheck", "점검으로 보고"], [!st.ev.includes("sms-sent"), "문자 안 보냄"]] },
   { name: "아침 점검 — 문자 칸이 없으면 실패로 알림", fake: { noSms: true }, args: ["authcheck"], check: (r, st) => [[!r.ok, "실패로 끝남"], [/SMS/.test(r.error), `이유: ${r.error}`]] },
 ];
@@ -52,7 +63,7 @@ for (const sc of SC.filter((x) => x.name.includes(pick))) {
   const run = await runRobot(sc.args, { mac: sc.mac, password: sc.password });
   await fake.close();
   const r = fake.st.push || { ok: false, error: `로봇이 결과를 보내지 않음\n${run.out.slice(-800)}` };
-  const res = sc.check(r, fake.st, fake.ALL);
+  const res = sc.check(r, fake.st, fake.ALL, fake.STOCK);
   const ok = res.every(([v]) => v);
   if (!ok) bad++;
   console.log(`${ok ? "통과" : "실패"}  ${sc.name}  (${run.secs}초)`);

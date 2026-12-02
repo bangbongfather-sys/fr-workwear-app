@@ -4,10 +4,12 @@
 //  - 문자를 고르면 숫자 6칸 + 「인증번호확인」. 맞는 번호는 654321
 //  - 첫 화면은 homeDelay 뒤에 「판매조회」 글자가 보인다. homeBlankOnce 면 처음 한 번은 끝내 안 보인다(새로 고치면 보임)
 //  - 판매조회 목록 요청은 BASE_DATE_FROM/TO · PAGE_SIZE(최대 200) · PAGE_CURRENT · WRITE_DATE_*(최초 작성일 조건) 를 따른다
+//  - 재고현황: 첫 화면 「재고현황」 글자(noStockLink 면 없고 메뉴 검색으로만) → 목록 요청(PAGE_SIZE 최대 100 · ZERO_FLAG N 이면 재고 0 품목 뺌)
+//    응답은 base64 로 감싸 보낸다. 열 이름 앞에 「INV.」 · 수량은 「1,234」 글자 · 마지막 쪽에 합계 줄(품목코드 없음). stockDup 이면 한 품목이 창고 구분 없이 두 줄
 import http from "node:http";
 
 export function startFake(opt = {}) {
-  const o = { port: 8791, twofa: true, smsDelay: 3000, noSms: false, homeDelay: 2000, homeBlankOnce: false, noWriteFilter: false, codes: ["111111", "654321"], noCode: false, ...opt };
+  const o = { port: 8791, twofa: true, smsDelay: 3000, noSms: false, homeDelay: 2000, homeBlankOnce: false, noWriteFilter: false, codes: ["111111", "654321"], noCode: false, noStockLink: false, stockDup: false, alsoStock: false, ...opt };
   const st = { push: null, ev: [], needs: 0, polls: 0, homeLoads: 0 };
   const TODAY = new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10);
   const addD = (d, k) => new Date(Date.parse(d) + k * 864e5).toISOString().slice(0, 10);
@@ -21,6 +23,8 @@ export function startFake(opt = {}) {
       ALL.push({ "SELL.IO_DATE_NO": `${d.replace(/-/g, "/")}-${k}`, "SELL.CUST_DES": k === 1 ? "가나상공(주)" : "대림전설(주)", "SELL.PROD_DES": "방염 동계 솜바지(2026) [32] 외 1건", "SELL.TOT_AMT": k === 1 ? 110000 : -11000, WDATE: `${wd}:12.345`, VERSION_NO: v, _cd: cd.slice(0, 10) });
     }
   }
+  // 가짜 재고: 130품목, 7의 배수 번째는 재고 0
+  const STOCK = Array.from({ length: 130 }, (_, i) => ({ code: `NF${String(i).padStart(3, "0")}/${90 + (i % 6) * 5}`, name: `방염 품목 ${i}`, qty: i % 7 === 0 ? 0 : (i * 37) % 1500 + 1 }));
   const login = `<!doctype html><meta charset=utf-8><title>이카운트 로그인</title><body><div id=root></div><div id=pop></div>
 <script>
 var z=location.pathname.indexOf('erp_login')>=0;
@@ -34,7 +38,9 @@ function sms(){fetch('/ecount/sms-sent');document.getElementById('pop').innerHTM
 function chk(){var c=[].map.call(document.querySelectorAll('#boxes input'),function(e){return e.value}).join(''); fetch('/ecount/code-tried?c='+c); if(c==='654321'){location.href='/ecount/ERP';}else{document.getElementById('msg').textContent='인증번호가 일치하지 않습니다.';}}
 </script>`;
   const erp = (show) => `<!doctype html><meta charset=utf-8><title>ECOUNT ERP</title><body><div id=home></div>
-<script>${show ? `setTimeout(function(){document.getElementById('home').innerHTML='<input placeholder="메뉴검색" id=inputFavMSearch><div>이카운트 시작하기</div><a href="#" onclick="event.preventDefault(); show()">판매조회</a>';}, ${o.homeDelay});` : ""}
+<script>${show ? `setTimeout(function(){document.getElementById('home').innerHTML='<input placeholder="메뉴검색" id=inputFavMSearch oninput="ms(this.value)"><ul id=ml></ul><div>이카운트 시작하기</div><a href="#" onclick="event.preventDefault(); show()">판매조회</a>${o.noStockLink ? "" : ` <a href="#" onclick="event.preventDefault(); stock()">재고현황</a>`}';}, ${o.homeDelay});` : ""}
+function ms(v){document.getElementById('ml').innerHTML=v.indexOf('재고현황')>=0?'<li onclick="stock()">창고별재고현황</li><li onclick="stock()">재고현황</li>':'';}
+function stock(){document.body.insertAdjacentHTML('beforeend','<h2>재고현황</h2><div id=sg></div>'); fetch('/ecount/ECAPI/SVC/ESZ/Inventory/GetListInventoryBalanceStatus',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({Request:{Data:{BASE_DATE:'20261202',PROD_CD:'',WH_CD:'',ZERO_FLAG:'N',PAGE_SIZE:50,PAGE_CURRENT:1}}})}).then(r=>r.text()).then(function(t){document.getElementById('sg').textContent=t.length+'자';});}
 function show(){document.body.insertAdjacentHTML('beforeend','<h2>판매조회</h2><div>2026/10/18 ~ 2026/12/17</div><button id=b onclick=go()>검색(F8)</button><div id=g></div>'); go();}
 function go(){fetch('/ecount/ECAPI/SVC/Common/SlipTransfer/GetListXFormSlipCommon?ec_req_sid=X',{method:'POST',headers:{'Content-Type':'application/json','X-Ec':'1'},body:JSON.stringify({Request:{Data:{BASE_DATE_FROM:'20261018',BASE_DATE_TO:'20261217',PAGE_SIZE:26,PAGE_CURRENT:1,FORM_TYPE:'SR030',WRITE_DATE_SELECT:'N',WRITE_DATE_DATECHK:0,WRITE_DATE_FROM:'',WRITE_DATE_TO:''}}})}).then(r=>r.json()).then(j=>{document.getElementById('g').textContent=j.Data.TotalCount+'건'})}
 </script>`;
@@ -52,15 +58,24 @@ function go(){fetch('/ecount/ECAPI/SVC/Common/SlipTransfer/GetListXFormSlipCommo
       const size = Math.min(r.PAGE_SIZE, 200), pg = r.PAGE_CURRENT;
       return json(s, { Data: { TotalCount: hit.length, Data: hit.slice((pg - 1) * size, pg * size).map(({ _cd, ...x }) => x) }, Status: "200" });
     }
+    if (u.startsWith("/ecount/ECAPI/SVC/ESZ/Inventory/GetListInventoryBalanceStatus")) {
+      const r = JSON.parse(await body(q)).Request.Data; st.ev.push(`stock-list ${r.PAGE_SIZE}/${r.PAGE_CURRENT}/${r.ZERO_FLAG}`);
+      let hit = STOCK.filter((x) => r.ZERO_FLAG === "Y" || x.qty !== 0).map((x) => ({ "INV.PROD_CD": x.code, "INV.PROD_DES": x.name, "INV.SIZE_DES": "", "INV.BAL_QTY": x.qty.toLocaleString("en-US"), "INV.UNIT": "EA" }));
+      if (o.stockDup) hit.splice(3, 0, { ...hit[3] });
+      const size = Math.min(r.PAGE_SIZE, 100), pg = r.PAGE_CURRENT, last = pg * size >= hit.length;
+      const list = hit.slice((pg - 1) * size, pg * size).concat(last ? [{ "INV.PROD_CD": "", "INV.PROD_DES": "합계", "INV.BAL_QTY": "99,999" }] : []);
+      s.setHeader("content-type", "text/plain; charset=utf-8");
+      return s.end(Buffer.from(JSON.stringify({ Data: { TotalCount: hit.length, Data: list }, Status: "200" })).toString("base64"));
+    }
     if (u.startsWith("/ecount/sms-") || u.startsWith("/ecount/code-tried")) { st.ev.push(u.slice(8)); return s.end("ok"); }
     if (u === "/api/ecount/websales/auth") {
       if (q.method === "POST") { const b = await body(q); st.needs++; st.polls = 0; st.ev.push(`need ${b}`); return json(s, { ok: true }); }
-      st.polls++; if (o.noCode || st.polls < 2) return json(s, { wait: true });
-      return json(s, { code: o.codes[Math.min(st.needs, o.codes.length) - 1] });
+      st.polls++; if (o.noCode || st.polls < 2 || st.needs === 0) return json(s, { wait: true, alsoStock: o.alsoStock });
+      return json(s, { code: o.codes[Math.min(st.needs, o.codes.length) - 1], alsoStock: o.alsoStock });
     }
     if (u === "/api/ecount/websales/pending") return json(s, { pending: false });
     if (u === "/api/ecount/websales/push") { st.push = JSON.parse(await body(q)); return json(s, { ok: true, saved: true }); }
     s.statusCode = 404; s.end("no");
   });
-  return new Promise((res) => server.listen(o.port, "127.0.0.1", () => res({ st, ALL, TODAY, close: () => new Promise((r) => server.close(r)) })));
+  return new Promise((res) => server.listen(o.port, "127.0.0.1", () => res({ st, ALL, STOCK, TODAY, close: () => new Promise((r) => server.close(r)) })));
 }

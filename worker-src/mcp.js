@@ -2,7 +2,7 @@ import { ecountConfigured, ecountStockItems, ecountProbe, buildStockItems, ecoun
 import { salesSummary, salesImport, salesCadence } from "./sales.js";
 import { notionTodoCreate, notionTodoPatch, notionTodoArchive, notionTodoConfigured } from "./notiontodo.js";
 import { applyBase as hrApplyBase } from "./hr.js";
-import { websalesRequest, websalesCancel, websalesStatus, websalesShot } from "./websales.js";
+import { websalesRequest, websalesCancel, websalesStatus, websalesShot, websalesBrief, websalesCancelStock } from "./websales.js";
 import { PL_WK, plArr, plannerNormalize, plMonday, plAdd, plDow, plMin, plWeekOf, plRangeOf, plWeekNo, plLogOf, plThemeOf, plDayBlocks, plWeekStats, plRoutineDate, plTodoBlocks } from "./planner.js";
 // ── Claude 커스텀 커넥터용 MCP 서버 (토큰 잠금, stateless Streamable HTTP) ──
 //
@@ -598,7 +598,7 @@ async function toolGetSection(args, env) {
   // 배포 확인용 마커 — 어떤 커밋이 라이브인지 원격에서 검증 (Claude가 배포 상태 점검에 사용)
   if (section === "_version") {
     // 배포 확인용 — 앱(index.html)만 바뀐 커밋은 자동 배포가 안 걸리는 경우가 있어, 앱을 고칠 때 이 값을 같이 올려 배포를 확실히 한다
-    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-02-authsms-seen", note: "커넥터 _banksms 에 이카운트 인증 문자 자동 전달 수신 기록(받은 때·건넴 여부) · 판매 현황 거래처 — 고른 거래처의 월별 매출(올해·작년·재작년 나란히, 아직 안 올린 달 구분, 달을 누르면 그 달 전표) · 단가계산기 — 마지막으로 보던 제품을 기억(다른 탭·앱에 다녀오거나 다시 열어도 그 제품) · 판매 현황 문자 인증 — 앱을 닫아 둬도: 인증번호가 필요하면 폰 알림(누르면 입력 칸), 인증 문자 자동 전달(아이폰 단축어) 설정 안내·수신 확인 · 펼친 듀오 — 사파리 주소 줄·탭 줄로 화면 높이가 줄어도 듀오 화면으로 알아봄(PC 넓은 화면으로 그려져 오른쪽이 잘리고 내리면 메뉴·배경이 갈라지던 것), 내렸을 때 떠 있는 단추 뒤 옅은 흐림 · 장부·입금 보호 — 장부·입금내역·미수금은 함께 저장하거나 함께 보류(한쪽만 저장되지 않음), 줄 수정·삭제·판매 현황 맞추기에서 입금 연결이 깨지지 않게, 점검에 「입금만 완료」 묶음 · 장부 거래처 검색 칸에 한 번에 지우는 × 단추 · 입금내역 — 선택은 화면에 보이는 줄만(검색·필터를 바꾸면 안 보이는 선택 해제), 일괄 처리에 다른 거래처 입금이 섞이면 경고·재확인 · 커넥터: 장부 한 줄의 변화 이력(_ledger_history, 백업에서 읽기만) · 커넥터: 장부·입금내역 맞춤 점검 읽기(_deposit_audit)·입금완료 청구에 입금 연결(_deposit_bill_link, 합계가 1원까지 같을 때만) · 장부·입금내역 맞춤 점검 — 장부만 완료이고 입금내역은 미처리인 건을 한꺼번에 찾아 연결(이름·금액 일치 / 금액만 일치 / 직접), 금액이 안 맞게 닫힌 청구 다시 맞추기 · 입금내역에서 금액이 다른 청구에 붙일 때: 적으면 청구는 미입금 유지·많으면 선입금 · 장부 입금 맞추기 — 장부에서 입금완료로 바꿀 때 그 거래처의 미처리 입금을 골라 1원까지 맞춰 같이 처리(더 많으면 선입금·모자라면 처리 방법 선택), 되돌릴 땐 묶인 입금도 기록대로 같이 되돌림 · 실 순이익·종소세 예상 — 공동대표(같은 지분·중간 인원 변동) 반영: 사업장 소득을 나눠 내 몫 기준 세금, 대표자별 분배 표 · 재무제표를 Claude 대화에서 읽어 앱에 넣기(_finance_set) · 서버 AI 키 없을 때 안내 · 경영 대시보드 「실 순이익 · 종합소득세 예상」 — 전년 재무제표(PDF·사진을 AI가 읽거나 직접 입력) 구조로 올해 순이익·종소세·세후 실 순이익 예상, 가정 조절·절세 점검 · 끊긴 동안 고친 것 합치기: 서버 한 묶음 읽기를 모든 묶음에 열고 옛 서버 대비 · 입금내역 — 청구 월로 모아 보기(그 달 청구와 금액이 맞는 입금만 · 미처리/처리완료와 같이) · 장부 연매출 추이 그래프 새로 그림 — 화면 폭 그대로(글자 뭉개짐 없음)·딱 떨어지는 눈금·면 채움·올리면 그 해 금액과 전년 대비 · 월별 막대 눈금·모서리 정리 · 비행기 모드 보강 — 끊긴 채 앱을 열고 고친 것이 다시 연결되면 올라감(서버 번호 기기 보관) · 끊긴 동안 고친 것과 서버 변경을 줄 단위로 합침(일정·장부·발주 등) · 밀린 노션 반영 자동 전송 · 끊김 실패는 빨간 띠에 안 띄움 · 끊김 안내 알약 · 신호 약할 때 3.5초 뒤 보관본으로 · 펼친 듀오 가로(유리) — 영상처럼 대시보드 두 칸(오른쪽 「한눈에 보기」 칸 고정) · 위 메뉴 줄 판 없이 떠 있는 유리 단추 · 판매 현황 문자 인증 — 다른 화면에서 일하는 중에도 인증번호 팝업이 뜨고, 끝나면 알림 · 유리 사이드바 — 오른쪽 흰 「페이지 띠」 없앰(메뉴 폭 240·접기 단추는 로고 옆·흰 알약만 미끄러짐) · 펼친 폴더블(아이폰 듀오)에서도 유리 사이드바 V10 — 가로는 펼침·접힘 기억, 세로는 접힌 채로 시작해 메뉴 고르면 다시 접힘 · 말로 묻는 회사 비서(앱 마이크·Siri 단축어) — 회사 자료로 짧게 답하고 「일정 추가해 줘」면 일정에 넣음 · 유리 사이드바 V10 — 흰 탭이 오른쪽 페이지 띠에 이어 붙고 미끄러지는 메뉴 · 인증번호 팝업 — 화면을 가리지 않는 유리 카드 · 인증번호 팝업 — 눈에 보이는 입력 칸(맥 Safari 자동 채움) · 입금내역 — 여러 달 청구 합계와 맞는 입금 자동 매칭(한 건·여러 건 일괄·되돌리기) · 판매 현황 문자 인증 — 인증번호 팝업(6칸·남은 시간·6자리면 바로 보냄) · 판매 로봇 자동 시험(가짜 이카운트 13가지)·아침 점검·첫 화면/판매조회 다시 시도 · _entered · 판매 로봇: 인증 수단이 늦게 떠도 문자(SMS) 칸을 기다림 · 실패 안내 띠·실행 기록 · 판매 현황 「오늘 입력한 매출」(전표 날짜와 상관없이 오늘 입력한 전표 · 직전 입력일 대비) · 거래처별 매출 — 비교 해 매출 금액 열 · 판매 현황 거래처별 매출 — 비교할 해 고르기 · 판매 현황 「오늘 매출 · 어제 대비」 카드 · 판매 로봇 빠르게(쉬는 시간 대신 화면이 뜨는 즉시 진행) · 이카운트 인증 문자 자동 전달(아이폰 단축어) → 판매 로봇 · 판매 현황 「문자 인증으로 반영」 단추 · 판매 로봇: 이카운트 추가 보안 인증(문자) — 앱에서 인증번호를 넣으면 이어서 진행 · 맥이 켜져 있으면 맥 먼저 · 판매 로봇을 GitHub Actions 에서도(맥이 꺼져 있어도) · 판매 현황 「최신 내역 반영하기」 → 판매 로봇에 요청(핸드폰에서도 가능) · 판매 로봇: 판매 목록 요청을 기간만 바꿔 직접 받기(여러 쪽) · import 반영 · 판매 로봇 정찰 2: 「판매조회」 글자로 들어가 검색까지, 판매 자료 기록 · 요청 때 스스로 최신본 · 판매 로봇: 재고 중계 없는 맥(개인 맥북)에도 설치 가능 · 이카운트 판매조회 맥 로봇 1단계(설치·로그인 정찰) · _websales 상태·요청·화면 사진 · 명령창 지난해 매출 = 장부 연매출 기준 + 판매 자료 빠진 달·날짜 안내(이 기간 판매 채우기) · 복사 실패가 빨간 띠로 번지지 않게 · 명령창 매출: 「24년 11월 매출 상세조회」 — 두 자리 연도·날짜·분기, 상위 거래처·최고 매출일 · 앱 바깥 「Script error.」(위치 없음)는 빨간 띠에 안 띄움 · 위쪽 검색 단추 → 「AI에게 묻기」 단추(무지개 테두리·빛 구슬) · 명령창 미수금 답 · 판매 현황 「작년 같은 기간 자세히 보기」 · 명령창(⌘K) 답 추가 — 작년 오늘 기준 매출 · 오늘 일정 · 세무 일정 · 오늘 입금 · 명령창(⌘K)에서 말로 재고 묻기 — 「솜바지 재고 부족한 사이즈 순서대로」 · 잔액 점검: 나중에 채운 외딴 줄은 점검에서 제외 · 은행 문자 누락 → 잔액으로 찾아 입금내역에 자동으로 채움 · 장부 메모 칸: 누르면 넓은 입력 상자 · 플래너 PC 세 칸 비율 조정(넓은 화면에서 달력·상세 칸 확대) · 인사 관리 기본급 수정(이 달부터 계속 적용 · 변경 이력) · 플래너 「+ 새 계획」(투자 전문가 1년 플랜 템플릿) 포함 · 플래너 새 화면(오늘 두 줄·주간·목표, 아침 계획·하루 마감) · 타임테이블 날짜 옮기기(‹ 날짜 › 오늘) · 작은 타임테이블에도 플래너 블록 · 블록 설명·AI 역할·메모 직접 고치기 · 플래너 커넥터 읽기·쓰기·수정·삭제 (get_planner·add_planner_item·set_day_timetable·update_planner_item·log_day·add_score·push_to_todos·delete_planner_item·delete_todo)" }) }] };
+    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-02-stock-robot", note: "재고 현황 새로고침 — 사무실 맥·집 PC 가 꺼져 있으면 로봇이 이카운트 웹 「재고현황」을 읽어 반영(문자 인증 한 번, 어느 화면에서든 인증번호 팝업·끝나면 알림, 판매 반영과 겹치면 한 번 인증으로 같이), 반영 전 검사(기존 품목과 겹치는 정도·총 수량)에 걸리면 재고는 그대로 두고 이유 표시 · 커넥터 _banksms 에 이카운트 인증 문자 자동 전달 수신 기록(받은 때·건넴 여부) · 판매 현황 거래처 — 고른 거래처의 월별 매출(올해·작년·재작년 나란히, 아직 안 올린 달 구분, 달을 누르면 그 달 전표) · 단가계산기 — 마지막으로 보던 제품을 기억(다른 탭·앱에 다녀오거나 다시 열어도 그 제품) · 판매 현황 문자 인증 — 앱을 닫아 둬도: 인증번호가 필요하면 폰 알림(누르면 입력 칸), 인증 문자 자동 전달(아이폰 단축어) 설정 안내·수신 확인 · 펼친 듀오 — 사파리 주소 줄·탭 줄로 화면 높이가 줄어도 듀오 화면으로 알아봄(PC 넓은 화면으로 그려져 오른쪽이 잘리고 내리면 메뉴·배경이 갈라지던 것), 내렸을 때 떠 있는 단추 뒤 옅은 흐림 · 장부·입금 보호 — 장부·입금내역·미수금은 함께 저장하거나 함께 보류(한쪽만 저장되지 않음), 줄 수정·삭제·판매 현황 맞추기에서 입금 연결이 깨지지 않게, 점검에 「입금만 완료」 묶음 · 장부 거래처 검색 칸에 한 번에 지우는 × 단추 · 입금내역 — 선택은 화면에 보이는 줄만(검색·필터를 바꾸면 안 보이는 선택 해제), 일괄 처리에 다른 거래처 입금이 섞이면 경고·재확인 · 커넥터: 장부 한 줄의 변화 이력(_ledger_history, 백업에서 읽기만) · 커넥터: 장부·입금내역 맞춤 점검 읽기(_deposit_audit)·입금완료 청구에 입금 연결(_deposit_bill_link, 합계가 1원까지 같을 때만) · 장부·입금내역 맞춤 점검 — 장부만 완료이고 입금내역은 미처리인 건을 한꺼번에 찾아 연결(이름·금액 일치 / 금액만 일치 / 직접), 금액이 안 맞게 닫힌 청구 다시 맞추기 · 입금내역에서 금액이 다른 청구에 붙일 때: 적으면 청구는 미입금 유지·많으면 선입금 · 장부 입금 맞추기 — 장부에서 입금완료로 바꿀 때 그 거래처의 미처리 입금을 골라 1원까지 맞춰 같이 처리(더 많으면 선입금·모자라면 처리 방법 선택), 되돌릴 땐 묶인 입금도 기록대로 같이 되돌림 · 실 순이익·종소세 예상 — 공동대표(같은 지분·중간 인원 변동) 반영: 사업장 소득을 나눠 내 몫 기준 세금, 대표자별 분배 표 · 재무제표를 Claude 대화에서 읽어 앱에 넣기(_finance_set) · 서버 AI 키 없을 때 안내 · 경영 대시보드 「실 순이익 · 종합소득세 예상」 — 전년 재무제표(PDF·사진을 AI가 읽거나 직접 입력) 구조로 올해 순이익·종소세·세후 실 순이익 예상, 가정 조절·절세 점검 · 끊긴 동안 고친 것 합치기: 서버 한 묶음 읽기를 모든 묶음에 열고 옛 서버 대비 · 입금내역 — 청구 월로 모아 보기(그 달 청구와 금액이 맞는 입금만 · 미처리/처리완료와 같이) · 장부 연매출 추이 그래프 새로 그림 — 화면 폭 그대로(글자 뭉개짐 없음)·딱 떨어지는 눈금·면 채움·올리면 그 해 금액과 전년 대비 · 월별 막대 눈금·모서리 정리 · 비행기 모드 보강 — 끊긴 채 앱을 열고 고친 것이 다시 연결되면 올라감(서버 번호 기기 보관) · 끊긴 동안 고친 것과 서버 변경을 줄 단위로 합침(일정·장부·발주 등) · 밀린 노션 반영 자동 전송 · 끊김 실패는 빨간 띠에 안 띄움 · 끊김 안내 알약 · 신호 약할 때 3.5초 뒤 보관본으로 · 펼친 듀오 가로(유리) — 영상처럼 대시보드 두 칸(오른쪽 「한눈에 보기」 칸 고정) · 위 메뉴 줄 판 없이 떠 있는 유리 단추 · 판매 현황 문자 인증 — 다른 화면에서 일하는 중에도 인증번호 팝업이 뜨고, 끝나면 알림 · 유리 사이드바 — 오른쪽 흰 「페이지 띠」 없앰(메뉴 폭 240·접기 단추는 로고 옆·흰 알약만 미끄러짐) · 펼친 폴더블(아이폰 듀오)에서도 유리 사이드바 V10 — 가로는 펼침·접힘 기억, 세로는 접힌 채로 시작해 메뉴 고르면 다시 접힘 · 말로 묻는 회사 비서(앱 마이크·Siri 단축어) — 회사 자료로 짧게 답하고 「일정 추가해 줘」면 일정에 넣음 · 유리 사이드바 V10 — 흰 탭이 오른쪽 페이지 띠에 이어 붙고 미끄러지는 메뉴 · 인증번호 팝업 — 화면을 가리지 않는 유리 카드 · 인증번호 팝업 — 눈에 보이는 입력 칸(맥 Safari 자동 채움) · 입금내역 — 여러 달 청구 합계와 맞는 입금 자동 매칭(한 건·여러 건 일괄·되돌리기) · 판매 현황 문자 인증 — 인증번호 팝업(6칸·남은 시간·6자리면 바로 보냄) · 판매 로봇 자동 시험(가짜 이카운트 13가지)·아침 점검·첫 화면/판매조회 다시 시도 · _entered · 판매 로봇: 인증 수단이 늦게 떠도 문자(SMS) 칸을 기다림 · 실패 안내 띠·실행 기록 · 판매 현황 「오늘 입력한 매출」(전표 날짜와 상관없이 오늘 입력한 전표 · 직전 입력일 대비) · 거래처별 매출 — 비교 해 매출 금액 열 · 판매 현황 거래처별 매출 — 비교할 해 고르기 · 판매 현황 「오늘 매출 · 어제 대비」 카드 · 판매 로봇 빠르게(쉬는 시간 대신 화면이 뜨는 즉시 진행) · 이카운트 인증 문자 자동 전달(아이폰 단축어) → 판매 로봇 · 판매 현황 「문자 인증으로 반영」 단추 · 판매 로봇: 이카운트 추가 보안 인증(문자) — 앱에서 인증번호를 넣으면 이어서 진행 · 맥이 켜져 있으면 맥 먼저 · 판매 로봇을 GitHub Actions 에서도(맥이 꺼져 있어도) · 판매 현황 「최신 내역 반영하기」 → 판매 로봇에 요청(핸드폰에서도 가능) · 판매 로봇: 판매 목록 요청을 기간만 바꿔 직접 받기(여러 쪽) · import 반영 · 판매 로봇 정찰 2: 「판매조회」 글자로 들어가 검색까지, 판매 자료 기록 · 요청 때 스스로 최신본 · 판매 로봇: 재고 중계 없는 맥(개인 맥북)에도 설치 가능 · 이카운트 판매조회 맥 로봇 1단계(설치·로그인 정찰) · _websales 상태·요청·화면 사진 · 명령창 지난해 매출 = 장부 연매출 기준 + 판매 자료 빠진 달·날짜 안내(이 기간 판매 채우기) · 복사 실패가 빨간 띠로 번지지 않게 · 명령창 매출: 「24년 11월 매출 상세조회」 — 두 자리 연도·날짜·분기, 상위 거래처·최고 매출일 · 앱 바깥 「Script error.」(위치 없음)는 빨간 띠에 안 띄움 · 위쪽 검색 단추 → 「AI에게 묻기」 단추(무지개 테두리·빛 구슬) · 명령창 미수금 답 · 판매 현황 「작년 같은 기간 자세히 보기」 · 명령창(⌘K) 답 추가 — 작년 오늘 기준 매출 · 오늘 일정 · 세무 일정 · 오늘 입금 · 명령창(⌘K)에서 말로 재고 묻기 — 「솜바지 재고 부족한 사이즈 순서대로」 · 잔액 점검: 나중에 채운 외딴 줄은 점검에서 제외 · 은행 문자 누락 → 잔액으로 찾아 입금내역에 자동으로 채움 · 장부 메모 칸: 누르면 넓은 입력 상자 · 플래너 PC 세 칸 비율 조정(넓은 화면에서 달력·상세 칸 확대) · 인사 관리 기본급 수정(이 달부터 계속 적용 · 변경 이력) · 플래너 「+ 새 계획」(투자 전문가 1년 플랜 템플릿) 포함 · 플래너 새 화면(오늘 두 줄·주간·목표, 아침 계획·하루 마감) · 타임테이블 날짜 옮기기(‹ 날짜 › 오늘) · 작은 타임테이블에도 플래너 블록 · 블록 설명·AI 역할·메모 직접 고치기 · 플래너 커넥터 읽기·쓰기·수정·삭제 (get_planner·add_planner_item·set_day_timetable·update_planner_item·log_day·add_score·push_to_todos·delete_planner_item·delete_todo)" }) }] };
   }
   // 커넥터가 새 도구 목록을 늦게 받는 경우를 대비한 우회 경로 (get_campus_snapshot 과 동일)
   if (section === "_campus") return textContent(await buildCampusSnapshot(env));
@@ -2557,7 +2557,9 @@ async function salesGuide(env, arg = "") {
   };
 }
 const ECOUNT_STATUS_PATH = "/frw_ecount_status";
-export async function ecountSyncStock(env, by = "cron", { force = false, got: given = null } = {}) {
+// robot = 로봇이 이카운트 웹 「재고현황」을 읽어 온 것 — 재고 0 품목이 빠져 올 수 있어 목록에 없는 기존 품목은 0 으로 두고,
+//         반영 전에 기존 품목과 겹치는 정도·총 수량을 한 번 더 본다 (엉뚱한 목록·덜 받은 목록 막기)
+export async function ecountSyncStock(env, by = "cron", { force = false, got: given = null, robot = false } = {}) {
   const S = env.FIREBASE_DB_SECRET;
   const at = new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 16).replace("T", " ");
   const record = async (st) => {
@@ -2567,13 +2569,28 @@ export async function ecountSyncStock(env, by = "cron", { force = false, got: gi
   if (!given && !ecountConfigured(env)) return { ok: false, configured: false, message: "이카운트 연동 정보가 아직 등록되지 않았습니다" };
   let got = given;
   if (!got) { try { got = await ecountStockItems(env); } catch (e) { return record({ ok: false, error: e.message }); } }
-  const fresh = got.items;
+  let fresh = got.items;
   if (!fresh.length) return record({ ok: false, error: `이카운트 재고가 0건으로 왔습니다 (재고 행 ${got.invRows}) — 반영하지 않았습니다` });
   let summary = null, plan, before = null;
   try { plan = await safeSectionWrite("stock", (d) => {
     const cur = d && typeof d === "object" ? d : {};
     const old = asList(cur.items);
     before = { source: cur.source, at: cur.updatedAt || "", items: old };
+    fresh = got.items;
+    if (robot) {
+      const code = (it) => String((it && it.code) || "").trim();
+      const oldCodes = new Set(old.map(code).filter(Boolean));
+      if (oldCodes.size >= 20) {
+        const hit = fresh.filter((it) => oldCodes.has(code(it))).length;
+        if (hit < fresh.length * 0.6) return errContent(`로봇이 읽은 품목 ${fresh.length}개 중 기존 재고와 같은 품목코드가 ${hit}개뿐이라 반영하지 않았습니다 (다른 목록을 읽은 것 같아요)`);
+        const sum = (list) => list.reduce((t, it) => t + Math.max(0, toNumber(it.qty)), 0);
+        const a = sum(old), b = sum(fresh);
+        if (a > 0 && (b < a * 0.3 || b > a * 3)) return errContent(`총 재고 수량이 ${a.toLocaleString()} → ${b.toLocaleString()} 로 크게 달라 반영하지 않았습니다 (로봇이 읽은 목록 확인 필요)`);
+      }
+      const have = new Set(fresh.map(code));
+      const zero = old.filter((it) => code(it) && !have.has(code(it))).map((it) => ({ code: code(it), qty: 0, name: it.name || "", spec: it.spec || "", unit: it.unit || "", cat: it.cat || "" }));
+      fresh = fresh.concat(zero);
+    }
     if (!force && old.length >= 20 && fresh.length < old.length * 0.5) {
       return errContent(`품목 수가 ${old.length} → ${fresh.length} 로 크게 줄어 반영하지 않았습니다 (확인 후 강제 반영)`);
     }
@@ -2606,13 +2623,23 @@ export async function ecountSyncStock(env, by = "cron", { force = false, got: gi
   try { await recordStockMoves(env, fresh, before, at, by); } catch (e) { console.error("[ecount] 출고 기록 실패:", e?.message ?? e); }
   return record({ ok: true, ...summary, test: !!got.test });
 }
+// 로봇(이카운트 웹 재고현황)이 읽어 온 재고 반영 — websalesPush 가 부른다
+export async function ecountRobotStock(env, stock, by = "GitHub 로봇") {
+  const inv = Array.isArray(stock && stock.inv) ? stock.inv : [];
+  const got = buildStockItems(inv, []);
+  return ecountSyncStock(env, by, { got: { ...got, test: false }, robot: true });
+}
+const robotOn = (env) => !!env.GITHUB_ACTIONS_TOKEN && env.WEBSALES_GH !== "off";
 export async function ecountStatus(env) {
   const S = env.FIREBASE_DB_SECRET;
-  const [st, req, seen] = ecountConfigured(env) ? await Promise.all([fbGet(ECOUNT_STATUS_PATH, S).catch(() => null), fbGet(ECOUNT_REQ_PATH, S).catch(() => null), fbGet(ECOUNT_SEEN_PATH, S).catch(() => null)]) : [null, null, null];
+  const [st, req, seen, rb] = ecountConfigured(env) ? await Promise.all([fbGet(ECOUNT_STATUS_PATH, S).catch(() => null), fbGet(ECOUNT_REQ_PATH, S).catch(() => null), fbGet(ECOUNT_SEEN_PATH, S).catch(() => null), websalesBrief(env).catch(() => null)]) : [null, null, null, null];
+  // 로봇(GitHub) — 재고 요청이 걸려 있거나(판매 반영에 붙은 것 포함) 마지막 실행이 재고였으면 그 상태
+  const rq = rb && rb.req, rl = rb && rb.last;
+  const robot = { on: robotOn(env), req: rq && (rq.mode === "stock" || rq.alsoStock) ? rq : null, last: rl && (rl.mode === "stock" || rl.stock) ? rl : null };
   // 중계 컴퓨터별 마지막 확인 시각 — 1분마다 요청을 확인하므로, 몇 분 넘게 소식이 없으면 꺼졌거나 잠자기 중
   const relays = Object.entries(seen || {}).map(([dev, ts]) => ({ dev, label: relayDevLabel(dev), ts: Number(ts) || 0 })).sort((a, b) => b.ts - a.ts);
   // 테스트/실서버는 실제로 성공한 마지막 동기화 기준 (키 종류를 자동 판별하므로)
-  return { configured: ecountConfigured(env), direct: ecountDirect(env), test: st && typeof st.test === "boolean" ? st.test : String(env.ECOUNT_TEST ?? "true") !== "false", last: st || null, request: liveReq(req), relays, now: Date.now() };
+  return { configured: ecountConfigured(env), direct: ecountDirect(env), test: st && typeof st.test === "boolean" ? st.test : String(env.ECOUNT_TEST ?? "true") !== "false", last: st || null, request: liveReq(req), relays, robot, now: Date.now() };
 }
 
 // ── 새로고침 요청 (정해진 시간 없이, 부를 때만) ──
@@ -2624,10 +2651,18 @@ const liveReq = (r) => (r && r.ts && Date.now() - Number(r.ts) < REQ_TTL ? r : n
 const kstAtMs = (at) => Date.parse(String(at || "").replace(" ", "T") + ":00+09:00");
 export async function ecountRequest(env, by = "app", { cancel = false } = {}) {
   if (!ecountConfigured(env)) return { ok: false, configured: false, error: "이카운트 연동 정보가 아직 등록되지 않았습니다" };
-  if (cancel) { await clearReq(env); return { ok: true, cancelled: true, message: "새로고침 요청을 취소했어요" }; }
+  if (cancel) { await clearReq(env); await websalesCancelStock(env).catch(() => null); return { ok: true, cancelled: true, message: "새로고침 요청을 취소했어요" }; }
   if (ecountDirect(env)) return ecountSyncStock(env, by);
   const S = env.FIREBASE_DB_SECRET;
-  const [st, req] = await Promise.all([fbGet(ECOUNT_STATUS_PATH, S).catch(() => null), fbGet(ECOUNT_REQ_PATH, S).catch(() => null)]);
+  const [st, req, seen] = await Promise.all([fbGet(ECOUNT_STATUS_PATH, S).catch(() => null), fbGet(ECOUNT_REQ_PATH, S).catch(() => null), fbGet(ECOUNT_SEEN_PATH, S).catch(() => null)]);
+  // 켜져 있는 중계 컴퓨터(사무실 맥·집 PC)가 없으면 로봇이 이카운트 웹 「재고현황」을 읽어 온다 —
+  // GitHub 로봇은 매번 문자 인증(인증번호 한 번)이 필요하다. 판매 로봇이 깔린 맥이 켜져 있으면 그 맥이 먼저(인증 없이) 가져간다.
+  const relayAlive = Object.values(seen || {}).some((ts) => Date.now() - Number(ts) < 3 * 60e3);
+  if (!relayAlive && robotOn(env)) {
+    if (liveReq(req)) await clearReq(env);   // 아무도 안 가져가던 중계 요청은 치운다 (로봇이 대신 가져온다)
+    const r = await websalesRequest(env, { mode: "stock", by });
+    return { ...r, robot: true, queued: !!r.ok, message: r.message || (r.ok ? "로봇이 이카운트에 접속해요 — 문자 인증번호가 오면 넣어 주세요" : r.error) };
+  }
   if (liveReq(req)) return { ok: true, queued: true, already: true, message: "이미 요청돼 있어요 — 켜져 있는 중계 컴퓨터가 1분 안에 가져옵니다", requestedAt: req.at };
   // 이카운트 실서버는 같은 조회를 10분에 1번만 받는다 → 막힐 요청은 걸지 않는다
   const lastMs = st && st.at ? kstAtMs(st.at) : NaN;

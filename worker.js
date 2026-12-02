@@ -25,7 +25,7 @@ import { sendWebPush } from "./worker-src/webpush.js";
 import { buildIcs } from "./worker-src/ics.js";
 import { salesImport, salesSummary, salesCadence, reorderMarks, salesEntered, salesMonthly } from "./worker-src/sales.js";
 import { invoiceOcr } from "./worker-src/invoice.js";
-import { handleMcp, ecountStatus, ecountRelayKey, ecountRelayPush, ecountRequest, ecountPending, stockMoves } from "./worker-src/mcp.js";
+import { handleMcp, ecountStatus, ecountRelayKey, ecountRelayPush, ecountRequest, ecountPending, stockMoves, ecountRobotStock, relayDevLabel } from "./worker-src/mcp.js";
 import { upcomingPays, payLines } from "./worker-src/hr.js";
 import { handleVoicePublic, handleVoiceApp } from "./worker-src/voice.js";
 import { finRead } from "./worker-src/finance.js";
@@ -253,7 +253,9 @@ export default {
         return new Response(JSON.stringify(need), { headers: corsHeaders });
       }
       let b = {}; try { b = await request.json(); } catch { return new Response(JSON.stringify({ error: "본문을 읽지 못했습니다" }), { status: 400, headers: corsHeaders }); }
-      try { return new Response(JSON.stringify(await websalesPush(env, b, dev)), { headers: corsHeaders }); }
+      // 재고현황을 읽어 왔으면(재고 새로고침) 재고에 반영 — 검사는 ecountSyncStock(robot) 이 한다
+      const onStock = (st) => ecountRobotStock(env, st, dev === "github" ? "GitHub 로봇" : `${relayDevLabel(dev)} 로봇`);
+      try { return new Response(JSON.stringify(await websalesPush(env, b, dev, { onStock })), { headers: corsHeaders }); }
       catch (e) { return new Response(JSON.stringify({ ok: false, error: `서버 처리 실패: ${e?.message ?? e}` }), { status: 500, headers: corsHeaders }); }
     }
     // 명세서 사진 읽기 (매입 현황 「명세서 찍어 입고」) — GET: 서버 키 있는지 / POST {images,supplier,names}: 읽은 품목 (로그인 필요)
