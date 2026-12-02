@@ -23,7 +23,7 @@ import { runDeadlineCheck } from "./worker-src/tenders/deadline-check.js";
 import { runChangeHistoryPoll } from "./worker-src/tenders/change-history.js";
 import { sendWebPush } from "./worker-src/webpush.js";
 import { buildIcs } from "./worker-src/ics.js";
-import { salesImport, salesSummary, salesCadence, reorderMarks, salesEntered } from "./worker-src/sales.js";
+import { salesImport, salesSummary, salesCadence, reorderMarks, salesEntered, salesMonthly } from "./worker-src/sales.js";
 import { invoiceOcr } from "./worker-src/invoice.js";
 import { handleMcp, ecountStatus, ecountRelayKey, ecountRelayPush, ecountRequest, ecountPending, stockMoves } from "./worker-src/mcp.js";
 import { upcomingPays, payLines } from "./worker-src/hr.js";
@@ -292,6 +292,16 @@ export default {
       catch (e) { return new Response(JSON.stringify({ ok: false, error: e?.message ?? String(e) }), { status: 502, headers: corsHeaders }); }
     }
     // 거래처 주문 주기 — 재주문 레이더 (?from&to, 기본 최근 2년)
+    // 거래처별 월별 매출 — ?from=YYYY-MM-DD&to=YYYY-MM-DD (기본: 2년 전 1월 1일 ~ 오늘)
+    if (url.pathname === "/api/sales/monthly") {
+      const ok = (d) => /^\d{4}-\d{2}-\d{2}$/.test(d || "");
+      const today = new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10);
+      const from = ok(url.searchParams.get("from")) ? url.searchParams.get("from") : `${Number(today.slice(0, 4)) - 2}-01-01`;
+      const to = ok(url.searchParams.get("to")) ? url.searchParams.get("to") : today;
+      if (from > to) return new Response(JSON.stringify({ error: "기간이 거꾸로입니다" }), { status: 400, headers: corsHeaders });
+      try { return new Response(JSON.stringify(await salesMonthly(env, from, to)), { headers: corsHeaders }); }
+      catch (e) { return new Response(JSON.stringify({ error: e?.message ?? String(e) }), { status: 500, headers: corsHeaders }); }
+    }
     if (url.pathname === "/api/sales/cadence") {
       const ok = (d) => /^\d{4}-\d{2}-\d{2}$/.test(d || "");
       const today = new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10);

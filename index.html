@@ -18846,6 +18846,92 @@ const manWon = (n) => {
   if (a >= 1e4) return `${sign}${Math.round(a / 1e4).toLocaleString()}만`;
   return `${sign}${a.toLocaleString()}원`;
 };
+// ── 판매 현황 「거래처」 — 고른 거래처의 월별 매출 (올해·작년·재작년을 달마다 나란히) ──
+// 서버는 모든 거래처를 한 번에 주므로 몇 분 동안 기억해 두고, 거래처를 바꿀 때 다시 받지 않는다.
+let _salesMonthlyCache = null;   // { at, stamp, data } — stamp = 마지막 엑셀·로봇 반영 시각. 바뀌면(새 판매 자료) 다시 받는다
+function useSalesMonthly(today, stamp) {
+  const ok = (c) => c && c.stamp === stamp && Date.now() - c.at < 30 * 60e3;
+  const [data, setData] = useState(() => ok(_salesMonthlyCache) ? _salesMonthlyCache.data : null);
+  const [err, setErr] = useState("");
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    if (tick === 0 && ok(_salesMonthlyCache)) { setData(_salesMonthlyCache.data); return; }
+    let dead = false; setErr("");
+    const y0 = Number(today.slice(0, 4)) - 2;
+    fetch(`/api/sales/monthly?from=${y0}-01-01&to=${today}`, { cache: "no-store" }).then(r => r.json())
+      .then(j => { if (dead) return; if (!j || j.error) { setErr((j && j.error) || "불러오지 못했어요"); return; } _salesMonthlyCache = { at: Date.now(), stamp, data: j }; setData(j); })
+      .catch(() => { if (!dead) setErr("불러오지 못했어요"); });
+    return () => { dead = true; };
+  }, [today, stamp, tick]);
+  return { data, err, reload: () => { _salesMonthlyCache = null; setTick(t => t + 1); } };
+}
+function ClientMonthlySales({ name, today, stamp, onPickMonth }) {
+  const { data, err, reload } = useSalesMonthly(today, stamp || "");
+  const thisY = Number(today.slice(0, 4)), thisYm = today.slice(0, 7);
+  const years = [thisY, thisY - 1, thisY - 2];
+  const [showYears, setShowYears] = useState(2);
+  if (err) return <div className="card"><div className="section-header"><span className="section-header-title">월별 매출</span></div><div style={{ fontSize: 12.5, color: "var(--text3)" }}>{err} <button type="button" onClick={reload} style={{ border: "none", background: "none", color: "var(--accent)", fontWeight: 700, cursor: "pointer", fontFamily: "inherit", fontSize: 12.5, padding: 0 }}>다시 시도</button></div></div>;
+  if (!data) return <div className="card"><div className="section-header"><span className="section-header-title">월별 매출</span></div><div style={{ fontSize: 12.5, color: "var(--text3)" }}>불러오는 중…</div></div>;
+  const m = (data.clients && data.clients[name]) || {};
+  const cov = (data.covered || []);
+  // 그 달이 엑셀로 들어온 적이 있나 — 한 날이라도 걸치면 「올린 달」 (전체가 아닐 수 있어 끝 달은 「일부」로)
+  const monthCov = (ym) => { const f = `${ym}-01`, t = `${ym}-31`; const hit = cov.filter(c => c.from <= t && c.to >= f); if (!hit.length) return "none"; return "some"; };
+  const ys = years.slice(0, showYears);
+  const cell = (y, mo) => { const ym = `${y}-${String(mo).padStart(2, "0")}`; const v = m[ym]; return { ym, total: v ? v[0] : 0, count: v ? v[1] : 0, future: ym > thisYm, cov: monthCov(ym) }; };
+  const yearTot = (y) => { let t = 0, c = 0; for (let mo = 1; mo <= 12; mo++) { const x = cell(y, mo); t += x.total; c += x.count; } return { t, c }; };
+  const max = Math.max(1, ...ys.flatMap(y => Array.from({ length: 12 }, (_, i) => Math.abs(cell(y, i + 1).total))));
+  const anyData = ys.some(y => yearTot(y).c > 0);
+  const W = (n) => Math.round(n || 0).toLocaleString();
+  const cols = `44px repeat(${ys.length}, minmax(0, 1fr))`;
+  const t0 = yearTot(thisY), t1 = yearTot(thisY - 1);
+  // 올해 끝난 달까지의 누계를 작년 같은 달들과 견준다 — 진행 중인 이번 달은 며칠치뿐이라 넣으면 작년보다 나빠 보인다
+  const upTo = Number(thisYm.slice(5)) - 1;
+  let ytd0 = 0, ytd1 = 0; for (let mo = 1; mo <= upTo; mo++) { ytd0 += cell(thisY, mo).total; ytd1 += cell(thisY - 1, mo).total; }
+  const ytdPct = ytd1 ? (ytd0 - ytd1) / Math.abs(ytd1) * 100 : null;
+  return (
+    <div className="card">
+      <div className="section-header" style={{ flexWrap: "wrap", gap: 6 }}>
+        <span className="section-header-title"><Icon name="calendar" size={14} style={{ marginRight: 6, verticalAlign: "-2px" }}/>월별 매출</span>
+        <div role="group" aria-label="보여 줄 해" style={{ marginLeft: "auto", display: "inline-flex", gap: 2, padding: 3, borderRadius: 9, background: "var(--surface2)" }}>
+          {[1, 2, 3].map(k => <button key={k} type="button" onClick={() => setShowYears(k)} aria-pressed={showYears === k} style={{ height: 24, padding: "0 9px", borderRadius: 7, border: "none", background: showYears === k ? "var(--surface)" : "transparent", boxShadow: showYears === k ? "0 1px 3px rgba(0,0,0,0.15)" : "none", color: showYears === k ? "var(--text1)" : "var(--text3)", fontSize: 11.5, fontWeight: 700, cursor: "pointer", fontFamily: "inherit" }}>{k === 1 ? "올해" : `${k}년`}</button>)}
+        </div>
+      </div>
+      <div style={{ fontSize: 12, color: "var(--text2)", marginBottom: 8, lineHeight: 1.5 }}>
+        <b style={{ color: "var(--text1)" }}>{name}</b>{upTo >= 1 ? <> · {thisY}년 {upTo === 1 ? "1월" : `1~${upTo}월`} <b style={{ color: "var(--text1)", fontVariantNumeric: "tabular-nums" }}>{W(ytd0)}원</b>
+        {ytdPct != null && <span style={{ marginLeft: 6, fontWeight: 800, color: ytdPct >= 0 ? "var(--positive-text)" : "var(--negative-text)" }}>{ytdPct >= 0 ? "▲" : "▼"} {Math.abs(ytdPct).toFixed(0)}%</span>}
+        {ytd1 ? <span style={{ color: "var(--text3)" }}> · 작년 같은 기간 {W(ytd1)}원</span> : null}</> : <> · 올해 첫 달이라 아직 견줄 누계가 없어요</>}
+      </div>
+      {!anyData ? <div style={{ fontSize: 12.5, color: "var(--text3)", padding: "6px 0" }}>{ys.length > 1 ? `${ys[ys.length - 1]}~${thisY}년` : `${thisY}년`}에 이 거래처 판매가 없어요.</div> : (
+        <div role="table" aria-label={`${name} 월별 매출`} style={{ fontVariantNumeric: "tabular-nums" }}>
+          <div role="row" style={{ display: "grid", gridTemplateColumns: cols, gap: 6, padding: "0 2px 6px", fontSize: 11, fontWeight: 700, color: "var(--text3)", borderBottom: "1px solid var(--border)" }}>
+            <div role="columnheader">월</div>{ys.map(y => <div key={y} role="columnheader" style={{ textAlign: "right" }}>{y}년</div>)}
+          </div>
+          {Array.from({ length: 12 }, (_, i) => i + 1).map(mo => (
+            <div key={mo} role="row" style={{ display: "grid", gridTemplateColumns: cols, gap: 6, alignItems: "center", padding: "3px 2px", borderBottom: "1px solid var(--divider)" }}>
+              <div role="rowheader" style={{ fontSize: 12, fontWeight: 700, color: `${thisY}-${String(mo).padStart(2, "0")}` === thisYm ? "#DB6B2E" : "var(--text2)" }}>{mo}월</div>
+              {ys.map((y, yi) => { const x = cell(y, mo);
+                const label = x.future ? "" : x.count ? manWon(x.total) : x.cov === "none" ? "—" : "0";
+                const title = x.future ? "" : x.count ? `${y}년 ${mo}월 ${W(x.total)}원 · 전표 ${x.count}건 — 누르면 그 달 전표` : x.cov === "none" ? `${y}년 ${mo}월 판매 자료를 아직 올리지 않았어요` : `${y}년 ${mo}월 판매 없음`;
+                const canPick = !x.future && x.count > 0 && onPickMonth;
+                return (
+                  <button key={y} type="button" role="cell" disabled={!canPick} onClick={() => canPick && onPickMonth(x.ym)} title={title} aria-label={title || `${y}년 ${mo}월`}
+                    style={{ position: "relative", height: 30, minHeight: 30, padding: "0 6px", border: "none", borderRadius: 7, background: "transparent", cursor: canPick ? "pointer" : "default", textAlign: "right", fontFamily: "inherit", overflow: "hidden" }}>
+                    {x.count > 0 && <span aria-hidden="true" style={{ position: "absolute", left: 0, top: 5, bottom: 5, width: `${Math.max(3, Math.abs(x.total) / max * 100)}%`, borderRadius: 5, background: x.total < 0 ? "rgba(229,72,77,0.22)" : yi === 0 ? "rgba(219,107,46,0.28)" : "rgba(120,130,150,0.22)" }}/>}
+                    <span style={{ position: "relative", fontSize: 12.5, fontWeight: yi === 0 ? 800 : 600, color: x.total < 0 ? "var(--negative-text)" : x.count ? (yi === 0 ? "var(--text1)" : "var(--text2)") : "var(--text3)", whiteSpace: "nowrap" }}>{label}</span>
+                  </button>
+                ); })}
+            </div>
+          ))}
+          <div role="row" style={{ display: "grid", gridTemplateColumns: cols, gap: 6, alignItems: "center", padding: "8px 2px 2px" }}>
+            <div role="rowheader" style={{ fontSize: 12, fontWeight: 800, color: "var(--text1)" }}>합계</div>
+            {ys.map((y, yi) => { const yt = yearTot(y); return <div key={y} role="cell" title={`${y}년 ${W(yt.t)}원 · 전표 ${yt.c}건`} style={{ textAlign: "right", padding: "0 6px", fontSize: 12.5, fontWeight: 800, color: yi === 0 ? "var(--text1)" : "var(--text2)", whiteSpace: "nowrap" }}>{yt.c ? manWon(yt.t) : "—"}</div>; })}
+          </div>
+        </div>
+      )}
+      <div style={{ fontSize: 11, color: "var(--text3)", marginTop: 8, lineHeight: 1.5 }}>부가세 포함 · 반품은 빼서 계산 · 「—」는 판매 자료를 아직 올리지 않은 달 · 금액을 누르면 그 달 전표를 봐요</div>
+    </div>
+  );
+}
 // 기간 고르기 팝업 — 월 선택(연도 넘기기 + 12달 격자) · 기간 선택(달력에서 시작일→종료일 두 번 클릭).
 // 카드가 모바일에서 overflow 로 잘라서 body 로 띄운다. 좁은 화면은 아래에서 올라오는 시트.
 const SALES_DOW = ["일", "월", "화", "수", "목", "금", "토"];
@@ -21158,6 +21244,7 @@ function SalesTab({ pendingFile = null, clearPending, darkMode = false, clientsD
                 </div>
               )}
             </div>
+            <ClientMonthlySales name={clientInfo.name} today={today} stamp={data && data.lastImport ? `${data.lastImport.at || ""}|${data.lastImport.to || ""}` : ""} onPickMonth={(ym) => { pickMonthTo(ym); setSelClient(clientInfo.name); try { window.scrollTo({ top: 0, behavior: "smooth" }); } catch {} }}/>
             <div className="card">
               <div className="section-header"><span className="section-header-title">전표 {clientSlips.length}건</span><span style={{ fontSize: 11.5, color: "var(--text3)" }}>최근 순</span></div>
               {clientSlips.slice(0, 10).map((s, i) => (
