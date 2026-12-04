@@ -48,6 +48,8 @@ const SC = [
         [inv.every((x) => x.PROD_CD && !x.PROD_CD.includes(".")), "품목코드 열 이름 정리"], [st.ev.includes("stock-list 1000/1/Y"), "쪽 크기 1000 · 재고 0 포함으로 다시 받음"], [!r.rows, "판매는 안 건드림"]]; } },
   { name: "재고 · 첫 화면에 「재고현황」 글자 없음 → 메뉴 검색", fake: { smsDelay: 0, noStockLink: true }, args: ["stock"],
     check: (r, st, ALL, STOCK) => [[r.ok, `성공 ${r.error || ""}`], [((r.stock && r.stock.inv) || []).length === STOCK.length, "품목 수"]] },
+  { name: "재고 · 「재고현황」이 투명한 막에 가려 보통으로 안 눌림(2026-12-03 맥)", fake: { smsDelay: 0, stockCovered: true }, args: ["stock"],
+    check: (r, st, ALL, STOCK) => [[r.ok, `성공 ${r.error || ""}`], [((r.stock && r.stock.inv) || []).length === STOCK.length, "품목 수"], [(r.steps || []).some((x) => /직접 누름/.test(x.note || "")), "직접 누름으로 넘어감"]] },
   { name: "재고 · 판매 반영에 「재고도 같이」(도는 중에 붙음)", fake: { smsDelay: 0, alsoStock: true }, args: ["import", FROM, TO],
     check: (r, st, ALL, STOCK) => [[r.ok, "판매 성공"], [r.rows.length === expRows(ALL, FROM, TO).length, "판매 전표 수"], [((r.stock && r.stock.inv) || []).length === STOCK.length, `재고도 읽음 ${r.stockErr || ""}`], [st.ev.filter((e) => e === "sms-sent").length === 1, "문자는 한 번만"]] },
   { name: "실패해야 함 · 재고 — 같은 품목이 창고 구분 없이 두 줄", fake: { smsDelay: 0, stockDup: true }, args: ["stock"],

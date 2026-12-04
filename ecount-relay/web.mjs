@@ -23,7 +23,7 @@ import { fileURLToPath } from "node:url";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 
-const VERSION = "2026-12-02-stock1";
+const VERSION = "2026-12-04-stock2";
 // 기다리는 시간(시험 때만 줄인다): 인증번호 기다림 횟수(1.5초마다), 첫 화면 「판매조회」 기다림(ms)
 const AUTH_POLLS = Number(process.env.NJ_AUTH_POLLS) || 176, HOME_WAIT = Number(process.env.NJ_HOME_WAIT) || 40000;
 const GH = !!process.env.GITHUB_ACTIONS;   // GitHub Actions 에서 도는 중
@@ -294,6 +294,14 @@ try {
   // ── 재고현황 읽기 (mode "stock", 또는 판매 반영 끝에 「재고도 같이」) ──
   // 이카운트 웹 「재고현황」을 열면 화면이 스스로 목록을 불러온다 — 그 응답 중 품목코드·수량 줄 목록을 붙잡아(stockCand) 전부 받는다.
   // 읽기만 한다. 반영 전 검사(품목 수·총 수량·기존 품목과 겹치는 정도)는 회사 앱 서버가 한 번 더 한다. afterLogin = 막 로그인해 첫 화면을 기다려야 함
+  // 누르기 — 보통으로 눌러 보고(5초), 다른 것에 가려 안 눌리면 그 요소에 직접 누름 신호를 보낸다
+  //   (2026-12-03 사무실 맥: 메뉴 목록의 「재고현황」이 보이는데 30초 동안 눌리지 않아 두 번 실패)
+  const tap = async (loc) => {
+    try { await loc.click({ timeout: 5000 }); return "보통"; } catch {}
+    try { await loc.evaluate((e) => { e.scrollIntoView({ block: "center" }); e.click(); }); return "직접"; } catch {}
+    try { await loc.click({ force: true, timeout: 3000 }); return "강제"; } catch {}
+    return "";
+  };
   const readStock = async (afterLogin) => {
     const t1 = Date.now();
     stockCand = null;
@@ -315,7 +323,9 @@ try {
     }
     await link.scrollIntoViewIfNeeded().catch(() => {});
     phase = 10;
-    await link.click();
+    const how = await tap(link);
+    if (!how) return { error: "「재고현황」 메뉴를 누르지 못했습니다 (화면 사진을 보고 맞춰야 함)" };
+    if (how !== "보통") steps.push({ name: "S1 재고현황 누름", note: `보통 누르기가 안 돼 ${how} 누름` });
     await until(() => stockCand, 25000, 250);
     if (!stockCand) {   // 스스로 안 불러오면 검색(F8)을 눌러 본다 (읽기만)
       await snap("S2 재고현황 화면 (검색 전)", "목록 자료가 안 와서 검색(F8)을 눌러 봄");

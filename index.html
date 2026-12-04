@@ -20330,6 +20330,14 @@ function SalesOtpCard({ au, code, setCode, sending, onSend, onCancel, onClose })
   useEffect(() => { try { navigator.vibrate && navigator.vibrate([120, 60, 120]); } catch {} }, [au && au.at]);
   const left = Math.max(0, Math.round((Number(au.at) + 270e3 - Date.now()) / 1000));   // 로봇이 4분 30초 기다린다
   const digits = String(code || "").replace(/\D/g, "").slice(0, 6);
+  // 붙여넣기 — 복사해 둔 문자(전체를 복사해도 됨)에서 6자리 숫자를 찾아 바로 보낸다. 6자리가 딱 하나일 때만.
+  const [paste, setPaste] = useState("");
+  const pasteCode = async () => {
+    let t = ""; try { t = await navigator.clipboard.readText(); } catch { setPaste("붙여넣기를 허용하지 않았거나 이 기기에서 안 돼요 — 칸을 길게 눌러 「붙여넣기」를 눌러 주세요"); return; }
+    const m = (String(t || "").match(/(^|\D)\d{6}(?!\d)/g) || []).map((x) => x.replace(/\D/g, ""));   // 앞뒤가 숫자가 아닌 6자리 (옛 사파리도 되게)
+    if (m.length !== 1) { setPaste(m.length ? "복사한 글에 6자리 숫자가 여러 개예요 — 직접 넣어 주세요" : "복사한 글에 6자리 인증번호가 없어요 — 문자에서 번호를 먼저 복사해 주세요"); return; }
+    setPaste(""); setCode(m[0]); onSend(m[0]);
+  };
   return ReactDOM.createPortal(
           <div className="otp-float" role="dialog" aria-label="이카운트 문자 인증">
             <button type="button" className="otp-x" onClick={onClose} aria-label="닫기" title="닫기 — 화면 위 띠에서 넣을 수 있어요">×</button>
@@ -20345,9 +20353,10 @@ function SalesOtpCard({ au, code, setCode, sending, onSend, onCancel, onClose })
             <form onSubmit={e => { e.preventDefault(); onSend(); }} style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 12 }}>
               <input className="otp-in" value={digits} onChange={e => { const v = e.target.value.replace(/\D/g, "").slice(0, 6); setCode(v); if (v.length === 6) onSend(v); }}
                 inputMode="numeric" autoComplete="one-time-code" name="one-time-code" autoFocus aria-label="문자 인증번호" maxLength={6} disabled={sending} placeholder="······"/>
-              <div style={{ fontSize: 11.5, color: "var(--text3)" }}>{sending ? "보내는 중…" : "6자리를 넣으면 바로 보내요 · 「메시지에서」 추천을 누르면 채워져요"}</div>
+              <div style={{ fontSize: 11.5, color: "var(--text3)", lineHeight: 1.5 }}>{sending ? "보내는 중…" : paste ? paste : "6자리를 넣으면 바로 보내요 · 「메시지에서」 추천이 안 뜨면 칸 밖을 한 번 눌렀다가 칸을 다시 누르거나, 문자의 번호를 복사해 「붙여넣기」"}</div>
               <div style={{ display: "flex", gap: 8 }}>
                 <button type="button" className="otp-btn" onClick={onCancel}>요청 취소</button>
+                <button type="button" className="otp-btn" onClick={pasteCode} disabled={sending}>붙여넣기</button>
                 <button type="submit" className="btn-orange" disabled={digits.length < 4 || sending} style={{ flex: 1, height: 38, borderRadius: 12, fontSize: 14, fontWeight: 800 }}>{sending ? "보내는 중…" : "보내기"}</button>
               </div>
             </form>
@@ -21554,7 +21563,7 @@ function SalesTab({ pendingFile = null, clearPending, darkMode = false, clientsD
               </div>
               {awayOpen && <EcountAuthAwayModal onClose={() => setAwayOpen(false)}/>}
             </div>
-            {need && (
+            {need && authPopClosed === au.at && (   // 팝업이 떠 있는 동안은 숨긴다 — 인증번호 칸이 화면에 둘이면 아이폰 자동 채움이 헷갈릴 수 있어서
               <form onSubmit={e => { e.preventDefault(); robotSendCode(); }} style={{ display: "flex", gap: 8, alignItems: "center" }}>
                 <input value={robotCode} onChange={e => setRobotCode(e.target.value.replace(/\D/g, "").slice(0, 8))} inputMode="numeric" autoComplete="one-time-code" placeholder="인증번호" aria-label="문자 인증번호"
                   style={{ width: 128, height: 40, fontSize: 18, fontWeight: 800, letterSpacing: 3, textAlign: "center", fontVariantNumeric: "tabular-nums" }}/>
