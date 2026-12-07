@@ -135,7 +135,7 @@ export async function websalesPush(env, b = {}, dev = "", hooks = {}) {
     return { ok: true, saved: true, check: chk };
   }
   const steps = (Array.isArray(b.steps) ? b.steps : []).slice(0, 32).map((s) => ({
-    name: clip(s && s.name, 60), url: clip(s && s.url, 300), title: clip(s && s.title, 120), text: clip(s && s.text, 4000),
+    name: clip(s && s.name, 60), t: Number(s && s.t) || 0, url: clip(s && s.url, 300), title: clip(s && s.title, 120), text: clip(s && s.text, 4000),
     inputs: (Array.isArray(s && s.inputs) ? s.inputs : []).slice(0, 40), buttons: (Array.isArray(s && s.buttons) ? s.buttons : []).slice(0, 60).map((x) => clip(x, 60)),
     frames: (Array.isArray(s && s.frames) ? s.frames : []).slice(0, 10).map((x) => clip(x, 200)), note: clip(s && s.note, 500),
   }));
@@ -161,6 +161,7 @@ export async function websalesPush(env, b = {}, dev = "", hooks = {}) {
     const h = await fbGet(env, HIST).catch(() => null);
     const list = (Array.isArray(h) ? h : []).concat({ at, dev: log.dev, mode: log.mode, ok: log.ok, error: clip(log.error || (result && result.ok === false && result.error) || "", 200), took: log.took, version: log.version, rows: log.rows,
       last: steps.length ? steps[steps.length - 1].name : "", entered: result && result.entered ? `${result.entered.src}${result.entered.why ? ` (${clip(result.entered.why, 60)})` : ""}` : "",
+      ...(!log.ok && log.dialogs.length ? { dlg: clip(log.dialogs[0], 120) } : {}),   // 실패 때 뜬 확인창 문구 (다음에 원인 보려고)
       ...(stock ? { stock: stock.ok ? `반영 ${stock.items}개 · 바뀐 ${stock.changed ?? "?"}개` : `실패 — ${clip(stock.error, 120)}` } : {}) }).slice(-30);
     await fbPut(env, HIST, list);
   } catch {}
