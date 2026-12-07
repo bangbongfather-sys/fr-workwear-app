@@ -23,7 +23,7 @@ import { fileURLToPath } from "node:url";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 
-const VERSION = "2026-12-07-stock4";
+const VERSION = "2026-12-07-fast1";
 // 기다리는 시간(시험 때만 줄인다): 인증번호 기다림 횟수(1.5초마다), 첫 화면 「판매조회」 기다림(ms)
 const AUTH_POLLS = Number(process.env.NJ_AUTH_POLLS) || 176, HOME_WAIT = Number(process.env.NJ_HOME_WAIT) || 40000;
 const GH = !!process.env.GITHUB_ACTIONS;   // GitHub Actions 에서 도는 중
@@ -101,6 +101,8 @@ if (cmd === "check") {
 const COM = kc("nj-ecount-com"), ID = kc("nj-ecount-web-id"), PW = kc("nj-ecount-web-pw");
 const t0 = Date.now();
 const steps = [], shots = [], net = [], dialogs = [];
+// 단계마다 시작 뒤 몇 초인지 남긴다 — 어디서 시간이 걸리는지 보려고
+steps.push = function (...a) { for (const x of a) if (x && typeof x === "object" && x.t == null) x.t = Math.round((Date.now() - t0) / 100) / 10; return Array.prototype.push.apply(this, a); };
 let phase = 1;   // 어느 단계에서 주고받은 자료인지 (4 이상 = 판매조회 화면)
 let listReq = null;   // 판매조회 목록 요청 { url, headers, body }
 let stockCand = null; // 재고현황 목록 요청과 응답 { url, method, headers, body, list, total, keys } — phase 10~11 에 온 응답 중 품목코드(PROD_CD) 줄 목록
@@ -579,7 +581,13 @@ try {
         if (!miss && !wrong && v1Other.size > 0) { form = fm; ent.days[today] = r.rows; break; }   // 다른 날 전표가 하나도 없으면 확인할 수 없어 쓰지 않는다
       }
       if (form) {
-        for (let k = 1; k <= 6; k++) { const day = addD(today, -k); const r = await fetchRange(wide[0], wide[1], dm, mk(day, form)); if (!r.error) ent.days[day] = r.rows; }
+        // 지난 6일은 세 날씩 한꺼번에 받는다 (하루씩 차례로 받던 것보다 빠름 — 읽기만)
+        const past = [1, 2, 3, 4, 5, 6].map((k) => addD(today, -k));
+        for (let i = 0; i < past.length; i += 3) {
+          const part = past.slice(i, i + 3);
+          const rs = await Promise.all(part.map((day) => fetchRange(wide[0], wide[1], dm, mk(day, form)).catch((e) => ({ error: e.message }))));
+          part.forEach((day, j) => { if (!rs[j].error) ent.days[day] = rs[j].rows; });
+        }
         ent.ok = true;
       } else if (!ent.why) ent.why = "작성일 조건이 먹지 않음";
     } catch (e) { ent.why = `작성일 조회 오류: ${e.message}`; }
