@@ -23,7 +23,7 @@ import { fileURLToPath } from "node:url";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 
-const VERSION = "2026-12-04-stock2";
+const VERSION = "2026-12-07-stock3";
 // 기다리는 시간(시험 때만 줄인다): 인증번호 기다림 횟수(1.5초마다), 첫 화면 「판매조회」 기다림(ms)
 const AUTH_POLLS = Number(process.env.NJ_AUTH_POLLS) || 176, HOME_WAIT = Number(process.env.NJ_HOME_WAIT) || 40000;
 const GH = !!process.env.GITHUB_ACTIONS;   // GitHub Actions 에서 도는 중
@@ -270,7 +270,7 @@ try {
       const rt = r.request().resourceType(); if (!["xhr", "fetch", "document"].includes(rt)) return;
       const u = r.url(); let host = ""; try { host = new URL(u).hostname; } catch {}
       if (!(/(^|\.)ecount\.com$/.test(host) || host === LOGIN_HOST) || /resource(v3)?\.ecount\.com/.test(host)) return;   // LOGIN_HOST: 시험(가짜 이카운트) 때
-      if (net.length >= 80 && !(phase === 10 || phase === 11)) return;   // 기록은 80개까지 — 재고현황을 여는 동안은 자료를 붙잡아야 해서 계속 읽는다
+      if (net.length >= 80 && phase < 9) return;   // 기록은 80개까지 — 재고현황을 찾고 여는 동안(phase 9~)은 자료를 붙잡고 따로 더 남긴다
       const ct = r.headers()["content-type"] || "";
       let body = ""; if (/json|text\/plain|keypack/.test(ct) && rt !== "document") { body = await r.text(); }
       // 이카운트는 응답을 base64 로 감싸 보내는 경우가 많다 — 풀어서 기록
@@ -281,8 +281,8 @@ try {
         try { const got = findRows(JSON.parse(body)); if (got && got.list.length && (!stockCand || got.list.length > stockCand.list.length)) { const q = r.request();
           stockCand = { url: u, method: q.method(), headers: cleanH(q.headers()), body: q.postData() || "", list: got.list, total: got.total, keys: Object.keys(got.list[0] || {}).join(", ").slice(0, 400) }; } } catch {}
       }
-      const key = (phase >= 4 && /Sale|ESD|ESQ|Slip|Search|GetList/i.test(u)) || (phase >= 10 && /Inventory|Stock|Bal|GetList|ESZ|ESA|Prod/i.test(u)) || /second_auth/i.test(u);
-      if (net.length < 80 || (key && net.length < 95)) net.push({ url: u, status: r.status(), type: `${rt} ${ct.split(";")[0]}`, body: body.slice(0, key ? 6000 : 500), key, phase });
+      const key = (phase >= 4 && phase < 9 && /Sale|ESD|ESQ|Slip|Search|GetList/i.test(u)) || (phase >= 9 && /Inventory|Stock|Bal|GetList|ESZ|ESA|Prod|Menu|Search|ECERP/i.test(u)) || /second_auth/i.test(u);
+      if (net.length < 80 || (phase >= 9 && net.length < 120)) net.push({ url: u, status: r.status(), type: `${rt} ${ct.split(";")[0]}`, body: body.slice(0, key ? 6000 : 500), key, phase });
     } catch {}
   });
 
@@ -304,29 +304,58 @@ try {
   };
   const readStock = async (afterLogin) => {
     const t1 = Date.now();
-    stockCand = null;
+    stockCand = null; phase = 9;
     const exact = (label) => async () => { for (const f of page.frames()) { try { const l = f.getByText(label, { exact: true }); const n = await l.count(); for (let i = 0; i < n; i++) if (await l.nth(i).isVisible()) return l.nth(i); } catch {} } return null; };
+    // 「재고현황」 메뉴 찾기 — 첫 화면의 「My위젯선택」 목록(li ep-type=…)에도 같은 글자가 있는데, 그건 위젯 고르기라 눌러도 화면이 안 열린다
+    //   (2026-12-03 맥 두 번 · 2026-12-07 GitHub 로봇 모두 그걸 눌러 실패). 위젯 쪽 글자는 건너뛴다.
+    const findMenu = async () => { for (const f of page.frames()) { try {
+      const l = f.locator("a, li, span, div, button, td, [role=option], [role=menuitem]").filter({ hasText: /^\s*재고현황\s*$/ }); const n = await l.count();
+      for (let i = n - 1; i >= 0; i--) { const el = l.nth(i); if (!(await el.isVisible().catch(() => false))) continue;
+        if (await el.evaluate((e) => !!(e.closest("[ep-type]") || e.closest("[class*='widget' i]") || e.closest("[class*='wiget' i]"))).catch(() => true)) continue;
+        return el; }
+    } catch {} } return null; };
+    // 「재고현황」 글자가 화면 어디에 어떤 모양으로 있는지 기록 (다음에 정확히 맞추려고 — 글자·위치만, 값은 없음)
+    const recon = async (name) => { const out = [];
+      for (const f of page.frames()) { try { out.push(...await f.evaluate(() => [...document.querySelectorAll("body *")].filter((e) => (e.textContent || "").trim() === "재고현황" && ![...e.children].some((c) => (c.textContent || "").trim() === "재고현황")).slice(0, 15).map((e) => {
+        const r = e.getBoundingClientRect(); const chain = []; let p = e;
+        for (let k = 0; p && k < 6; k++, p = p.parentElement) chain.push(`${p.tagName.toLowerCase()}${p.id ? "#" + p.id : ""}${typeof p.className === "string" && p.className.trim() ? "." + p.className.trim().split(/\s+/).slice(0, 3).join(".") : ""}${p.getAttribute("ep-type") ? `[ep-type=${p.getAttribute("ep-type")}]` : ""}${p.getAttribute("data-menu-id") || p.getAttribute("prg-id") ? `[${p.getAttribute("data-menu-id") || p.getAttribute("prg-id")}]` : ""}`);
+        return `${r.width > 0 && r.height > 0 ? "보임" : "숨김"} ${chain.join(" < ")}`; }))); } catch {} }
+      steps.push({ name, text: out.join("\n").slice(0, 3800) || "(「재고현황」 글자 없음)" }); };
     if (afterLogin) {
-      const ready = async () => (await exact("재고현황")()) || (await exact("판매조회")()) || (await findVisible(["#inputFavMSearch"]));
+      const ready = async () => (await exact("판매조회")()) || (await findVisible(["#inputFavMSearch"]));
       let ok = await until(ready, HOME_WAIT, 400);
       if (!ok && loggedIn()) { await snap("S1 첫 화면 (1번째)", "메뉴가 안 보여 새로 고침", true); await page.reload({ waitUntil: "domcontentloaded", timeout: 45000 }).catch(() => {}); ok = await until(ready, HOME_WAIT, 400); }
     }
-    let link = await until(exact("재고현황"), 1500, 300);
-    await snap("S1 재고현황 찾기", link ? "" : "첫 화면에 「재고현황」 글자가 없어 메뉴 검색으로", !link);
-    if (!link) {
-      const search = await findVisible(["#inputFavMSearch", "input[placeholder*='메뉴']"]);
-      if (!search) return { error: "재고현황으로 가는 글자·메뉴 검색 칸을 찾지 못했습니다 (화면 사진을 보고 맞춰야 함)" };
+    let link = await until(findMenu, 1500, 300);
+    let route = link ? "첫 화면" : "";
+    await snap("S1 재고현황 찾기", link ? "" : "첫 화면에 (위젯 말고) 「재고현황」 메뉴가 없어 메뉴 검색으로", !link);
+    const search = !link ? await findVisible(["#inputFavMSearch", "input[placeholder*='메뉴']"]) : null;
+    if (!link && search) {
       await search.click().catch(() => {}); await search.fill("").catch(() => {}); await search.type("재고현황", { delay: 120 });
-      link = await until(async () => { for (const f of page.frames()) { try { const l = f.locator("li, a, [role=option]").filter({ hasText: /^\s*재고현황\s*$/ }); const n = await l.count(); for (let i = 0; i < n; i++) if (await l.nth(i).isVisible()) return l.nth(i); } catch {} } return null; }, 6000, 400);
-      await snap("S1 메뉴 검색 목록", link ? "" : "딱 「재고현황」인 메뉴가 안 보임");
-      if (!link) return { error: "메뉴 검색에서 「재고현황」을 찾지 못했습니다 (화면 사진을 보고 맞춰야 함)" };
+      link = await until(findMenu, 8000, 400);
+      await recon("S1 메뉴 검색 뒤 「재고현황」 글자들");
+      await snap("S1 메뉴 검색 목록", link ? "" : "검색 목록에서 「재고현황」 메뉴를 못 찾아 Enter 를 눌러 봄");
+      if (link) route = "메뉴 검색";
+      else {   // 검색 칸에서 Enter — 이카운트는 검색 결과 첫 메뉴를 연다
+        phase = 10; await search.press("Enter").catch(() => {});
+        await until(() => stockCand, 15000, 250);
+        if (stockCand) route = "메뉴 검색 Enter";
+      }
     }
+    if (!link && !stockCand) {   // 위 메뉴 「재고 I」를 펼쳐 그 안의 「재고현황」
+      const top = await exact("재고 I")();
+      if (top) { await tap(top); link = await until(findMenu, 6000, 400); await recon("S1 「재고 I」 메뉴 펼친 뒤 「재고현황」 글자들"); if (link) route = "위 메뉴 재고 I"; }
+    }
+    if (!link && !stockCand) { await snap("S1 실패", "「재고현황」 메뉴를 찾지 못함"); return { error: "「재고현황」 메뉴를 찾지 못했습니다 — 첫 화면·메뉴 검색·위 메뉴 모두 (위젯 말고는) 없었습니다" }; }
+    steps.push({ name: "S1 재고현황 가는 길", note: route });
+    if (link) {
     await link.scrollIntoViewIfNeeded().catch(() => {});
     phase = 10;
     const how = await tap(link);
     if (!how) return { error: "「재고현황」 메뉴를 누르지 못했습니다 (화면 사진을 보고 맞춰야 함)" };
     if (how !== "보통") steps.push({ name: "S1 재고현황 누름", note: `보통 누르기가 안 돼 ${how} 누름` });
     await until(() => stockCand, 25000, 250);
+    }
     if (!stockCand) {   // 스스로 안 불러오면 검색(F8)을 눌러 본다 (읽기만)
       await snap("S2 재고현황 화면 (검색 전)", "목록 자료가 안 와서 검색(F8)을 눌러 봄");
       phase = 11;
