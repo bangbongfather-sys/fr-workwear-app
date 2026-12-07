@@ -45,7 +45,8 @@ const SC = [
   { name: "재고 · 문자 인증 뒤 재고현황 전부 읽기", fake: { smsDelay: 1000 }, args: ["stock"],
     check: (r, st, ALL, STOCK) => { const inv = (r.stock && r.stock.inv) || []; const want = STOCK.reduce((t, x) => t + x.qty, 0), got = inv.reduce((t, x) => t + x.BAL_QTY, 0);
       return [[r.ok, `성공 ${r.error || ""}`], [inv.length === STOCK.length, `품목 ${inv.length}/${STOCK.length} (재고 0 포함)`], [got === want, `총 수량 ${got}/${want}`],
-        [inv.every((x) => x.PROD_CD && !x.PROD_CD.includes(".")), "품목코드 열 이름 정리"], [st.ev.includes("stock-list 1000/1/Y"), "쪽 크기 1000 · 재고 0 포함으로 다시 받음"], [!r.rows, "판매는 안 건드림"]]; } },
+        [inv.every((x) => x.PROD_CD && !x.PROD_CD.includes(".")), "품목코드 열 이름 정리"],
+        (() => { const [y, m] = TODAY.split("-").map(Number); const me = new Date(Date.UTC(y, m, 0)).toISOString().slice(0, 10); return [st.ev.includes(`stock-base ${me.replace(/-/g, "")}`) && r.stock && r.stock.base === me, `기준일 이번 달 말일(${me})로 받음`]; })(), [st.ev.includes("stock-list 1000/1/Y"), "쪽 크기 1000 · 재고 0 포함으로 다시 받음"], [!r.rows, "판매는 안 건드림"]]; } },
   { name: "재고 · 첫 화면에 「재고현황」 글자 없음 → 메뉴 검색", fake: { smsDelay: 0, noStockLink: true }, args: ["stock"],
     check: (r, st, ALL, STOCK) => [[r.ok, `성공 ${r.error || ""}`], [((r.stock && r.stock.inv) || []).length === STOCK.length, "품목 수"]] },
   { name: "재고 · 「재고현황」이 투명한 막에 가려 보통으로 안 눌림(2026-12-03 맥)", fake: { smsDelay: 0, stockCovered: true }, args: ["stock"],

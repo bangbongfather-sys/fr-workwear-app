@@ -65,6 +65,8 @@ const rowsOf = (j) => {
 const pick = (o, keys) => { for (const k of keys) if (o && o[k] != null && String(o[k]).trim() !== "") return o[k]; return ""; };
 const num = (v) => { const n = Number(String(v ?? "").replace(/[,\s]/g, "")); return Number.isFinite(n) ? n : NaN; };
 const kstYmd = () => new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10).replace(/-/g, "");
+// 재고 조회 기준일 = 이번 달 말일 (대표님 요청 2026-12-07 — 12월이면 12/31. 이달 안에 날짜를 미리 잡아 둔 전표까지 반영)
+export const kstMonthEndYmd = () => { const t = new Date(Date.now() + 9 * 3600e3); return new Date(Date.UTC(t.getUTCFullYear(), t.getUTCMonth() + 1, 0)).toISOString().slice(0, 10).replace(/-/g, ""); };
 
 // 재고 원본 행 — 「창고별재고현황」을 먼저 쓴다. 실서버 키는 이카운트가 검증한 API 만 쓸 수 있는데
 // (API인증현황 화면: 발주서조회·창고별재고현황 검증 완료) 이게 검증돼 있다. 창고별로 나뉜 수량은 ecountStockItems 가 품목별로 합친다.
@@ -72,7 +74,8 @@ const kstYmd = () => new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10
 // ZERO_FLAG 기본값 N 이면 재고 0 품목이 빠져 와서 앱 목록에서 사라진다(안전재고 설정도) → Y 로 받는다.
 export async function ecountInventoryRaw(env, s) {
   const q = `?SESSION_ID=${encodeURIComponent(s.session)}`;
-  const body = { BASE_DATE: kstYmd(), PROD_CD: "", WH_CD: "", ZERO_FLAG: "Y" };
+  const body = { BASE_DATE: kstMonthEndYmd(), PROD_CD: "", WH_CD: "", ZERO_FLAG: "Y" };
+  s.base = body.BASE_DATE;
   try {
     const j = await post(`${host(s.test, s.zone)}/OAPI/V2/InventoryBalance/GetListInventoryBalanceStatusByLocation${q}`, body);
     s.invApi = "창고별재고현황";
@@ -103,7 +106,7 @@ export async function ecountStockItems(env) {
   const s = await ecountLogin(env);
   const inv = await ecountInventoryRaw(env, s);
   const prods = await ecountProductsRaw(env, s);
-  return { ...buildStockItems(inv, prods), test: s.test };
+  return { ...buildStockItems(inv, prods), test: s.test, base: s.base || "" };
 }
 
 // 이카운트 원본 행(재고·품목) → 재고 품목. 서버가 직접 가져온 것과 사무실 맥이 보낸 것 모두 이걸 거친다.

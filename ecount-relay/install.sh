@@ -70,14 +70,14 @@ ZONE=$(print -r -- "$ZR" | pick Data.ZONE) || fail "Zone 응답: ${ZR:0:200}"
 LR=$(curl -sS -m 30 -X POST "https://oapi$ZONE.ecount.com/OAPI/V2/OAPILogin" -H "$H" \
   -d "{\"COM_CODE\":\"$COM\",\"USER_ID\":\"$EUSER\",\"API_CERT_KEY\":\"$KEY\",\"LAN_TYPE\":\"ko-KR\",\"ZONE\":\"$ZONE\"}") || fail "이카운트 연결 실패(로그인)"
 SID=$(print -r -- "$LR" | pick Data.Datas.SESSION_ID) || fail "로그인 응답: ${LR:0:200}"
-TODAY=$(date +%Y%m%d)
+TODAY=$(date -v1d -v+1m -v-1d +%Y%m%d)   # 기준일 = 이번 달 말일 (이름은 예전 그대로)
 INV=$(curl -sS -m 60 -X POST "https://oapi$ZONE.ecount.com/OAPI/V2/InventoryBalance/GetListInventoryBalanceStatusByLocation?SESSION_ID=$SID" -H "$H" \
   -d "{\"BASE_DATE\":\"$TODAY\",\"PROD_CD\":\"\",\"WH_CD\":\"\",\"ZERO_FLAG\":\"Y\"}") || fail "이카운트 연결 실패(재고)"
 [ "$(print -r -- "$INV" | pick Status)" = "200" ] || fail "재고 응답: ${INV:0:200}"
 # 품목조회는 이름 보충용 — 실패해도 재고는 보낸다 (실서버에서 아직 검증 전일 수 있음)
 PROD=$(curl -sS -m 60 -X POST "https://oapi$ZONE.ecount.com/OAPI/V2/InventoryBasic/GetBasicProductsList?SESSION_ID=$SID" -H "$H" -d '{}' 2>/dev/null)
 [ "$(print -r -- "$PROD" | pick Status)" = "200" ] || PROD='{}'
-RES=$(printf '{"inv":%s,"prod":%s}' "$INV" "$PROD" | post) || fail "회사 앱으로 보내지 못했습니다"
+RES=$(printf '{"inv":%s,"prod":%s,"base":"%s"}' "$INV" "$PROD" "$TODAY" | post) || fail "회사 앱으로 보내지 못했습니다"
 say "보냄: $RES"
 EOS
 chmod +x "$DIR/relay.sh"

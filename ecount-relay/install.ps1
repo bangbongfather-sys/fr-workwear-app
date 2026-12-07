@@ -106,7 +106,7 @@ try {
   $sid = $null; try { $sid = ($lr | ConvertFrom-Json).Data.Datas.SESSION_ID } catch {}
   if (-not $sid) { Fail "로그인 응답: $(Cut $lr)" }
   $q = '?SESSION_ID=' + [Uri]::EscapeDataString($sid)
-  $today = Get-Date -Format 'yyyyMMdd'
+  $d0 = Get-Date; $today = (Get-Date -Year $d0.Year -Month $d0.Month -Day 1).AddMonths(1).AddDays(-1).ToString('yyyyMMdd')   # 기준일 = 이번 달 말일
   $inv = Call "https://oapi$zone.ecount.com/OAPI/V2/InventoryBalance/GetListInventoryBalanceStatusByLocation$q" ('{"BASE_DATE":"' + $today + '","PROD_CD":"","WH_CD":"","ZERO_FLAG":"Y"}') $null
   if ($inv -notmatch '"Status"\s*:\s*"?200') { Fail "재고 응답: $(Cut $inv)" }
   # 품목조회는 이름 보충용 — 실패해도 재고는 보낸다
@@ -115,7 +115,7 @@ try {
   if ($prod -notmatch '"Status"\s*:\s*"?200') { $prod = '{}' }
 } catch { Fail "이카운트 연결 실패: $($_.Exception.Message)" }
 
-try { $res = Call "$App/api/ecount/push" ('{"inv":' + $inv + ',"prod":' + $prod + '}') $H }
+try { $res = Call "$App/api/ecount/push" ('{"inv":' + $inv + ',"prod":' + $prod + ',"base":"' + $today + '"}') $H }
 catch { Say "실패: 회사 앱으로 보내지 못했습니다 — $($_.Exception.Message)"; exit 1 }
 Say "보냄: $res"
 '@

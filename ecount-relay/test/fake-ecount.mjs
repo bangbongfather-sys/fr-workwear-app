@@ -45,7 +45,7 @@ function topMenu(){document.getElementById('leftm').innerHTML='<div>영업관리
 function grp(){document.getElementById('out').style.display='block';}
 function ms(v){if(!menuLoaded){menuLoaded=true;fetch('/ecount/ec5/api/app.setup/action/menu_setting/GetNavigationSearchMenuAction').then(r=>r.text());}
 if(${o.searchEnterOnly}||${o.menuTreeOnly})return;setTimeout(function(){document.getElementById('ml').innerHTML=v.indexOf('재고현황')>=0?'<li><ul class="ui-autocomplete ui-front ui-menu ui-widget ui-widget-content"><li class="ui-menu-item"><a id="ui-id-103MENUTREE_000212" class="ui-corner-all" onclick="stock()">재고현황</a></li><li class="ui-menu-item"><a class="ui-corner-all">창고별재고현황</a></li></ul></li>':'';},1500);}
-function stock(){document.body.insertAdjacentHTML('beforeend','<h2>재고현황</h2><div id=sg></div>'); fetch('/ecount/ECAPI/SVC/ESZ/Inventory/GetListInventoryBalanceStatus',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({Request:{Data:{BASE_DATE:'20261202',PROD_CD:'',WH_CD:'',ZERO_FLAG:'N',PAGE_SIZE:50,PAGE_CURRENT:1}}})}).then(r=>r.text()).then(function(t){document.getElementById('sg').textContent=t.length+'자';});}
+function stock(){document.body.insertAdjacentHTML('beforeend','<h2>재고현황</h2><div id=sg></div>'); fetch('/ecount/ECAPI/SVC/ESZ/Inventory/GetListInventoryBalanceStatus',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({Request:{Data:{BASE_DATE:'${TODAY.replace(/-/g, "")}',PROD_CD:'',WH_CD:'',ZERO_FLAG:'N',PAGE_SIZE:50,PAGE_CURRENT:1}}})}).then(r=>r.text()).then(function(t){document.getElementById('sg').textContent=t.length+'자';});}
 function show(){document.body.insertAdjacentHTML('beforeend','<h2>판매조회</h2><div>2026/10/18 ~ 2026/12/17</div><button id=b onclick=go()>검색(F8)</button><div id=g></div>'); go();}
 function go(){fetch('/ecount/ECAPI/SVC/Common/SlipTransfer/GetListXFormSlipCommon?ec_req_sid=X',{method:'POST',headers:{'Content-Type':'application/json','X-Ec':'1'},body:JSON.stringify({Request:{Data:{BASE_DATE_FROM:'20261018',BASE_DATE_TO:'20261217',PAGE_SIZE:26,PAGE_CURRENT:1,FORM_TYPE:'SR030',WRITE_DATE_SELECT:'N',WRITE_DATE_DATECHK:0,WRITE_DATE_FROM:'',WRITE_DATE_TO:''}}})}).then(r=>r.json()).then(j=>{document.getElementById('g').textContent=j.Data.TotalCount+'건'})}
 </script>`;
@@ -64,7 +64,7 @@ function go(){fetch('/ecount/ECAPI/SVC/Common/SlipTransfer/GetListXFormSlipCommo
       return json(s, { Data: { TotalCount: hit.length, Data: hit.slice((pg - 1) * size, pg * size).map(({ _cd, ...x }) => x) }, Status: "200" });
     }
     if (u.startsWith("/ecount/ECAPI/SVC/ESZ/Inventory/GetListInventoryBalanceStatus")) {
-      const r = JSON.parse(await body(q)).Request.Data; st.ev.push(`stock-list ${r.PAGE_SIZE}/${r.PAGE_CURRENT}/${r.ZERO_FLAG}`);
+      const r = JSON.parse(await body(q)).Request.Data; st.ev.push(`stock-list ${r.PAGE_SIZE}/${r.PAGE_CURRENT}/${r.ZERO_FLAG}`); st.ev.push(`stock-base ${r.BASE_DATE}`);
       let hit = STOCK.filter((x) => r.ZERO_FLAG === "Y" || x.qty !== 0).map((x) => ({ "INV.PROD_CD": x.code, "INV.PROD_DES": x.name, "INV.SIZE_DES": "", "INV.BAL_QTY": x.qty.toLocaleString("en-US"), "INV.UNIT": "EA" }));
       if (o.stockDup) hit.splice(3, 0, { ...hit[3] });
       const size = Math.min(r.PAGE_SIZE, 100), pg = r.PAGE_CURRENT, last = pg * size >= hit.length;
