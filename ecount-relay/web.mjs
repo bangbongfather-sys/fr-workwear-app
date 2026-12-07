@@ -23,7 +23,7 @@ import { fileURLToPath } from "node:url";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 
-const VERSION = "2026-12-08-stock6";
+const VERSION = "2026-12-08-stock7";
 // 기다리는 시간(시험 때만 줄인다): 인증번호 기다림 횟수(1.5초마다), 첫 화면 「판매조회」 기다림(ms)
 const AUTH_POLLS = Number(process.env.NJ_AUTH_POLLS) || 176, HOME_WAIT = Number(process.env.NJ_HOME_WAIT) || 40000;
 const GH = !!process.env.GITHUB_ACTIONS;   // GitHub Actions 에서 도는 중
@@ -232,9 +232,10 @@ async function fetchRange(from, to, dm, tweak = null) {
 async function stockAll(c) {
   let body = c.body || ""; const how = [];
   const sizeRe = /("(?:PAGE_?SIZE|PageSize|pageSize|ROW_?COUNT|RowCount|rowCount|PAGE_ROW_CNT|LIMIT_?CNT)"\s*:\s*)(\d+)/g;
-  const zeroRe = /("(?:ZERO_?FLAG|ZERO_?YN|ZERO_?QTY_?YN|ZERO_?CHK\w*|INCLUDE_?ZERO\w*)"\s*:\s*)"N"/gi;
+  const zeroRe = /("(?:ZERO_?FLAG|ZERO_?YN|ZERO_?QTY_?YN|ZERO_?QTY_?INCLUDE_?YN|ZERO_?CHK\w*|INCLUDE_?ZERO\w*)"\s*:\s*)"N"/gi;
   const pageRe = /("(?:PAGE_?CURRENT|PAGE_?NO|PageNo|pageNo|PAGE_?INDEX|PageIndex|pageIndex|CURRENT_?PAGE|CurrentPage)"\s*:\s*)(\d+)/;
-  if (sizeRe.test(body)) { body = body.replace(sizeRe, (_, k) => `${k}1000`); how.push("쪽 크기 1000"); }
+  // 쪽 크기는 늘리기만 한다 — 실제 재고현황은 처음부터 5000 이라 1000 으로 줄이면 오히려 여러 쪽이 된다
+  if (sizeRe.test(body)) { let up = false; body = body.replace(sizeRe, (m, k, v) => (Number(v) < 1000 ? ((up = true), `${k}1000`) : m)); if (up) how.push("쪽 크기 1000"); }
   // 기준일 = 이번 달 말일 (대표님 요청 2026-12-07) — 화면은 오늘 날짜로 부르므로 요청 본문의 오늘 날짜를 말일로 바꾼다
   const kst = new Date(Date.now() + 9 * 3600e3), td = kst.toISOString().slice(0, 10);
   const me = new Date(Date.UTC(kst.getUTCFullYear(), kst.getUTCMonth() + 1, 0)).toISOString().slice(0, 10);
@@ -243,7 +244,7 @@ async function stockAll(c) {
     const f3 = (d) => [d.replace(/-/g, ""), d, d.replace(/-/g, "/")];
     const [a, b] = [f3(td), f3(me)]; let hit = false;
     a.forEach((x, i) => { if (body.includes(x)) { body = body.split(x).join(b[i]); hit = true; } });
-    if (hit) { base = me; how.push(`기준일 ${td} → ${me}(월말)`); } else how.push("기준일 칸을 못 찾아 화면 기본(오늘) 그대로");
+    if (hit) { base = me; body = body.replace(/("BASE_DATE_SELECT"\s*:\s*)"today"/, '$1""'); how.push(`기준일 ${td} → ${me}(월말)`); }   // 「오늘」 고름 표시도 풀어 직접 고른 날짜로 else how.push("기준일 칸을 못 찾아 화면 기본(오늘) 그대로");
   }
   if (zeroRe.test(body)) { body = body.replace(zeroRe, (_, k) => `${k}"Y"`); how.push("재고 0 품목 포함"); }
   let rows = [], total = null, replayErr = "";
@@ -408,7 +409,7 @@ try {
     const how = await tap(link);
     if (!how) return { error: "「재고현황」 메뉴를 누르지 못했습니다 (화면 사진을 보고 맞춰야 함)" };
     if (how !== "보통") steps.push({ name: "S1 재고현황 누름", note: `보통 누르기가 안 돼 ${how} 누름` });
-    await until(() => stockCand, 25000, 250);
+    await until(() => stockCand, 8000, 250);
     }
     if (!stockCand) {   // 스스로 안 불러오면 검색(F8)을 눌러 본다 (읽기만)
       await snap("S2 재고현황 화면 (검색 전)", "목록 자료가 안 와서 검색(F8)을 눌러 봄");
