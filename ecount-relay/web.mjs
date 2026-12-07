@@ -23,7 +23,7 @@ import { fileURLToPath } from "node:url";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 
-const VERSION = "2026-12-07-stock3";
+const VERSION = "2026-12-07-stock4";
 // 기다리는 시간(시험 때만 줄인다): 인증번호 기다림 횟수(1.5초마다), 첫 화면 「판매조회」 기다림(ms)
 const AUTH_POLLS = Number(process.env.NJ_AUTH_POLLS) || 176, HOME_WAIT = Number(process.env.NJ_HOME_WAIT) || 40000;
 const GH = !!process.env.GITHUB_ACTIONS;   // GitHub Actions 에서 도는 중
@@ -122,6 +122,28 @@ function findRows(j) {
   walk(j, 0);
   const D = j && j.Data;
   return best ? { list: best, total: D && D.TotalCount != null && Number.isFinite(Number(D.TotalCount)) ? Number(D.TotalCount) : null } : null;
+}
+// 이카운트 메뉴 목록 자료(GetNavigationSearchMenuAction) — 「__$KeyPack」 모양(짧은 이름 → 긴 이름 사전 + 본문)을 풀어 메뉴 경로를 찾는다
+let menuRaw = "";
+function unpackKeys(d) {
+  if (!Array.isArray(d) || d[0] !== "__$KeyPack" || !d[1] || typeof d[1] !== "object") return d;
+  const dict = d[1];
+  const dec = (x) => Array.isArray(x) ? x.map(dec) : x && typeof x === "object" ? Object.fromEntries(Object.entries(x).map(([k, v]) => [dict[k] ?? k, dec(v)])) : typeof x === "string" && x.length <= 3 && x in dict ? dict[x] : x;
+  return d.length > 3 ? d.slice(2).map(dec) : dec(d[2]);
+}
+// 메뉴 자료에서 이름이 label 인 메뉴의 경로(위 메뉴부터) — 예: ["재고 I", "출력물", "재고현황"]
+function menuPathOf(label) {
+  try {
+    const j = JSON.parse(menuRaw); const root = unpackKeys(j && j.Data !== undefined ? j.Data : j);
+    const nodes = new Map(); const walk = (o, d) => { if (!o || typeof o !== "object" || d > 8) return; if (!Array.isArray(o) && o.sid && (o.label || o.name)) nodes.set(o.sid, o); for (const v of Object.values(o)) walk(v, d + 1); };
+    walk(root, 0);
+    const hits = [...nodes.values()].filter((n) => String(n.label || n.name).trim() === label);
+    const leaf = hits.find((n) => n.is_menu) || hits[0];
+    if (!leaf) return { path: [], why: `메뉴 자료 ${nodes.size}개 중 「${label}」 없음` };
+    const path = []; let cur = leaf;
+    for (let k = 0; cur && k < 8; k++) { path.unshift(String(cur.label || cur.name).trim()); cur = cur.parent_sid ? nodes.get(cur.parent_sid) : null; }
+    return { path, prg: leaf.prg_id || "", url: leaf.url || "", sid: leaf.sid };
+  } catch (e) { return { path: [], why: `메뉴 자료를 풀지 못함: ${e.message}` }; }
 }
 const unb64 = (raw) => { if (/^[A-Za-z0-9+/=\s]{40,}$/.test(String(raw).slice(0, 200))) { try { const t = Buffer.from(raw, "base64").toString("utf8"); if (/^[\[{]/.test(t.trim())) return t; } catch {} } return raw; };
 let browser = null, page = null;
@@ -270,6 +292,8 @@ try {
       const rt = r.request().resourceType(); if (!["xhr", "fetch", "document"].includes(rt)) return;
       const u = r.url(); let host = ""; try { host = new URL(u).hostname; } catch {}
       if (!(/(^|\.)ecount\.com$/.test(host) || host === LOGIN_HOST) || /resource(v3)?\.ecount\.com/.test(host)) return;   // LOGIN_HOST: 시험(가짜 이카운트) 때
+      // 메뉴 목록 자료는 기록 한도와 상관없이 붙잡는다 — 첫 화면에서 일찍 와서 기록이 80개로 찰 때 이미 지나가 버릴 수 있다(2026-12-07 실제로 80번째)
+      if (/GetNavigationSearchMenuAction/i.test(u)) { try { const t = unb64(await r.text()); if (t.length > menuRaw.length) menuRaw = t; } catch {} }
       if (net.length >= 80 && phase < 9) return;   // 기록은 80개까지 — 재고현황을 찾고 여는 동안(phase 9~)은 자료를 붙잡고 따로 더 남긴다
       const ct = r.headers()["content-type"] || "";
       let body = ""; if (/json|text\/plain|keypack/.test(ct) && rt !== "document") { body = await r.text(); }
@@ -329,22 +353,36 @@ try {
     let link = await until(findMenu, 1500, 300);
     let route = link ? "첫 화면" : "";
     await snap("S1 재고현황 찾기", link ? "" : "첫 화면에 (위젯 말고) 「재고현황」 메뉴가 없어 메뉴 검색으로", !link);
+    // 메뉴 자료의 경로대로 위 메뉴부터 차례로 누른다 — 예: 「재고 I」 → 「출력물」(접힌 묶음 펼치기) → 「재고현황」
+    if (!link) {
+      if (!menuRaw) { const sb = await findVisible(["#inputFavMSearch"]); if (sb) { await sb.click().catch(() => {}); await until(() => menuRaw, 5000, 250); await page.keyboard.press("Escape").catch(() => {}); } }
+      const mp = menuPathOf("재고현황");
+      steps.push({ name: "S1 메뉴 자료 경로", note: `${mp.path.length ? `${mp.path.join(" › ")} (${mp.prg} ${mp.url})` : (mp.why || "경로 없음")} · 메뉴 자료 ${menuRaw.length}자` });
+      if (mp.path.length >= 2) {
+        const visibleExact = async (label) => { for (const f of page.frames()) { try { const l = f.getByText(label, { exact: true }); const n = await l.count(); for (let i = 0; i < n; i++) { const el = l.nth(i); if (!(await el.isVisible().catch(() => false))) continue; if (await el.evaluate((e) => !!(e.closest("[ep-type]") || e.closest("[class*='widget' i]"))).catch(() => true)) continue; return el; } } catch {} } return null; };
+        for (const label of mp.path.slice(0, -1)) { const el = await until(() => visibleExact(label), 6000, 300); if (!el) { steps.push({ name: "S1 메뉴 경로", note: `「${label}」 메뉴가 안 보임` }); break; } await tap(el); await sleep(700); }
+        link = await until(findMenu, 6000, 300);
+        await recon("S1 메뉴 경로대로 연 뒤 「재고현황」 글자들");
+        if (link) route = `메뉴 경로 (${mp.path.join(" › ")})`;
+      }
+    }
     const search = !link ? await findVisible(["#inputFavMSearch", "input[placeholder*='메뉴']"]) : null;
     if (!link && search) {
       await search.click().catch(() => {}); await search.fill("").catch(() => {}); await search.type("재고현황", { delay: 120 });
-      link = await until(findMenu, 8000, 400);
+      link = await until(findMenu, 6000, 400);
+      if (!link) {   // 검색 결과는 「재고 I > 출력물 > 재고현황」처럼 경로가 붙거나 글자가 쪼개져 있을 수 있다 — 「재고현황」으로 끝나는 짧은 항목
+        link = await until(async () => { for (const f of page.frames()) { try { const l = f.locator("li, a, [role=option], [role=menuitem]").filter({ hasText: /재고현황\s*$/ }); const n = await l.count();
+          for (let i = n - 1; i >= 0; i--) { const el = l.nth(i); if (!(await el.isVisible().catch(() => false))) continue; const t = (await el.innerText().catch(() => "")).trim();
+            if (t.length > 40 || /창고별|재고현황\s*\(/.test(t)) continue; if (await el.evaluate((e) => !!(e.closest("[ep-type]") || e.closest("[class*='widget' i]"))).catch(() => true)) continue; return el; } } catch {} } return null; }, 3000, 400);
+      }
       await recon("S1 메뉴 검색 뒤 「재고현황」 글자들");
       await snap("S1 메뉴 검색 목록", link ? "" : "검색 목록에서 「재고현황」 메뉴를 못 찾아 Enter 를 눌러 봄");
-      if (link) route = "메뉴 검색";
-      else {   // 검색 칸에서 Enter — 이카운트는 검색 결과 첫 메뉴를 연다
+      if (link) route = route || "메뉴 검색";
+      else {   // 검색 칸에서 Enter — 이카운트는 검색 결과 첫 메뉴를 연다 (재고현황이 아니면 아래에서 목록을 못 찾아 실패로 끝남)
         phase = 10; await search.press("Enter").catch(() => {});
         await until(() => stockCand, 15000, 250);
         if (stockCand) route = "메뉴 검색 Enter";
       }
-    }
-    if (!link && !stockCand) {   // 위 메뉴 「재고 I」를 펼쳐 그 안의 「재고현황」
-      const top = await exact("재고 I")();
-      if (top) { await tap(top); link = await until(findMenu, 6000, 400); await recon("S1 「재고 I」 메뉴 펼친 뒤 「재고현황」 글자들"); if (link) route = "위 메뉴 재고 I"; }
     }
     if (!link && !stockCand) { await snap("S1 실패", "「재고현황」 메뉴를 찾지 못함"); return { error: "「재고현황」 메뉴를 찾지 못했습니다 — 첫 화면·메뉴 검색·위 메뉴 모두 (위젯 말고는) 없었습니다" }; }
     steps.push({ name: "S1 재고현황 가는 길", note: route });
