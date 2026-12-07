@@ -9,7 +9,7 @@
 import http from "node:http";
 
 export function startFake(opt = {}) {
-  const o = { port: 8791, twofa: true, smsDelay: 3000, noSms: false, homeDelay: 2000, homeBlankOnce: false, noWriteFilter: false, codes: ["111111", "654321"], noCode: false, noStockLink: false, stockDup: false, alsoStock: false, stockCovered: false, ...opt };
+  const o = { port: 8791, twofa: true, smsDelay: 3000, noSms: false, homeDelay: 2000, homeBlankOnce: false, noWriteFilter: false, codes: ["111111", "654321"], noCode: false, noStockLink: false, stockDup: false, alsoStock: false, stockCovered: false, widgetDecoy: false, searchEnterOnly: false, ...opt };
   const st = { push: null, ev: [], needs: 0, polls: 0, homeLoads: 0 };
   const TODAY = new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10);
   const addD = (d, k) => new Date(Date.parse(d) + k * 864e5).toISOString().slice(0, 10);
@@ -38,8 +38,8 @@ function sms(){fetch('/ecount/sms-sent');document.getElementById('pop').innerHTM
 function chk(){var c=[].map.call(document.querySelectorAll('#boxes input'),function(e){return e.value}).join(''); fetch('/ecount/code-tried?c='+c); if(c==='654321'){location.href='/ecount/ERP';}else{document.getElementById('msg').textContent='인증번호가 일치하지 않습니다.';}}
 </script>`;
   const erp = (show) => `<!doctype html><meta charset=utf-8><title>ECOUNT ERP</title><body><div id=home></div>
-<script>${show ? `setTimeout(function(){document.getElementById('home').innerHTML='<input placeholder="메뉴검색" id=inputFavMSearch oninput="ms(this.value)"><ul id=ml></ul><div>이카운트 시작하기</div><a href="#" onclick="event.preventDefault(); show()">판매조회</a>${o.noStockLink ? "" : ` <a href="#" onclick="event.preventDefault(); stock()">재고현황</a>`}${o.stockCovered ? `<div style="position:fixed;inset:0;z-index:9"></div>` : ""}';}, ${o.homeDelay});` : ""}
-function ms(v){document.getElementById('ml').innerHTML=v.indexOf('재고현황')>=0?'<li onclick="stock()">창고별재고현황</li><li onclick="stock()">재고현황</li>':'';}
+<script>${show ? `setTimeout(function(){document.getElementById('home').innerHTML='<input placeholder="메뉴검색" id=inputFavMSearch oninput="ms(this.value)" onkeydown="if(event.key===\\'Enter\\')stock()"><ul id=ml></ul>${o.widgetDecoy ? `<div class="my-widget-select"><div>My위젯선택</div><ul><li ep-type="14">재고</li><li ep-type="14" onclick="0">재고현황</li><li ep-type="14">판매현황</li></ul></div>` : ""}<div>이카운트 시작하기</div><a href="#" onclick="event.preventDefault(); show()">판매조회</a>${o.noStockLink ? "" : ` <a href="#" onclick="event.preventDefault(); stock()">재고현황</a>`}${o.stockCovered ? `<div style="position:fixed;inset:0;z-index:9"></div>` : ""}';}, ${o.homeDelay});` : ""}
+function ms(v){if(${o.searchEnterOnly})return;document.getElementById('ml').innerHTML=v.indexOf('재고현황')>=0?'<li onclick="stock()">창고별재고현황</li><li onclick="stock()">재고현황</li>':'';}
 function stock(){document.body.insertAdjacentHTML('beforeend','<h2>재고현황</h2><div id=sg></div>'); fetch('/ecount/ECAPI/SVC/ESZ/Inventory/GetListInventoryBalanceStatus',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({Request:{Data:{BASE_DATE:'20261202',PROD_CD:'',WH_CD:'',ZERO_FLAG:'N',PAGE_SIZE:50,PAGE_CURRENT:1}}})}).then(r=>r.text()).then(function(t){document.getElementById('sg').textContent=t.length+'자';});}
 function show(){document.body.insertAdjacentHTML('beforeend','<h2>판매조회</h2><div>2026/10/18 ~ 2026/12/17</div><button id=b onclick=go()>검색(F8)</button><div id=g></div>'); go();}
 function go(){fetch('/ecount/ECAPI/SVC/Common/SlipTransfer/GetListXFormSlipCommon?ec_req_sid=X',{method:'POST',headers:{'Content-Type':'application/json','X-Ec':'1'},body:JSON.stringify({Request:{Data:{BASE_DATE_FROM:'20261018',BASE_DATE_TO:'20261217',PAGE_SIZE:26,PAGE_CURRENT:1,FORM_TYPE:'SR030',WRITE_DATE_SELECT:'N',WRITE_DATE_DATECHK:0,WRITE_DATE_FROM:'',WRITE_DATE_TO:''}}})}).then(r=>r.json()).then(j=>{document.getElementById('g').textContent=j.Data.TotalCount+'건'})}
