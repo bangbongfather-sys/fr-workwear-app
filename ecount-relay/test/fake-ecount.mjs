@@ -9,7 +9,7 @@
 import http from "node:http";
 
 export function startFake(opt = {}) {
-  const o = { port: 8791, twofa: true, smsDelay: 3000, noSms: false, homeDelay: 2000, homeBlankOnce: false, noWriteFilter: false, codes: ["111111", "654321"], noCode: false, noStockLink: false, stockDup: false, alsoStock: false, stockCovered: false, widgetDecoy: false, searchEnterOnly: false, ...opt };
+  const o = { port: 8791, twofa: true, smsDelay: 3000, noSms: false, homeDelay: 2000, homeBlankOnce: false, noWriteFilter: false, codes: ["111111", "654321"], noCode: false, noStockLink: false, stockDup: false, alsoStock: false, stockCovered: false, widgetDecoy: false, searchEnterOnly: false, menuTreeOnly: false, noMenuData: false, ...opt };
   const st = { push: null, ev: [], needs: 0, polls: 0, homeLoads: 0 };
   const TODAY = new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10);
   const addD = (d, k) => new Date(Date.parse(d) + k * 864e5).toISOString().slice(0, 10);
@@ -38,8 +38,11 @@ function sms(){fetch('/ecount/sms-sent');document.getElementById('pop').innerHTM
 function chk(){var c=[].map.call(document.querySelectorAll('#boxes input'),function(e){return e.value}).join(''); fetch('/ecount/code-tried?c='+c); if(c==='654321'){location.href='/ecount/ERP';}else{document.getElementById('msg').textContent='인증번호가 일치하지 않습니다.';}}
 </script>`;
   const erp = (show) => `<!doctype html><meta charset=utf-8><title>ECOUNT ERP</title><body><div id=home></div>
-<script>${show ? `setTimeout(function(){document.getElementById('home').innerHTML='<input placeholder="메뉴검색" id=inputFavMSearch oninput="ms(this.value)" onkeydown="if(event.key===\\'Enter\\')stock()"><ul id=ml></ul>${o.widgetDecoy ? `<div class="my-widget-select"><div>My위젯선택</div><ul><li ep-type="14">재고</li><li ep-type="14" onclick="0">재고현황</li><li ep-type="14">판매현황</li></ul></div>` : ""}<div>이카운트 시작하기</div><a href="#" onclick="event.preventDefault(); show()">판매조회</a>${o.noStockLink ? "" : ` <a href="#" onclick="event.preventDefault(); stock()">재고현황</a>`}${o.stockCovered ? `<div style="position:fixed;inset:0;z-index:9"></div>` : ""}';}, ${o.homeDelay});` : ""}
-function ms(v){if(${o.searchEnterOnly})return;document.getElementById('ml').innerHTML=v.indexOf('재고현황')>=0?'<li onclick="stock()">창고별재고현황</li><li onclick="stock()">재고현황</li>':'';}
+<script>${show ? `setTimeout(function(){document.getElementById('home').innerHTML='<input placeholder="메뉴검색" id=inputFavMSearch oninput="ms(this.value)" onkeydown="if(event.key===\\'Enter\\'&&!${o.menuTreeOnly})stock()"><ul id=ml></ul><div id=topm><button onclick="topMenu()">재고 I</button> <button>회계 I</button></div><div id=leftm></div>${o.widgetDecoy ? `<div class="my-widget-select"><div>My위젯선택</div><ul><li ep-type="14">재고</li><li ep-type="14" onclick="0">재고현황</li><li ep-type="14">판매현황</li></ul></div>` : ""}<div>이카운트 시작하기</div><a href="#" onclick="event.preventDefault(); show()">판매조회</a>${o.noStockLink ? "" : ` <a href="#" onclick="event.preventDefault(); stock()">재고현황</a>`}${o.stockCovered ? `<div style="position:fixed;inset:0;z-index:9"></div>` : ""}';}, ${o.homeDelay});` : ""}
+fetch('/ecount/ec5/api/app.setup/action/menu_setting/GetNavigationSearchMenuAction').then(r=>r.text());
+function topMenu(){document.getElementById('leftm').innerHTML='<div>영업관리</div><ul><li>판매조회</li><li>판매현황</li></ul><div onclick="grp()">출력물</div><ul id=out style="display:none"><li onclick="stock()">재고현황</li><li>창고별재고현황</li></ul>';}
+function grp(){document.getElementById('out').style.display='block';}
+function ms(v){if(${o.searchEnterOnly}||${o.menuTreeOnly})return;document.getElementById('ml').innerHTML=v.indexOf('재고현황')>=0?'<li onclick="stock()">창고별재고현황</li><li onclick="stock()">재고현황</li>':'';}
 function stock(){document.body.insertAdjacentHTML('beforeend','<h2>재고현황</h2><div id=sg></div>'); fetch('/ecount/ECAPI/SVC/ESZ/Inventory/GetListInventoryBalanceStatus',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({Request:{Data:{BASE_DATE:'20261202',PROD_CD:'',WH_CD:'',ZERO_FLAG:'N',PAGE_SIZE:50,PAGE_CURRENT:1}}})}).then(r=>r.text()).then(function(t){document.getElementById('sg').textContent=t.length+'자';});}
 function show(){document.body.insertAdjacentHTML('beforeend','<h2>판매조회</h2><div>2026/10/18 ~ 2026/12/17</div><button id=b onclick=go()>검색(F8)</button><div id=g></div>'); go();}
 function go(){fetch('/ecount/ECAPI/SVC/Common/SlipTransfer/GetListXFormSlipCommon?ec_req_sid=X',{method:'POST',headers:{'Content-Type':'application/json','X-Ec':'1'},body:JSON.stringify({Request:{Data:{BASE_DATE_FROM:'20261018',BASE_DATE_TO:'20261217',PAGE_SIZE:26,PAGE_CURRENT:1,FORM_TYPE:'SR030',WRITE_DATE_SELECT:'N',WRITE_DATE_DATECHK:0,WRITE_DATE_FROM:'',WRITE_DATE_TO:''}}})}).then(r=>r.json()).then(j=>{document.getElementById('g').textContent=j.Data.TotalCount+'건'})}
@@ -66,6 +69,11 @@ function go(){fetch('/ecount/ECAPI/SVC/Common/SlipTransfer/GetListXFormSlipCommo
       const list = hit.slice((pg - 1) * size, pg * size).concat(last ? [{ "INV.PROD_CD": "", "INV.PROD_DES": "합계", "INV.BAL_QTY": "99,999" }] : []);
       s.setHeader("content-type", "text/plain; charset=utf-8");
       return s.end(Buffer.from(JSON.stringify({ Data: { TotalCount: hit.length, Data: list }, Status: "200" })).toString("base64"));
+    }
+    if (u.startsWith("/ecount/ec5/api/app.setup/action/menu_setting/GetNavigationSearchMenuAction") && !o.noMenuData) {   // 실제처럼 「__$KeyPack」 모양
+      const dict = { "00": "menu_info", "01": "sid", "02": "label", "03": "parent_sid", "04": "is_menu", "05": "prg_id", "06": "url", "0A": "MENUTREE_000004", "0B": "MENUTREE_000035", "0C": "MENUTREE_000222", "0D": "MENUTREE_000030" };
+      const body = { "00": { "0A": { "01": "0A", "02": "재고 I" }, "0D": { "01": "0D", "02": "영업관리", "03": "0A" }, "0B": { "01": "0B", "02": "출력물", "03": "0A" }, "0C": { "01": "0C", "02": "재고현황", "03": "0B", "04": true, "05": "E040701", "06": "/ECERP/SVC/ESZ/ESZ001R" } } };
+      s.setHeader("content-type", "application/keypack"); return s.end(JSON.stringify({ Status: 200, Data: ["__$KeyPack", dict, body] }));
     }
     if (u.startsWith("/ecount/sms-") || u.startsWith("/ecount/code-tried")) { st.ev.push(u.slice(8)); return s.end("ok"); }
     if (u === "/api/ecount/websales/auth") {
