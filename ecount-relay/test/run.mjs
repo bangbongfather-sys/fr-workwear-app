@@ -56,6 +56,8 @@ const SC = [
     check: (r, st, ALL, STOCK) => [[r.ok, `성공 ${r.error || ""}`], [((r.stock && r.stock.inv) || []).length === STOCK.length, "품목 수"], [(r.steps || []).some((x) => x.name === "S1 재고현황 가는 길" && x.note === "메뉴 검색 Enter"), "Enter 로 열림"]] },
   { name: "재고 · 메뉴 검색도 Enter 도 안 됨 → 메뉴 자료 경로(재고 I › 출력물 › 재고현황)로 (2026-12-07 두 번째)", fake: { smsDelay: 0, noStockLink: true, widgetDecoy: true, menuTreeOnly: true }, args: ["stock"],
     check: (r, st, ALL, STOCK) => [[r.ok, `성공 ${r.error || ""}`], [((r.stock && r.stock.inv) || []).length === STOCK.length, "품목 수"], [(r.steps || []).some((x) => x.name === "S1 메뉴 자료 경로" && /재고 I › 출력물 › 재고현황/.test(x.note || "")), "메뉴 자료에서 경로 읽음"], [(r.steps || []).some((x) => x.name === "S1 재고현황 가는 길" && /메뉴 경로/.test(x.note || "")), "그 경로로 열림"]] },
+  { name: "재고 · 검색 목록 상자 이름에 ui-widget(2026-12-07 21:16) · Enter 는 엉뚱한 화면 → 검색 목록에서 고르기", fake: { smsDelay: 0, noStockLink: true, widgetDecoy: true, enterWrong: true }, args: ["stock"],
+    check: (r, st, ALL, STOCK) => [[r.ok, `성공 ${r.error || ""}`], [((r.stock && r.stock.inv) || []).length === STOCK.length, "품목 수"], [(r.steps || []).some((x) => x.name === "S1 재고현황 가는 길" && x.note === "메뉴 검색"), "검색 목록에서 골라 열림"]] },
   { name: "재고 · 판매 반영에 「재고도 같이」(도는 중에 붙음)", fake: { smsDelay: 0, alsoStock: true }, args: ["import", FROM, TO],
     check: (r, st, ALL, STOCK) => [[r.ok, "판매 성공"], [r.rows.length === expRows(ALL, FROM, TO).length, "판매 전표 수"], [((r.stock && r.stock.inv) || []).length === STOCK.length, `재고도 읽음 ${r.stockErr || ""}`], [st.ev.filter((e) => e === "sms-sent").length === 1, "문자는 한 번만"]] },
   { name: "실패해야 함 · 재고 — 같은 품목이 창고 구분 없이 두 줄", fake: { smsDelay: 0, stockDup: true }, args: ["stock"],
