@@ -23,7 +23,7 @@ import { fileURLToPath } from "node:url";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 
-const VERSION = "2026-12-08-stock7";
+const VERSION = "2026-12-08-login2";
 // 기다리는 시간(시험 때만 줄인다): 인증번호 기다림 횟수(1.5초마다), 첫 화면 「판매조회」 기다림(ms)
 const AUTH_POLLS = Number(process.env.NJ_AUTH_POLLS) || 176, HOME_WAIT = Number(process.env.NJ_HOME_WAIT) || 40000;
 const GH = !!process.env.GITHUB_ACTIONS;   // GitHub Actions 에서 도는 중
@@ -105,6 +105,7 @@ const steps = [], shots = [], net = [], dialogs = [];
 steps.push = function (...a) { for (const x of a) if (x && typeof x === "object" && x.t == null) x.t = Math.round((Date.now() - t0) / 100) / 10; return Array.prototype.push.apply(this, a); };
 let phase = 1;   // 어느 단계에서 주고받은 자료인지 (4 이상 = 판매조회 화면)
 let listReq = null;   // 판매조회 목록 요청 { url, headers, body }
+let loginStarted = 0;   // 로그인 단추가 먹었는지 — 누르면 이카운트가 곧바로 Zone·기기 확인 요청을 보낸다
 let stockCand = null; // 재고현황 목록 요청과 응답 { url, method, headers, body, list, total, keys } — phase 10~11 에 온 응답 중 품목코드(PROD_CD) 줄 목록
 const cleanH = (hs) => { const h = {}; for (const [k, v] of Object.entries(hs || {})) if (!/^(cookie|host|content-length|origin|referer|user-agent|accept-encoding|connection|sec-)/i.test(k)) h[k] = v; return h; };
 // 응답(JSON) 안에서 품목코드 열이 있는 가장 긴 줄 목록 찾기 — 이카운트는 열 이름 앞에 「표이름.」을 붙이기도 한다(SELL.PROD_DES 처럼)
@@ -293,6 +294,7 @@ try {
   page = ctx.pages()[0] || await ctx.newPage();
   ctx.on("page", (p) => { steps.push({ name: "새 창 열림", url: p.url() }); });
   // 판매조회 목록 요청(GetListXFormSlipCommon)을 붙잡아 둔다 — 같은 요청을 기간만 바꿔 다시 보내려고
+  page.on("request", (q) => { try { if (/GetZoneAction|SetDeviceKeyCookie|erp_login|second_auth/i.test(q.url())) loginStarted = Date.now(); } catch {} });
   page.on("request", (q) => {
     try { if (/GetListXFormSlipCommon/i.test(q.url()) && q.method() === "POST" && !listReq) {
       listReq = { url: q.url(), headers: cleanH(q.headers()), body: q.postData() || "" };
@@ -436,15 +438,30 @@ try {
     const com = await findVisible(["#com_code", "input[name=com_code]", "input[name=COM_CODE]", "input[placeholder*='회사코드']", "input[title*='회사코드']"]);
     const id = await findVisible(["#id", "input[name=id]", "input[name=USER_ID]", "input[placeholder*='아이디']", "input[placeholder*='ID']", "input[title*='아이디']"]);
     if (!com || !id) await fail("로그인 화면에서 회사코드·아이디 칸을 찾지 못했습니다 (화면 사진을 보고 맞춰야 함)");
-    await com.fill(COM); await id.fill(ID); await pw.fill(PW);
-    const btn = await findVisible(["#save", "button:has-text('로그인')", "input[type=submit]", "a:has-text('로그인')", "[role=button]:has-text('로그인')"]);
-    if (btn) await btn.click(); else await pw.press("Enter");
+    // 로그인 화면이 다 준비되기 전에 누르면 아무 일도 안 일어난다(2026-12-07 16:36·16:37 GitHub, 2026-12-08 11:37 맥 — 누른 뒤 오간 자료가 없음)
+    await page.waitForLoadState("networkidle", { timeout: 10000 }).catch(() => {});
+    const pressLogin = async (how) => {
+      const c2 = (await findVisible(["#com_code", "input[name=com_code]", "input[name=COM_CODE]", "input[placeholder*='회사코드']", "input[title*='회사코드']"])) || com;
+      const i2 = (await findVisible(["#id", "input[name=id]", "input[name=USER_ID]", "input[placeholder*='아이디']", "input[placeholder*='ID']", "input[title*='아이디']"])) || id;
+      const p2 = (await findVisible(["input[type=password]"])) || pw;
+      await c2.fill(COM); await i2.fill(ID); await p2.fill(PW);
+      const btn = await findVisible(["#save", "button:has-text('로그인')", "input[type=submit]", "a:has-text('로그인')", "[role=button]:has-text('로그인')"]);
+      if (how === "enter" || !btn) await p2.press("Enter"); else await btn.click();
+    };
+    await pressLogin("click");
     // 로그인 결과를 기다린다 — 비밀번호 칸이 사라지면 성공, 「추가 보안 인증」 창이 뜨면 새 기기·새 위치 확인 (늦게 뜨기도 해서 20초까지 본다)
     const bodyText = async () => { let t = ""; for (const f of page.frames()) { try { t += "\n" + (await f.evaluate(() => (document.body ? document.body.innerText : ""))); } catch {} } return t; };
     // ※ 「비밀번호 칸이 안 보인다」를 성공으로 보면 안 된다 — 로그인을 누르면 이카운트가 다른 주소의 로그인 화면으로 한 번 옮겨 가는데,
     //   그 사이 잠깐 칸이 없다(2026-11-19 이걸 성공으로 잘못 보고 세 번 실패). 주소가 로그인 화면을 벗어났는지로 판단한다.
     let extra = false, inside = 0;
-    for (let i = 0; i < 90 && inside < 2; i++) { await sleep(400); if (/추가\s*보안\s*인증|2단계\s*인증/.test(await bodyText())) { extra = true; break; } inside = loggedIn() ? inside + 1 : 0; }
+    let retried = 0;
+    for (let i = 0; i < 90 && inside < 2; i++) {
+      await sleep(400);
+      if (/추가\s*보안\s*인증|2단계\s*인증/.test(await bodyText())) { extra = true; break; }
+      inside = loggedIn() ? inside + 1 : 0;
+      // 8초·18초가 지나도 로그인이 시작조차 안 됐으면(누른 게 안 먹음) 다시 넣고 다시 누른다 — 처음엔 Enter, 그다음 단추
+      if (!loginStarted && !loggedIn() && (i === 20 || i === 45) && retried < 2) { retried++; steps.push({ name: "2 로그인 다시 누름", note: `${retried}번째 — 누른 뒤 ${Math.round((i + 1) * 0.4)}초 동안 로그인이 시작되지 않음` }); await pressLogin(retried === 1 ? "enter" : "click").catch(() => {}); }
+    }
     await snap("2 로그인 뒤", dialogs.length ? `확인창: ${dialogs.join(" / ")}` : "");
     // 「추가 보안 인증」(처음 보는 기기·위치) — 문자(SMS) 인증을 골라 놓고, 대표님이 회사 앱에 인증번호를 넣어 주면 이어서 진행한다.
     // 인증번호는 대표님만 받는다 — 로봇은 넣어 준 번호를 그대로 한 번 입력할 뿐이고, 기록에 남기지 않는다.
