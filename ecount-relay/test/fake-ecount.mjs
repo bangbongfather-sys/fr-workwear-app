@@ -9,7 +9,7 @@
 import http from "node:http";
 
 export function startFake(opt = {}) {
-  const o = { port: 8791, twofa: true, smsDelay: 3000, noSms: false, homeDelay: 2000, homeBlankOnce: false, noWriteFilter: false, codes: ["111111", "654321"], noCode: false, noStockLink: false, stockDup: false, alsoStock: false, stockCovered: false, widgetDecoy: false, searchEnterOnly: false, menuTreeOnly: false, noMenuData: false, enterWrong: false, ...opt };
+  const o = { port: 8791, twofa: true, smsDelay: 3000, noSms: false, homeDelay: 2000, homeBlankOnce: false, noWriteFilter: false, codes: ["111111", "654321"], noCode: false, noStockLink: false, stockDup: false, alsoStock: false, stockCovered: false, widgetDecoy: false, searchEnterOnly: false, menuTreeOnly: false, noMenuData: false, enterWrong: false, slowLoginJs: false, ...opt };
   const st = { push: null, ev: [], needs: 0, polls: 0, homeLoads: 0 };
   const TODAY = new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10);
   const addD = (d, k) => new Date(Date.parse(d) + k * 864e5).toISOString().slice(0, 10);
@@ -29,7 +29,8 @@ export function startFake(opt = {}) {
 <script>
 var z=location.pathname.indexOf('erp_login')>=0;
 var formHtml='<form id=f onsubmit="event.preventDefault(); go()"><input id=com_code placeholder="회사코드"><input id=id placeholder="아이디"><input id=passwd type=password placeholder="비밀번호"><input type=checkbox id=loginck><button id=save>로그인</button></form>';
-function go(){ if(document.getElementById('passwd').value==='pw1234' && document.getElementById('com_code').value==='123456'){ location.href='/ecount/Login/erp_login'; } else { location.href='/ecount/Login/erp_login?bad=1'; } }
+var jsReady=${o.slowLoginJs ? "false" : "true"}; setTimeout(function(){ jsReady=true; }, 4000);
+function go(){ if(!jsReady) return; if(document.getElementById('passwd').value==='pw1234' && document.getElementById('com_code').value==='123456'){ location.href='/ecount/Login/erp_login'; } else { location.href='/ecount/Login/erp_login?bad=1'; } }
 if(!z){ document.getElementById('root').innerHTML=formHtml; }
 else { setTimeout(function(){ document.getElementById('root').innerHTML=formHtml; if(location.search.indexOf('bad=1')>=0) return; ${o.twofa ? "setTimeout(pop, 2500);" : "setTimeout(function(){ location.href='/ecount/ERP'; }, 2000);"} }, 1500); }
 function pop(){document.getElementById('pop').innerHTML='<div>추가 보안 인증</div><div class="wrapper-page-inform"><div class="page-inform-title">2단계 인증<div class="sub-text">ERP 로그인 보안설정에 따라 2단계 인증절차를 진행합니다.<br>아래 인증방식 중 하나를 선택해 주세요.</div></div><div class="page-inform-contents"><div class="wrapper-2fa" id=w2><div class="auth-method register-device"><div class="auth-method-title">모바일 기기등록</div></div><div><button type="button">전화상담 요청</button></div></div></div></div>';

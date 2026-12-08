@@ -38,6 +38,8 @@ const SC = [
   { name: "첫 화면이 처음엔 끝내 안 그려짐(새로 고치면 보임)", fake: { homeBlankOnce: true, homeDelay: 1000 }, args: ["import", FROM, TO], check: (r, st) => [[r.ok, "성공"], [st.homeLoads >= 2, "새로 고침"]] },
   { name: "최초 작성일 조건이 안 먹는 이카운트", fake: { noWriteFilter: true }, args: ["import", FROM, TO], check: (r) => [[r.ok, "판매 반영은 성공"], [r.entered && !r.entered.ok, "입력 전표는 대신 방식으로"]] },
   { name: "여러 쪽 — 2년치(1,400건 넘음)", fake: { smsDelay: 0 }, args: ["import", "2025-01-01", "2026-12-31"], check: (r, st, ALL) => [[r.ok, "성공"], [r.rows.length === expRows(ALL, "2025-01-01", "2026-12-31").length, `전표 수 ${r.rows.length}/${expRows(ALL, "2025-01-01", "2026-12-31").length}`]] },
+  { name: "로그인 화면 준비 전엔 단추가 안 먹음(2026-12-08 맥) → 다시 누름", fake: { smsDelay: 0, slowLoginJs: true }, args: ["import", FROM, TO],
+    check: (r) => [[r.ok, `성공 ${r.error || ""}`], [(r.steps || []).some((x) => x.name === "2 로그인 다시 누름"), "다시 누름"]] },
   { name: "실패해야 함 · 문자(SMS) 인증 수단이 없음", fake: { noSms: true }, args: ["import", FROM, TO], check: (r, st) => [[!r.ok, "실패로 끝남"], [/SMS/.test(r.error), `이유: ${r.error}`], [!st.ev.includes("sms-sent"), "문자 안 보냄"]] },
   { name: "실패해야 함 · 인증번호가 끝내 안 들어옴", fake: { noCode: true }, args: ["import", FROM, TO], check: (r) => [[!r.ok, "실패로 끝남"], [/시간 안에/.test(r.error), `이유: ${r.error}`], [!r.rows || !r.rows.length, "반영 안 함"]] },
   { name: "실패해야 함 · 비밀번호가 틀림", fake: {}, args: ["import", FROM, TO], password: "wrong", check: (r, st) => [[!r.ok, "실패로 끝남"], [/로그인이 안 됐습니다/.test(r.error), `이유: ${r.error}`], [!st.ev.includes("sms-sent"), "문자 안 보냄"]] },
