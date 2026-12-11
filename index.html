@@ -40696,6 +40696,158 @@ const MEETING_TYPES = ["긴급회의", "프로젝트 회의", "브레인스토�
 const MEETING_TAGS = ["전략기획", "마케팅", "인사관리", "백엔드", "프론트엔드", "고객관리", "회계", "콘텐츠", "세무", "단가조정"];
 const MEETING_TYPE_COLOR = { "긴급회의": "#EF4444", "프로젝트 회의": "#10B981", "브레인스토밍": "#3B82F6", "전략회의": "#DB6B2E" };
 
+// ── 실시간 회의 기록 ──
+// 회의 중 휴대폰·PC 마이크로 받아 적고(기기의 음성 인식 — 무료), 1~2분마다 서버(/api/meeting/summarize)가 Claude 로 요약한다.
+// 끝내면 요약·결정 사항·할 일(담당·기한)을 채운 회의록 작성 창을 연다 — 확인하고 저장하면 기존 회의록·노션 흐름 그대로.
+//  - 받아쓰기는 이 기기에 계속 보관(frw_live_meeting)해서, 앱이 꺼지거나 새로 고쳐도 이어서 할 수 있다.
+//  - 서버에 Claude 키가 없으면 받아쓰기만 하고, 끝낼 때 받아쓰기를 메모로 넘긴다.
+//  - 누가 말했는지는 구분하지 못한다(기기 음성 인식의 한계).
+const LIVE_KEY = "frw_live_meeting";
+const liveFmt = (sec) => { const s = Math.max(0, Math.floor(sec)); const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = s % 60; return (h ? `${h}:${String(m).padStart(2, "0")}` : `${m}`) + `:${String(x).padStart(2, "0")}`; };
+const liveText = (segs) => segs.map(g => `[${liveFmt(g.t)}]${g.star ? " ★" : ""} ${g.text}`).join("\n");
+function LiveMeeting({ onClose, onFinish }) {
+  const SR = vxSR();
+  const saved0 = (() => { try { return JSON.parse(localStorage.getItem(LIVE_KEY) || "null"); } catch { return null; } })();
+  const [title, setTitle] = useState(saved0 ? saved0.title || "" : "");
+  const [segs, setSegs] = useState(saved0 ? saved0.segs || [] : []);
+  const [notes, setNotes] = useState(saved0 ? saved0.notes || [] : []);
+  const [sum, setSum] = useState(saved0 ? saved0.sum || null : null);
+  const [startedAt] = useState(saved0 ? saved0.startedAt || Date.now() : Date.now());
+  const [paused, setPaused] = useState(saved0 ? !!saved0.paused : false);
+  const [baseSec, setBaseSec] = useState(saved0 ? saved0.baseSec || 0 : 0);   // 일시정지까지 쌓인 시간
+  const [runFrom, setRunFrom] = useState(Date.now());
+  const [interim, setInterim] = useState("");
+  const [running, setRunning] = useState(false);
+  const [micErr, setMicErr] = useState("");
+  const [aiState, setAiState] = useState({ on: null, busy: false, err: "", at: 0 });
+  const [note, setNote] = useState("");
+  const [view, setView] = useState("text");   // 좁은 화면: text | sum
+  const [ending, setEnding] = useState(false);
+  const [, tick] = useState(0);
+  const recRef = useRef(null), wantRef = useRef(false), segsRef = useRef(segs), notesRef = useRef(notes), sumLenRef = useRef(saved0 && saved0.sumLen || 0), listRef = useRef(null), lockRef = useRef(null);
+  segsRef.current = segs; notesRef.current = notes;
+  const elapsed = () => baseSec + (running && !paused ? (Date.now() - runFrom) / 1000 : 0);
+  // 이 기기에 계속 보관 — 앱이 꺼져도 이어서
+  useEffect(() => { try { localStorage.setItem(LIVE_KEY, JSON.stringify({ title, segs, notes, sum, startedAt, paused, baseSec: elapsed(), sumLen: sumLenRef.current })); } catch {} }, [title, segs, notes, sum, paused]);
+  useEffect(() => { const t = setInterval(() => tick(x => x + 1), 1000); return () => clearInterval(t); }, []);
+  useEffect(() => { fetch("/api/meeting/summarize").then(r => r.json()).then(j => setAiState(s => ({ ...s, on: !!(j && j.configured) }))).catch(() => setAiState(s => ({ ...s, on: false }))); }, []);
+  // 화면 꺼짐 막기 (회의 중 휴대폰이 잠들면 받아쓰기가 멈춘다)
+  const lockScreen = async () => { try { if (navigator.wakeLock && !lockRef.current) { lockRef.current = await navigator.wakeLock.request("screen"); lockRef.current.addEventListener("release", () => { lockRef.current = null; }); } } catch {} };
+  useEffect(() => { const v = () => { if (document.visibilityState === "visible" && wantRef.current) { lockScreen(); startRec(); } }; document.addEventListener("visibilitychange", v); return () => document.removeEventListener("visibilitychange", v); }, []);
+  // 음성 인식 — 아이폰은 말이 끊기면 스스로 멈추므로, 기록 중이면 바로 다시 켠다
+  const startRec = () => {
+    if (!SR || recRef.current) return;
+    try {
+      const rec = new SR(); rec.lang = "ko-KR"; rec.continuous = true; rec.interimResults = true;
+      rec.onresult = (e) => {
+        let inter = "";
+        for (let i = e.resultIndex; i < e.results.length; i++) {
+          const r = e.results[i], txt = (r[0] && r[0].transcript || "").trim();
+          if (!txt) continue;
+          if (r.isFinal) setSegs(p => [...p, { t: Math.round(baseSecRef.current + (Date.now() - runFromRef.current) / 1000), text: txt }]);
+          else inter += txt + " ";
+        }
+        setInterim(inter.trim());
+      };
+      rec.onerror = (e) => { if (e && (e.error === "not-allowed" || e.error === "service-not-allowed")) { wantRef.current = false; setRunning(false); setMicErr("마이크 사용이 허락되지 않았어요 — 브라우저(사파리) 설정에서 이 사이트의 마이크를 허용해 주세요"); } };
+      rec.onend = () => { recRef.current = null; setInterim(""); if (wantRef.current) setTimeout(() => { if (wantRef.current) startRec(); }, 250); };
+      rec.start(); recRef.current = rec; setMicErr("");
+    } catch (e) { recRef.current = null; }
+  };
+  const baseSecRef = useRef(baseSec), runFromRef = useRef(runFrom);
+  baseSecRef.current = baseSec; runFromRef.current = runFrom;
+  const stopRec = () => { wantRef.current = false; try { recRef.current && recRef.current.stop(); } catch {} recRef.current = null; setInterim(""); };
+  const go = () => { if (!SR) return; wantRef.current = true; setRunFrom(Date.now()); setPaused(false); setRunning(true); lockScreen(); startRec(); };
+  const pause = () => { setBaseSec(elapsed()); setPaused(true); stopRec(); };
+  useEffect(() => () => { stopRec(); try { lockRef.current && lockRef.current.release(); } catch {} }, []);
+  // 요약 — 새로 받아 적은 글이 200자 넘게 쌓이면 90초마다
+  const summarize = async (final = false) => {
+    if (aiState.on === false) return null;
+    const transcript = liveText(segsRef.current);
+    const notesTxt = notesRef.current.map(n => `[${liveFmt(n.t)}] ${n.text}`).join("\n");
+    if (!final && transcript.length - sumLenRef.current < 200) return null;
+    setAiState(s => ({ ...s, busy: true }));
+    try {
+      const j = await (await fetch("/api/meeting/summarize", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title, transcript, notes: notesTxt, final }) })).json();
+      if (j && j.ok && j.summary) { sumLenRef.current = transcript.length; setSum(j.summary); setAiState(s => ({ ...s, busy: false, err: "", at: Date.now() })); return j.summary; }
+      setAiState(s => ({ ...s, busy: false, err: (j && j.error) || "요약하지 못했어요", on: j && j.code === "no_key" ? false : s.on })); return null;
+    } catch { setAiState(s => ({ ...s, busy: false, err: "요약하지 못했어요 — 인터넷 연결을 확인해 주세요" })); return null; }
+  };
+  useEffect(() => { if (!running || paused || aiState.on !== true) return; const t = setInterval(() => summarize(false), 90000); return () => clearInterval(t); }, [running, paused, aiState.on, title]);
+  // 받아쓰기 목록은 늘 맨 아래가 보이게
+  useEffect(() => { const el = listRef.current; if (el) el.scrollTop = el.scrollHeight; }, [segs.length, interim]);
+  const addNote = () => { const t = note.trim(); if (!t) return; setNotes(p => [...p, { t: Math.round(elapsed()), text: t }]); setNote(""); };
+  const starLast = () => setSegs(p => { if (!p.length) return p; const c = p.slice(); c[c.length - 1] = { ...c[c.length - 1], star: !c[c.length - 1].star }; return c; });
+  const finish = async () => {
+    if (!segs.length && !notes.length) { if (window.confirm("받아 적은 내용이 없어요. 기록을 닫을까요?")) { stopRec(); try { localStorage.removeItem(LIVE_KEY); } catch {} onClose(); } return; }
+    setEnding(true); setBaseSec(elapsed()); setPaused(true); stopRec();
+    const s = (await summarize(true)) || sum;
+    const transcript = liveText(segs);
+    const notesTxt = notes.map(n => `[${liveFmt(n.t)}] ${n.text}`).join("\n");
+    try { localStorage.setItem(LIVE_KEY + "_last", localStorage.getItem(LIVE_KEY) || ""); localStorage.removeItem(LIVE_KEY); } catch {}
+    setEnding(false);
+    onFinish({ title: title.trim() || (s && s.title) || "", s, transcript, notesTxt, minutes: Math.max(1, Math.round(elapsed() / 60)), date: new Date(startedAt) });
+  };
+  const discard = () => { if (!window.confirm("이 회의 기록을 버릴까요? 받아 적은 내용이 지워져요.")) return; stopRec(); try { localStorage.removeItem(LIVE_KEY); } catch {} onClose(); };
+  const narrow = typeof window !== "undefined" && window.innerWidth < 760;
+  const box = { background: "var(--surface)", border: "1px solid var(--border)", borderRadius: 14, padding: 14, minHeight: 0, display: "flex", flexDirection: "column" };
+  const btn = (bg, fg, bd) => ({ height: 40, padding: "0 16px", borderRadius: 12, border: bd || "none", background: bg, color: fg, fontSize: 14, fontWeight: 800, cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap" });
+  const live = running && !paused;
+  const sumPane = (
+    <div style={{ ...box, flex: 1, overflowY: "auto", gap: 12 }}>
+      <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
+        <b style={{ fontSize: 15 }}>지금까지 요약</b>
+        <span style={{ fontSize: 12, color: "var(--text3)" }}>{aiState.on === false ? "자동 요약 꺼짐" : aiState.busy ? "정리하는 중…" : aiState.at ? `${new Date(aiState.at).toTimeString().slice(0, 5)} 정리` : "1~2분마다 정리해요"}</span>
+        {aiState.on && <button type="button" onClick={() => summarize(true)} disabled={aiState.busy} style={{ marginLeft: "auto", ...btn("var(--surface2)", "var(--text1)", "1px solid var(--border)"), height: 30, fontSize: 12, padding: "0 10px" }}>지금 정리</button>}
+      </div>
+      {aiState.on === false && <div style={{ fontSize: 12.5, color: "var(--text2)", lineHeight: 1.6 }}>서버에 Claude 키가 없어 자동 요약은 꺼져 있어요. 받아쓰기는 그대로 되고, 끝내면 받아쓰기 전체가 회의록으로 넘어가요.</div>}
+      {aiState.err && aiState.on !== false && <div style={{ fontSize: 12.5, color: "var(--negative-text, #F04452)" }}>{aiState.err}</div>}
+      {sum ? <>
+        {sum.summary && <div style={{ fontSize: 14, lineHeight: 1.65 }}>{sum.summary}</div>}
+        {[["결정된 것", sum.decisions], ["주요 논의", sum.points], ["아직 안 정해진 것", sum.open]].map(([h, arr]) => arr && arr.length ? (
+          <div key={h}><div style={{ fontSize: 12, fontWeight: 800, color: "var(--text3)", marginBottom: 4 }}>{h}</div>
+            <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13.5, lineHeight: 1.6 }}>{arr.map((x, i) => <li key={i}>{x}</li>)}</ul></div>) : null)}
+        {sum.actions && sum.actions.length ? <div><div style={{ fontSize: 12, fontWeight: 800, color: "var(--text3)", marginBottom: 4 }}>할 일</div>
+          {sum.actions.map((a, i) => <div key={i} style={{ display: "flex", gap: 8, fontSize: 13.5, padding: "5px 0", borderTop: i ? "1px solid var(--divider)" : "none" }}>
+            <span style={{ flex: 1, minWidth: 0 }}>{a.text}</span>{a.owner && <span style={{ color: "var(--text2)", whiteSpace: "nowrap" }}>{a.owner}</span>}{a.due && <span style={{ color: "#DB6B2E", fontWeight: 700, whiteSpace: "nowrap" }}>{a.due.slice(5).replace("-", "/")}</span>}</div>)}</div> : null}
+      </> : aiState.on !== false && <div style={{ fontSize: 13, color: "var(--text3)" }}>말이 조금 쌓이면 여기에 요약·결정 사항·할 일이 정리돼요.</div>}
+    </div>);
+  const textPane = (
+    <div style={{ ...box, flex: 1 }}>
+      <div ref={listRef} style={{ flex: 1, overflowY: "auto", fontSize: 14.5, lineHeight: 1.65, display: "flex", flexDirection: "column", gap: 6 }}>
+        {!segs.length && !interim && <div style={{ color: "var(--text3)", fontSize: 13.5 }}>{SR ? (live ? "듣고 있어요 — 말하면 여기에 적혀요" : "「기록 시작」을 누르면 받아 적기 시작해요") : "이 브라우저는 음성 받아쓰기를 지원하지 않아요 — 사파리나 크롬에서 열어 주세요. 아래 메모 칸에 직접 적을 수는 있어요."}</div>}
+        {segs.map((g, i) => <div key={i} style={{ display: "flex", gap: 8 }}><span style={{ fontSize: 11.5, color: "var(--text3)", fontVariantNumeric: "tabular-nums", paddingTop: 3, minWidth: 34 }}>{liveFmt(g.t)}</span><span style={{ flex: 1, minWidth: 0, fontWeight: g.star ? 800 : 400, color: g.star ? "#DB6B2E" : "var(--text1)" }}>{g.star ? "★ " : ""}{g.text}</span></div>)}
+        {interim && <div style={{ display: "flex", gap: 8, color: "var(--text3)" }}><span style={{ minWidth: 34 }}/><span>{interim}…</span></div>}
+      </div>
+      <div style={{ display: "flex", gap: 6, marginTop: 10, flexWrap: "wrap" }}>
+        <input value={note} onChange={e => setNote(e.target.value)} onKeyDown={e => { if (e.key === "Enter" && !e.nativeEvent.isComposing) addNote(); }} placeholder="메모 직접 적기 (Enter) — 요약에 꼭 반영돼요" aria-label="회의 메모"
+          style={{ flex: "1 1 200px", height: 38, padding: "0 12px", fontSize: 13.5, borderRadius: 10, border: "1px solid var(--border)", background: "var(--input-bg)", color: "var(--input-color)", fontFamily: "inherit" }}/>
+        <button type="button" onClick={starLast} disabled={!segs.length} title="방금 받아 적은 말을 중요 표시" style={{ ...btn("var(--surface2)", "#DB6B2E", "1px solid var(--border)"), height: 38, fontSize: 13 }}>★ 방금 말 중요</button>
+      </div>
+      {notes.length > 0 && <div style={{ marginTop: 8, fontSize: 12.5, color: "var(--text2)", lineHeight: 1.6 }}>{notes.map((n, i) => <div key={i}><span style={{ color: "var(--text3)" }}>{liveFmt(n.t)}</span> 메모 · {n.text}</div>)}</div>}
+    </div>);
+  return ReactDOM.createPortal(
+    <div role="dialog" aria-label="실시간 회의 기록" style={{ position: "fixed", inset: 0, zIndex: 2000, background: "var(--bg, #111)", display: "flex", flexDirection: "column", padding: "max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left))", gap: 10 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+        <span style={{ width: 12, height: 12, borderRadius: 6, background: live ? "#F04452" : "var(--text3)", animation: live ? "aiPulse 1.4s ease-in-out infinite" : "none", flexShrink: 0 }} aria-hidden="true"/>
+        <span style={{ fontSize: 20, fontWeight: 800, fontVariantNumeric: "tabular-nums" }}>{liveFmt(elapsed())}</span>
+        <input value={title} onChange={e => setTitle(e.target.value)} placeholder="회의 제목 (비우면 내용으로 정해요)" aria-label="회의 제목"
+          style={{ flex: "1 1 180px", minWidth: 0, height: 38, padding: "0 12px", fontSize: 14, fontWeight: 700, borderRadius: 10, border: "1px solid var(--border)", background: "var(--input-bg)", color: "var(--input-color)", fontFamily: "inherit" }}/>
+        {!live ? <button type="button" onClick={go} disabled={!SR || ending} style={btn("#F04452", "#fff")}>{segs.length ? "● 이어서 기록" : "● 기록 시작"}</button>
+          : <button type="button" onClick={pause} style={btn("var(--surface2)", "var(--text1)", "1px solid var(--border)")}>일시정지</button>}
+        <button type="button" onClick={finish} disabled={ending} className="btn-orange" style={{ ...btn("#DB6B2E", "#fff"), opacity: ending ? 0.6 : 1 }}>{ending ? "정리하는 중…" : "끝내고 회의록 만들기"}</button>
+        <button type="button" onClick={() => { stopRec(); onClose(); }} title="기록은 이 기기에 남아요 — 다시 열면 이어서" style={btn("transparent", "var(--text2)", "1px solid var(--border)")}>닫기</button>
+        <button type="button" onClick={discard} title="이 기록 버리기" style={{ ...btn("transparent", "var(--negative-text, #F04452)"), padding: "0 8px" }}>버리기</button>
+      </div>
+      {micErr && <div style={{ fontSize: 13, color: "var(--negative-text, #F04452)" }}>{micErr}</div>}
+      {narrow ? <>
+        <div style={{ display: "flex", gap: 6 }}>{[["text", `받아쓰기 ${segs.length}`], ["sum", "요약"]].map(([k, l]) => <button key={k} type="button" onClick={() => setView(k)} style={{ ...btn(view === k ? "var(--text1)" : "var(--surface2)", view === k ? "var(--surface)" : "var(--text2)"), height: 34, flex: 1 }}>{l}</button>)}</div>
+        <div style={{ flex: 1, minHeight: 0, display: "flex" }}>{view === "text" ? textPane : sumPane}</div>
+      </> : <div style={{ flex: 1, minHeight: 0, display: "grid", gridTemplateColumns: "minmax(0, 1.3fr) minmax(0, 1fr)", gap: 10 }}>{textPane}{sumPane}</div>}
+      <div style={{ fontSize: 11.5, color: "var(--text3)" }}>받아쓰기는 이 기기의 음성 인식으로 해요 — 누가 말했는지는 구분하지 못해요. 기록은 이 기기에 계속 보관돼서 닫거나 앱이 꺼져도 이어서 할 수 있어요. 회의 참석자에게 기록한다고 알려 주세요.</div>
+    </div>, document.body);
+}
+
 function MeetingTab({ meetings = [], setMeetings, setTodos, clients = [], darkMode }) {
   const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
   const todayYmd = ymd(new Date());
@@ -40748,6 +40900,20 @@ function MeetingTab({ meetings = [], setMeetings, setTodos, clients = [], darkMo
     notionPageId: "", notionUrl: "",
   });
   const openNew = () => setEditing(blank());
+  // 실시간 회의 기록 — 끝내면 요약으로 작성 창을 채워 연다 (확인하고 저장)
+  const [liveOpen, setLiveOpen] = React.useState(false);
+  const liveSaved = (() => { try { const j = JSON.parse(localStorage.getItem(LIVE_KEY) || "null"); return j && ((j.segs || []).length || (j.notes || []).length) ? j : null; } catch { return null; } })();
+  const fromLive = ({ title, s, transcript, notesTxt, minutes, date }) => {
+    setLiveOpen(false);
+    const d = blank();
+    const items = s ? [...(s.decisions || []).map(x => `[결정] ${x}`), ...(s.points || [])] : [];
+    const memo = [notesTxt && `[회의 중 메모]\n${notesTxt}`, s && s.open && s.open.length && `[아직 안 정해진 것]\n- ${s.open.join("\n- ")}`, !s && transcript && `[받아쓰기 — 자동 요약 없이]\n${transcript}`].filter(Boolean).join("\n\n");
+    setEditing({ ...d, title: title || `${date.getMonth() + 1}/${date.getDate()} 회의`, date: ymd(date),
+      summary: (s && s.summary) || "", items: items.length ? items : [""],
+      actions: s ? (s.actions || []).map(a => ({ text: a.text, owner: a.owner || "", due: a.due || "", done: false })) : [],
+      attendees: (s && s.attendees) || [], memo, transcript, liveMinutes: minutes });
+    showToast(s ? "회의록 초안을 만들었어요 — 확인하고 저장해 주세요" : "받아쓰기를 회의록으로 넘겼어요 — 확인하고 저장해 주세요", "success");
+  };
   const openEdit = (m) => setEditing({ ...m, items: (m.items || []).length ? [...m.items] : [""], tags: [...(m.tags || [])], attendees: [...(m.attendees || [])], actions: (m.actions || []).map(a => ({ ...a })), atts: [...(m.atts || [])] });
 
   const saveRec = async () => {
@@ -40904,7 +41070,11 @@ function MeetingTab({ meetings = [], setMeetings, setTodos, clients = [], darkMo
           <button onClick={openImport} title="노션 「회의 진행 내역」에서 회의록을 가져옵니다"
             style={{ height: 38, padding: "0 14px", fontSize: 13, fontWeight: 700, borderRadius: 10, border: "1.5px solid var(--divider)", background: "var(--surface)", color: "var(--text1)", cursor: "pointer", fontFamily: "inherit", display: "inline-flex", alignItems: "center", gap: 6 }}>
             <Icon name="download" size={14}/>노션에서 가져오기</button>
+          <button onClick={() => setLiveOpen(true)} title="회의 중 말을 받아 적고 1~2분마다 요약해요"
+            style={{ height: 38, padding: "0 16px", fontSize: 13, fontWeight: 800, borderRadius: 10, border: "none", background: "#F04452", color: "#fff", cursor: "pointer", fontFamily: "inherit", display: "inline-flex", alignItems: "center", gap: 7 }}>
+            <span style={{ width: 9, height: 9, borderRadius: 5, background: "#fff", animation: liveSaved ? "aiPulse 1.4s ease-in-out infinite" : "none" }} aria-hidden="true"/>{liveSaved ? "진행 중인 회의 기록 이어서" : "실시간 회의 기록"}</button>
           <button className="btn-orange" onClick={openNew} style={{ height: 38, padding: "0 16px", fontSize: 13 }}>+ 회의록 작성</button>
+          {liveOpen && <LiveMeeting onClose={() => setLiveOpen(false)} onFinish={fromLive}/>}
         </div>
       </div>
 
@@ -41100,6 +41270,11 @@ function MeetingTab({ meetings = [], setMeetings, setTodos, clients = [], darkMo
               <label style={{ fontSize: 11, color: "var(--text3)" }}>자유 메모 (선택)
                 <textarea value={editing.memo} onChange={e => setE({ memo: e.target.value })} rows={3} placeholder="번호로 정리하기 애매한 내용"
                   style={{ ...inp, width: "100%", height: "auto", padding: 10, marginTop: 3, resize: "vertical", lineHeight: 1.6 }} /></label>
+              {editing.transcript ? (
+                <details style={{ fontSize: 12.5, color: "var(--text2)" }}>
+                  <summary style={{ cursor: "pointer", fontWeight: 700 }}>받아쓰기 원문{editing.liveMinutes ? ` · ${editing.liveMinutes}분` : ""} (앱에만 보관 — 노션에는 안 올라가요)</summary>
+                  <div style={{ marginTop: 6, maxHeight: 260, overflowY: "auto", whiteSpace: "pre-wrap", lineHeight: 1.6, padding: 10, borderRadius: 10, background: "var(--surface2)" }}>{editing.transcript}</div>
+                </details>) : null}
               <AttachmentField value={editing.atts || []} onChange={arr => setE({ atts: arr })} />
               <div style={{ fontSize: 11, color: "var(--text3)" }}>· 첨부는 앱에만 보관됩니다 (노션 본문에는 개수만 표기).</div>
             </div>
