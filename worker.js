@@ -28,7 +28,7 @@ import { invoiceOcr } from "./worker-src/invoice.js";
 import { handleMcp, ecountStatus, ecountRelayKey, ecountRelayPush, ecountRequest, ecountPending, stockMoves, ecountRobotStock, relayDevLabel } from "./worker-src/mcp.js";
 import { upcomingPays, payLines } from "./worker-src/hr.js";
 import { handleVoicePublic, handleVoiceApp } from "./worker-src/voice.js";
-import { handleMeetingApi } from "./worker-src/meeting.js";
+import { handleMeetingApi, handleMeetingCards } from "./worker-src/meeting.js";
 import { finRead } from "./worker-src/finance.js";
 import { websalesPending, websalesPush, websalesRequest, websalesCancel, websalesBrief, websalesGhAuth, websalesAuthNeed, websalesAuthTake, websalesAuthGive, websalesAuthState } from "./worker-src/websales.js";
 import { handleFxApi } from "./worker-src/fx.js";
@@ -356,6 +356,8 @@ export default {
     if (url.pathname.startsWith("/api/voice/")) return handleVoiceApp(request, env, url);
     // 실시간 회의록 — 회의 중 받아쓰기를 Claude 가 요약 (로그인 필요, 저장은 앱)
     if (url.pathname === "/api/meeting/summarize") return handleMeetingApi(request, env, corsHeaders);
+    // 회의 카드뉴스 그림 (로그인 필요) — 회의록 자료와 따로 두고 볼 때만 내려받는다
+    if (url.pathname.startsWith("/api/meeting/cards/")) return handleMeetingCards(request, env, corsHeaders, decodeURIComponent(url.pathname.slice("/api/meeting/cards/".length)));
     if (url.pathname.startsWith("/api/bank/smskey/")) return handleBankSmsAdmin(request, env, url);
     if (url.pathname.startsWith("/api/bank/")) {
       return handleBankApi(request, env, url);

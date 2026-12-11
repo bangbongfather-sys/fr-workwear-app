@@ -1481,6 +1481,8 @@
     .otp-float .otp-x { position: absolute; top: 10px; right: 10px; width: 28px; height: 28px; border-radius: 14px; border: none; background: rgba(127,127,127,0.14); color: var(--text2); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; font-size: 15px; line-height: 1; }
     /* 인증 카드가 떠 있는 동안 알림(토스트)은 아래로 — 카드와 겹쳐 글자가 비치지 않게 */
     body.otp-open #frw-toast-host { top: auto; bottom: calc(env(safe-area-inset-bottom) + 96px); }
+    /* 카드뉴스 넘겨 보기·실시간 회의 기록 화면 — 알림이 위쪽 닫기·기록 단추를 가리지 않게 아래로 */
+    body.fs-open #frw-toast-host { top: auto; bottom: calc(env(safe-area-inset-bottom) + 76px); }
     @keyframes otpIn { from { opacity: 0; transform: translateY(-14px) scale(.96); } to { opacity: 1; transform: none; } }
     @media (max-width: 760px) { .otp-float { right: 50%; transform: translateX(50%); width: calc(100vw - 24px); top: calc(env(safe-area-inset-top) + 12px); animation-name: otpInM; } }
     @keyframes otpInM { from { opacity: 0; transform: translate(50%, -14px) scale(.96); } to { opacity: 1; transform: translateX(50%); } }
@@ -40696,6 +40698,134 @@ const MEETING_TYPES = ["긴급회의", "프로젝트 회의", "브레인스토�
 const MEETING_TAGS = ["전략기획", "마케팅", "인사관리", "백엔드", "프론트엔드", "고객관리", "회계", "콘텐츠", "세무", "단가조정"];
 const MEETING_TYPE_COLOR = { "긴급회의": "#EF4444", "프로젝트 회의": "#10B981", "브레인스토밍": "#3B82F6", "전략회의": "#DB6B2E" };
 
+// ── 회의 카드뉴스 ──
+// 회의록에 카드뉴스(PDF 또는 그림)를 붙여 두고 앱 안에서 한 장씩 넘겨 본다.
+// PDF 는 이 기기에서 쪽마다 그림(JPEG)으로 바꿔 서버(/api/meeting/cards/<키>)에 올린다 — 회의록 자료와 따로 두고 볼 때만 내려받는다.
+// 회의록에는 키·장수·작은 표지 그림만 남긴다(cardsKey · cardsCount · cardThumb · cardsName).
+const PDFJS_VER = "3.11.174";
+let _pdfjsP = null;
+function mcLoadPdfJs() {
+  if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
+  if (_pdfjsP) return _pdfjsP;
+  _pdfjsP = new Promise((res, rej) => {
+    const s = document.createElement("script");
+    s.src = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${PDFJS_VER}/pdf.min.js`; s.crossOrigin = "anonymous";
+    s.onload = () => { try { window.pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${PDFJS_VER}/pdf.worker.min.js`; res(window.pdfjsLib); } catch (e) { rej(e); } };
+    s.onerror = () => { _pdfjsP = null; rej(new Error("PDF 읽기 도구를 불러오지 못했어요 — 인터넷 연결을 확인해 주세요")); };
+    document.head.appendChild(s);
+  });
+  return _pdfjsP;
+}
+const mcCanvasJpeg = (canvas, q = 0.82) => canvas.toDataURL("image/jpeg", q);
+function mcScaleDown(src, maxW, q) {   // 그림(dataURL·캔버스) → 폭 maxW 이하 JPEG
+  return new Promise((res, rej) => {
+    const draw = (el, w0, h0) => { const k = Math.min(1, maxW / w0); const c = document.createElement("canvas"); c.width = Math.round(w0 * k); c.height = Math.round(h0 * k);
+      const g = c.getContext("2d"); g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height); g.drawImage(el, 0, 0, c.width, c.height); res(mcCanvasJpeg(c, q)); };
+    if (src instanceof HTMLCanvasElement) return draw(src, src.width, src.height);
+    const im = new Image(); im.onload = () => draw(im, im.naturalWidth, im.naturalHeight); im.onerror = () => rej(new Error("그림을 읽지 못했어요")); im.src = src;
+  });
+}
+// 파일들 → 카드 그림 목록 (PDF 는 쪽마다, 그림은 한 장씩). onStep(n, total) 으로 진행 표시
+async function mcFilesToPages(files, onStep) {
+  const pages = [];
+  for (const f of files) {
+    if (/pdf$/i.test(f.type) || /\.pdf$/i.test(f.name)) {
+      const lib = await mcLoadPdfJs();
+      const doc = await lib.getDocument({ data: new Uint8Array(await f.arrayBuffer()) }).promise;
+      for (let i = 1; i <= doc.numPages; i++) {
+        onStep && onStep(i, doc.numPages);
+        const pg = await doc.getPage(i); const v1 = pg.getViewport({ scale: 1 });
+        const vp = pg.getViewport({ scale: Math.min(3, 1080 / v1.width) });
+        const c = document.createElement("canvas"); c.width = Math.round(vp.width); c.height = Math.round(vp.height);
+        await pg.render({ canvasContext: c.getContext("2d"), viewport: vp }).promise;
+        pages.push(mcCanvasJpeg(c)); c.width = c.height = 0;
+      }
+    } else if (/^image\//.test(f.type)) {
+      const url = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(new Error("그림을 읽지 못했어요")); r.readAsDataURL(f); });
+      pages.push(await mcScaleDown(url, 1440, 0.84));
+    }
+  }
+  return pages;
+}
+// 넘겨 보기 — 옆으로 밀거나 ‹ › · 화살표 키
+function MeetingCardsViewer({ cardsKey, title, onClose }) {
+  const [data, setData] = useState(null);
+  const [err, setErr] = useState("");
+  const [idx, setIdx] = useState(0);
+  const railRef = useRef(null);
+  useEffect(() => { document.body.classList.add("fs-open"); return () => document.body.classList.remove("fs-open"); }, []);
+  useEffect(() => { let dead = false; fetch(`/api/meeting/cards/${encodeURIComponent(cardsKey)}`, { cache: "no-store" }).then(r => r.json()).then(j => { if (dead) return; if (j && j.ok) setData(j); else setErr((j && j.error) || "카드뉴스를 불러오지 못했어요"); }).catch(() => !dead && setErr("카드뉴스를 불러오지 못했어요 — 인터넷 연결을 확인해 주세요")); return () => { dead = true; }; }, [cardsKey]);
+  const n = data ? data.pages.length : 0;
+  const goTo = (i) => { const el = railRef.current; if (!el || !n) return; const k = Math.max(0, Math.min(n - 1, i)); el.scrollTo({ left: k * el.clientWidth, behavior: "smooth" }); };
+  useEffect(() => { const onKey = (e) => { if (e.key === "Escape") onClose(); else if (e.key === "ArrowRight") goTo(idx + 1); else if (e.key === "ArrowLeft") goTo(idx - 1); }; window.addEventListener("keydown", onKey); return () => window.removeEventListener("keydown", onKey); }, [idx, n]);
+  const onScroll = () => { const el = railRef.current; if (el && el.clientWidth) setIdx(Math.round(el.scrollLeft / el.clientWidth)); };
+  const nav = (dis) => ({ width: 44, height: 44, borderRadius: 22, border: "1px solid rgba(255,255,255,0.2)", background: "rgba(255,255,255,0.08)", color: "#fff", fontSize: 22, cursor: dis ? "default" : "pointer", opacity: dis ? 0.3 : 1, fontFamily: "inherit", flexShrink: 0 });
+  return ReactDOM.createPortal(
+    <div role="dialog" aria-label="회의 카드뉴스" style={{ position: "fixed", inset: 0, zIndex: 2100, background: "rgba(8,9,12,0.96)", display: "flex", flexDirection: "column", padding: "max(10px, env(safe-area-inset-top)) 0 max(10px, env(safe-area-inset-bottom))" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "0 max(14px, env(safe-area-inset-right)) 8px max(14px, env(safe-area-inset-left))", color: "#fff" }}>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ fontSize: 15, fontWeight: 800, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{title || "회의 카드뉴스"}</div>
+          <div style={{ fontSize: 12, color: "rgba(255,255,255,0.55)" }}>{n ? `${idx + 1} / ${n}` : err ? "" : "불러오는 중…"}{data && data.at ? ` · ${data.at} 올림` : ""}</div>
+        </div>
+        <button type="button" onClick={onClose} aria-label="닫기" style={{ ...nav(false), fontSize: 20 }}>×</button>
+      </div>
+      {err ? <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", color: "rgba(255,255,255,0.7)", fontSize: 14, padding: 20, textAlign: "center" }}>{err}</div> : (
+        <div ref={railRef} onScroll={onScroll} style={{ flex: 1, minHeight: 0, display: "flex", overflowX: "auto", scrollSnapType: "x mandatory", scrollbarWidth: "none", WebkitOverflowScrolling: "touch" }}>
+          {(data ? data.pages : []).map((src, i) => (
+            <div key={i} style={{ flex: "0 0 100%", height: "100%", scrollSnapAlign: "center", display: "flex", alignItems: "center", justifyContent: "center", padding: "0 12px", boxSizing: "border-box" }}>
+              <img src={src} alt={`${i + 1}번째 카드`} style={{ maxWidth: "100%", maxHeight: "100%", objectFit: "contain", borderRadius: 14, boxShadow: "0 12px 40px rgba(0,0,0,0.5)" }} draggable={false}/>
+            </div>))}
+        </div>)}
+      {n > 1 && <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 14, paddingTop: 10 }}>
+        <button type="button" onClick={() => goTo(idx - 1)} disabled={idx <= 0} aria-label="이전 카드" style={nav(idx <= 0)}>‹</button>
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "center", maxWidth: "60vw" }}>{data.pages.map((_, i) => <button key={i} type="button" aria-label={`${i + 1}번째 카드로`} onClick={() => goTo(i)} style={{ width: i === idx ? 20 : 8, height: 8, borderRadius: 4, border: "none", padding: 0, background: i === idx ? "#B8F2CE" : "rgba(255,255,255,0.3)", cursor: "pointer", transition: "width .2s" }}/>)}</div>
+        <button type="button" onClick={() => goTo(idx + 1)} disabled={idx >= n - 1} aria-label="다음 카드" style={nav(idx >= n - 1)}>›</button>
+      </div>}
+    </div>, document.body);
+}
+// 회의록 작성 창의 카드뉴스 칸 — 올리기 · 보기 · 바꾸기 · 지우기
+function MeetingCardsField({ editing, setE, onView }) {
+  const [busy, setBusy] = useState("");
+  const inputRef = useRef(null);
+  const has = !!(editing.cardsKey && editing.cardsCount);
+  const upload = async (fileList) => {
+    const files = Array.from(fileList || []); if (!files.length) return;
+    try {
+      setBusy("카드로 바꾸는 중…");
+      const pages = await mcFilesToPages(files, (i, t) => setBusy(`카드로 바꾸는 중… ${i}/${t}`));
+      if (!pages.length) { showToast("PDF 나 그림 파일을 골라 주세요", "error"); setBusy(""); return; }
+      setBusy(`올리는 중… (${pages.length}장)`);
+      const key = editing.cardsKey || `mc${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+      const r = await fetch(`/api/meeting/cards/${key}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ pages, name: files.map(f => f.name).join(", ") }) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || !j.ok) throw new Error(j.error || `올리지 못했어요 (${r.status})`);
+      const thumb = await mcScaleDown(pages[0], 320, 0.72);
+      setE({ cardsKey: key, cardsCount: pages.length, cardThumb: thumb, cardsName: files.map(f => f.name).join(", ").slice(0, 120), cardsAt: j.at || "" });
+      showToast(`카드뉴스 ${pages.length}장을 붙였어요 — 회의록을 저장해 주세요`, "success");
+    } catch (e) { showToast(e.message || "카드뉴스를 올리지 못했어요", "error"); }
+    setBusy(""); if (inputRef.current) inputRef.current.value = "";
+  };
+  const remove = async () => {
+    if (!window.confirm("이 회의록의 카드뉴스를 지울까요?")) return;
+    try { await fetch(`/api/meeting/cards/${editing.cardsKey}`, { method: "DELETE" }); } catch {}
+    setE({ cardsKey: "", cardsCount: 0, cardThumb: "", cardsName: "", cardsAt: "" });
+  };
+  const b = { height: 34, padding: "0 12px", borderRadius: 9, border: "1px solid var(--border)", background: "var(--surface2)", color: "var(--text1)", fontSize: 12.5, fontWeight: 700, cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap" };
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", padding: 10, borderRadius: 12, border: "1px dashed var(--border)" }}>
+      {has && editing.cardThumb ? <img src={editing.cardThumb} alt="카드뉴스 표지" onClick={onView} style={{ width: 60, height: 78, objectFit: "cover", borderRadius: 8, cursor: "pointer", flexShrink: 0 }}/> : null}
+      <div style={{ flex: "1 1 160px", minWidth: 0, fontSize: 12.5, color: "var(--text2)", lineHeight: 1.5 }}>
+        <b style={{ color: "var(--text1)" }}>카드뉴스</b> {has ? `${editing.cardsCount}장` : "— PDF 나 그림을 올리면 한 장씩 넘겨 볼 수 있어요"}
+        {has && editing.cardsName ? <div style={{ fontSize: 11.5, color: "var(--text3)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{editing.cardsName}</div> : null}
+        {busy ? <div style={{ fontSize: 12, color: "#DB6B2E", fontWeight: 700 }}>{busy}</div> : null}
+      </div>
+      <input ref={inputRef} type="file" accept="application/pdf,.pdf,image/*" multiple style={{ display: "none" }} onChange={e => upload(e.target.files)}/>
+      {has && <button type="button" onClick={onView} style={b}>넘겨 보기</button>}
+      <button type="button" onClick={() => inputRef.current && inputRef.current.click()} disabled={!!busy} style={{ ...b, background: has ? "var(--surface2)" : "#DB6B2E", color: has ? "var(--text1)" : "#fff", border: has ? b.border : "none" }}>{has ? "바꾸기" : "카드뉴스 올리기"}</button>
+      {has && <button type="button" onClick={remove} disabled={!!busy} style={{ ...b, color: "var(--negative-text, #F04452)" }}>지우기</button>}
+    </div>);
+}
+
 // ── 실시간 회의 기록 ──
 // 회의 중 휴대폰·PC 마이크로 받아 적고(기기의 음성 인식 — 무료), 1~2분마다 서버(/api/meeting/summarize)가 Claude 로 요약한다.
 // 끝내면 요약·결정 사항·할 일(담당·기한)을 채운 회의록 작성 창을 연다 — 확인하고 저장하면 기존 회의록·노션 흐름 그대로.
@@ -40730,6 +40860,7 @@ function LiveMeeting({ onClose, onFinish }) {
   // 이 기기에 계속 보관 — 앱이 꺼져도 이어서
   useEffect(() => { try { localStorage.setItem(LIVE_KEY, JSON.stringify({ title, segs, notes, sum, startedAt, paused, baseSec: elapsed(), sumLen: sumLenRef.current })); } catch {} }, [title, segs, notes, sum, paused]);
   useEffect(() => { const t = setInterval(() => tick(x => x + 1), 1000); return () => clearInterval(t); }, []);
+  useEffect(() => { document.body.classList.add("fs-open"); return () => document.body.classList.remove("fs-open"); }, []);
   useEffect(() => { fetch("/api/meeting/summarize").then(r => r.json()).then(j => setAiState(s => ({ ...s, on: !!(j && j.configured) }))).catch(() => setAiState(s => ({ ...s, on: false }))); }, []);
   // 화면 꺼짐 막기 (회의 중 휴대폰이 잠들면 받아쓰기가 멈춘다)
   const lockScreen = async () => { try { if (navigator.wakeLock && !lockRef.current) { lockRef.current = await navigator.wakeLock.request("screen"); lockRef.current.addEventListener("release", () => { lockRef.current = null; }); } } catch {} };
@@ -40902,6 +41033,7 @@ function MeetingTab({ meetings = [], setMeetings, setTodos, clients = [], darkMo
   const openNew = () => setEditing(blank());
   // 실시간 회의 기록 — 끝내면 요약으로 작성 창을 채워 연다 (확인하고 저장)
   const [liveOpen, setLiveOpen] = React.useState(false);
+  const [cardsView, setCardsView] = React.useState(null);   // { cardsKey, title } — 카드뉴스 넘겨 보기
   const liveSaved = (() => { try { const j = JSON.parse(localStorage.getItem(LIVE_KEY) || "null"); return j && ((j.segs || []).length || (j.notes || []).length) ? j : null; } catch { return null; } })();
   const fromLive = ({ title, s, transcript, notesTxt, minutes, date }) => {
     setLiveOpen(false);
@@ -41075,6 +41207,7 @@ function MeetingTab({ meetings = [], setMeetings, setTodos, clients = [], darkMo
             <span style={{ width: 9, height: 9, borderRadius: 5, background: "#fff", animation: liveSaved ? "aiPulse 1.4s ease-in-out infinite" : "none" }} aria-hidden="true"/>{liveSaved ? "진행 중인 회의 기록 이어서" : "실시간 회의 기록"}</button>
           <button className="btn-orange" onClick={openNew} style={{ height: 38, padding: "0 16px", fontSize: 13 }}>+ 회의록 작성</button>
           {liveOpen && <LiveMeeting onClose={() => setLiveOpen(false)} onFinish={fromLive}/>}
+          {cardsView && <MeetingCardsViewer cardsKey={cardsView.cardsKey} title={cardsView.title} onClose={() => setCardsView(null)}/>}
         </div>
       </div>
 
@@ -41111,6 +41244,12 @@ function MeetingTab({ meetings = [], setMeetings, setTodos, clients = [], darkMo
                   {(m.tags || []).map(t => <span key={t} style={{ fontSize: 10, fontWeight: 600, padding: "2px 7px", borderRadius: 6, background: "var(--surface2)", color: "var(--text3)" }}>{t}</span>)}
                   <span style={{ marginLeft: "auto", fontSize: 12, color: "var(--text3)", fontVariantNumeric: "tabular-nums" }}>{m.date}</span>
                 </div>
+                {m.cardsKey && m.cardsCount ? (
+                  <button type="button" onClick={e => { e.stopPropagation(); setCardsView({ cardsKey: m.cardsKey, title: m.title }); }} title="카드뉴스 넘겨 보기"
+                    style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 8, padding: 6, paddingRight: 12, borderRadius: 12, border: "1px solid var(--border)", background: "var(--surface2)", cursor: "pointer", fontFamily: "inherit", textAlign: "left", maxWidth: "100%" }}>
+                    {m.cardThumb ? <img src={m.cardThumb} alt="" style={{ width: 44, height: 57, objectFit: "cover", borderRadius: 7, flexShrink: 0 }}/> : null}
+                    <span style={{ fontSize: 12.5, color: "var(--text1)", fontWeight: 800 }}>카드뉴스 {m.cardsCount}장 <span style={{ color: "var(--text3)", fontWeight: 600 }}>· 넘겨 보기 ›</span></span>
+                  </button>) : null}
                 {m.summary && <div style={{ fontSize: 12, color: "var(--text2)", marginTop: 6, lineHeight: 1.6 }}>{m.summary}</div>}
                 {/* 논의 항목 미리보기 — 건수만 보여주면 매번 열어봐야 해서 앞 3개를 바로 노출 */}
                 {(m.items || []).length > 0 && (
@@ -41275,6 +41414,7 @@ function MeetingTab({ meetings = [], setMeetings, setTodos, clients = [], darkMo
                   <summary style={{ cursor: "pointer", fontWeight: 700 }}>받아쓰기 원문{editing.liveMinutes ? ` · ${editing.liveMinutes}분` : ""} (앱에만 보관 — 노션에는 안 올라가요)</summary>
                   <div style={{ marginTop: 6, maxHeight: 260, overflowY: "auto", whiteSpace: "pre-wrap", lineHeight: 1.6, padding: 10, borderRadius: 10, background: "var(--surface2)" }}>{editing.transcript}</div>
                 </details>) : null}
+              <MeetingCardsField editing={editing} setE={setE} onView={() => setCardsView({ cardsKey: editing.cardsKey, title: editing.title })}/>
               <AttachmentField value={editing.atts || []} onChange={arr => setE({ atts: arr })} />
               <div style={{ fontSize: 11, color: "var(--text3)" }}>· 첨부는 앱에만 보관됩니다 (노션 본문에는 개수만 표기).</div>
             </div>
