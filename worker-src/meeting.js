@@ -96,3 +96,39 @@ export async function handleMeetingApi(request, env, corsHeaders) {
   try { return new Response(JSON.stringify(await meetingSummarize(env, b)), { headers: H }); }
   catch (e) { return new Response(JSON.stringify({ ok: false, error: `요약 실패: ${clip(e && e.message, 200)}` }), { status: 502, headers: H }); }
 }
+
+// ── 회의 카드뉴스 — 회의록에 붙이는 카드 그림(PDF 를 앱이 쪽마다 그림으로 바꿔 올림) ──
+// 그림은 회의록 자료(meetings — 기기마다 내려받는 묶음)와 따로 /frw_meeting_cards/<키> 에 둔다. 볼 때만 내려받는다.
+//   GET    /api/meeting/cards/<키>  → { ok, pages:[dataURL], name, at }
+//   PUT    /api/meeting/cards/<키>  {pages:[dataURL], name}  → { ok, count }
+//   DELETE /api/meeting/cards/<키>
+const CARDS = "/frw_meeting_cards";
+const CARD_MAX_PAGES = 40, CARD_MAX_BYTES = 12 * 1024 * 1024;
+export async function handleMeetingCards(request, env, corsHeaders, key) {
+  const H = { ...corsHeaders, "Content-Type": "application/json" };
+  const bad = (msg, st = 400) => new Response(JSON.stringify({ ok: false, error: msg }), { status: st, headers: H });
+  if (!/^[A-Za-z0-9_-]{4,40}$/.test(String(key || ""))) return bad("카드뉴스 키가 잘못됐습니다");
+  const path = `${CARDS}/${key}`;
+  if (request.method === "GET") {
+    const v = await fbGet(env, path);
+    return new Response(JSON.stringify(v && Array.isArray(v.pages) ? { ok: true, ...v } : { ok: false, error: "카드뉴스가 없어요" }), { headers: H });
+  }
+  if (request.method === "DELETE") {
+    await fetch(fbUrl(env, path), { method: "DELETE" }).catch(() => {});
+    return new Response(JSON.stringify({ ok: true }), { headers: H });
+  }
+  if (request.method !== "PUT" && request.method !== "POST") return bad("지원하지 않는 요청입니다", 405);
+  let b = {}; try { b = await request.json(); } catch { return bad("본문을 읽지 못했습니다"); }
+  const pages = Array.isArray(b.pages) ? b.pages : [];
+  if (!pages.length || pages.length > CARD_MAX_PAGES) return bad(`카드는 1~${CARD_MAX_PAGES}장이어야 해요`);
+  let bytes = 0;
+  for (const p of pages) {
+    if (typeof p !== "string" || !/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(p)) return bad("그림 형식이 아니에요");
+    bytes += p.length;
+  }
+  if (bytes > CARD_MAX_BYTES) return bad("카드뉴스가 너무 커요 (12MB 까지)");
+  const at = kstNow().toISOString().slice(0, 16).replace("T", " ");
+  const r = await fetch(fbUrl(env, path), { method: "PUT", body: JSON.stringify({ pages, name: clip(b.name, 120), at }) });
+  if (!r.ok) return bad(`저장 실패 (${r.status})`, 502);
+  return new Response(JSON.stringify({ ok: true, count: pages.length, at }), { headers: H });
+}
