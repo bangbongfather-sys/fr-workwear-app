@@ -12,15 +12,17 @@ import { PL_WK, plArr, plannerNormalize, plMonday, plAdd, plDow, plMin, plWeekOf
 // 프로토콜: JSON-RPC 2.0 over HTTP POST /mcp.
 //  - 세션/서버주도 스트리밍 없음(stateless). 단일 요청-응답만 처리.
 //  - 클라이언트가 Accept: text/event-stream 요청 시 단일 message 이벤트(SSE)로 응답, 아니면 JSON.
-//  - 기본은 읽기 전용. 유일한 쓰기 도구는 mark_tax_paid(세무 탭 납부일 기록)뿐이며,
+//  - 쓰기 도구(납부일·일정·입고·플래너·단가표·세무·회의록 등)가 있으므로
 //    MCP_TOKEN 이 설정돼 엔드포인트가 잠겨 있을 때를 전제로 한다. 토큰을 해제하면
-//    누구나 납부일을 고칠 수 있으니 반드시 유지할 것.
+//    누구나 회사 자료를 고칠 수 있으니 반드시 유지할 것.
+//  - 단가표·세무·회의록 쓰기(save_price_item·save_tax·save_meeting)는 넣기·고치기만 한다.
+//    지우기는 앱 화면에서 사람이 한다. 장부·입금·미수금(MONEY_SECTIONS)은 이 도구들이 건드리지 않는다.
 //
 // 도구는 worker가 이미 쓰는 FIREBASE_DB_SECRET으로 RTDB를 직접 읽는다.
 
 const FB_HOST = "njsafety-2ee24-default-rtdb.asia-southeast1.firebasedatabase.app";
 const SERVER_NAME = "nj-safety";
-const SERVER_VERSION = "1.3.0";   // 도구가 늘거나 바뀌면 올린다 (claude.ai 커넥터가 새 목록을 받아 가게)
+const SERVER_VERSION = "1.4.0";   // 도구가 늘거나 바뀌면 올린다 (claude.ai 커넥터가 새 목록을 받아 가게)
 const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
 
 const ALLOWED_SECTIONS = [
@@ -346,6 +348,91 @@ const TOOLS = [
     },
     annotations: { readOnlyHint: true },
   },
+  {
+    name: "save_price_item",
+    description:
+      "원단 단가표(kind=material) 또는 공임 단가표(kind=labor)의 품목 1개를 고치거나 새로 넣습니다. 지우기는 하지 않습니다(앱 화면에서). " +
+      "대상 찾기: id → 이름 정확히 일치(띄어쓰기 무시) → 이름 일부 일치가 딱 1개일 때. 여러 개가 걸리면 고치지 않고 후보 목록을 돌려줍니다. " +
+      "넘긴 칸만 바꾸고 바뀐 칸의 이전·이후 값을 돌려줍니다. 새 품목은 add:true 와 name·price 가 필요하며, 같은 token 으로 다시 요청하면 한 번만 들어갑니다. " +
+      "숫자는 \"17,000\"·\"17000원\" 도 받습니다. 안전재고·현재고는 \"\"(빈 문자열)로 비울 수 있고 단가는 비울 수 없습니다. 안전재고·현재고는 원단 단가표에만 있습니다.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        kind: { type: "string", enum: ["material", "labor"], description: "material=원단 단가표, labor=공임 단가표" },
+        id: { type: ["string", "number"], description: "품목 id (get_business_section 의 materials / laborItems 에서 확인)" },
+        name: { type: "string", description: "품목 이름. id 가 없으면 이 이름으로 찾고, add:true 면 새 품목 이름" },
+        add: { type: "boolean", description: "true 면 새 품목으로 넣습니다 (같은 이름이 이미 있으면 넣지 않음)" },
+        newName: { type: "string", description: "이름을 바꿀 때 새 이름" },
+        price: { type: ["string", "number"], description: "단가(원)" },
+        unit: { type: "string", description: "단위 (원단 기본 yard, 공임 기본 벌)" },
+        safeStock: { type: ["string", "number"], description: "안전재고 — 원단만. \"\" 이면 비움" },
+        currentStock: { type: ["string", "number"], description: "현재고 — 원단만. \"\" 이면 비움" },
+        memo: { type: "string", description: "메모" },
+        token: { type: "string", description: "새로 넣을 때 같은 요청이 두 번 반영되지 않게 하는 임의의 문자열" },
+      },
+      required: ["kind"],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+  },
+  {
+    name: "save_tax",
+    description:
+      "세무 탭에 고지 건을 새로 넣거나(id 없이) 고칩니다(id 지정). 지우기는 하지 않습니다(앱 화면에서). 납부일은 바꾸지 않습니다 — 납부 기록은 mark_tax_paid 로 하세요. " +
+      "새 건은 biz(사업체)·taxType(세목)·amount(금액)·dueDate(납부기한)가 필요합니다. 사업체·세목·귀속(period)·기한이 모두 같은 건이 이미 있으면 새로 넣지 않고 그 건을 알려 줍니다. " +
+      "세목은 부가가치세·원천세·법인세·종합소득세·지방소득세·4대보험·기타 중 하나입니다. 넘긴 칸만 바꾸고 바뀐 칸의 이전·이후 값을 돌려줍니다. 같은 token 으로 다시 요청하면 한 번만 들어갑니다.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: ["string", "number"], description: "고칠 건의 id (get_business_section(section:\"taxes\") 에서 확인). 없으면 새로 넣습니다" },
+        biz: { type: "string", description: "사업체 — 나정엔터프라이즈 · 주식회사 엔제이세이프티 · 엔제이" },
+        taxType: { type: "string", enum: ["부가가치세", "원천세", "법인세", "종합소득세", "지방소득세", "4대보험", "기타"], description: "세목" },
+        period: { type: "string", description: "귀속 (예: 2026년 2기 확정, 2026-11)" },
+        amount: { type: ["string", "number"], description: "금액(원). \"1,234,000\" 도 받습니다" },
+        dueDate: { type: "string", description: "납부기한 YYYY-MM-DD" },
+        memo: { type: "string", description: "메모" },
+        token: { type: "string", description: "새로 넣을 때 같은 요청이 두 번 반영되지 않게 하는 임의의 문자열" },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+  },
+  {
+    name: "save_meeting",
+    description:
+      "회의 탭에 회의록을 새로 저장하거나(id 없이) 고칩니다(id 지정). 지우기는 하지 않습니다(앱 화면에서). " +
+      "새 회의록은 title 이 필요하고, date 를 안 주면 오늘(한국 시간), meetingType 을 안 주면 「프로젝트 회의」입니다. " +
+      "items(논의 내용)·actions(할 일)·attendees·tags 는 넘기면 목록 전체를 그 값으로 바꿉니다. 할 일의 due 는 YYYY-MM-DD 여야 합니다. " +
+      "노션에는 올리지 않습니다(앱의 「노션에 올리기」로 올릴 수 있음). 넘긴 칸만 바꾸고 바뀐 칸의 이전·이후 값을 돌려줍니다. 같은 token 으로 다시 요청하면 한 번만 들어갑니다.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: ["string", "number"], description: "고칠 회의록 id (get_business_section(section:\"meetings\") 에서 확인). 없으면 새로 저장" },
+        title: { type: "string", description: "회의 제목" },
+        date: { type: "string", description: "회의 날짜 YYYY-MM-DD" },
+        meetingType: { type: "string", enum: ["긴급회의", "프로젝트 회의", "브레인스토밍", "전략회의"], description: "회의 종류" },
+        attendees: { type: "array", items: { type: "string" }, description: "참석자" },
+        tags: { type: "array", items: { type: "string" }, description: "태그" },
+        summary: { type: "string", description: "한 줄 요약" },
+        items: { type: "array", items: { type: "string" }, description: "논의 내용 (한 줄에 하나, 결정은 「[결정] …」)" },
+        memo: { type: "string", description: "메모" },
+        actions: {
+          type: "array",
+          description: "할 일 목록",
+          items: {
+            type: "object",
+            properties: {
+              text: { type: "string", description: "할 일" },
+              owner: { type: "string", description: "담당" },
+              due: { type: "string", description: "기한 YYYY-MM-DD (없으면 빈 문자열)" },
+              done: { type: "boolean", description: "끝났는지" },
+            },
+            required: ["text"],
+          },
+        },
+        token: { type: "string", description: "새로 저장할 때 같은 요청이 두 번 반영되지 않게 하는 임의의 문자열" },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+  },
 ];
 
 /* ───────── 외부 정보 (AI 직원용) ───────── */
@@ -599,7 +686,7 @@ async function toolGetSection(args, env) {
   // 배포 확인용 마커 — 어떤 커밋이 라이브인지 원격에서 검증 (Claude가 배포 상태 점검에 사용)
   if (section === "_version") {
     // 배포 확인용 — 앱(index.html)만 바뀐 커밋은 자동 배포가 안 걸리는 경우가 있어, 앱을 고칠 때 이 값을 같이 올려 배포를 확실히 한다
-    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-14-meeting-record3", note: "받아쓰기 낱말 안내를 문장으로(쉼표 줄이기), 진단에 안내 있음·없음 비교" }) }] };
+    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-14-write-tools1", note: "MCP 쓰기 도구 3종 추가 — 원단·공임 단가표, 세무, 회의록" }) }] };
   }
   // 회의 녹음 받아쓰기·요약이 서버에서 실제로 도는지 진단 (Workers AI 를 몇 번 부른다)
   if (section === "_meeting:selftest") return textContent(await meetingSelfTest(env));
@@ -2410,6 +2497,346 @@ async function toolMarkTaxPaid(args, env) {
   });
 }
 
+// ── 단가표·세무·회의록 쓰기 (save_price_item · save_tax · save_meeting) ──
+// 넣기·고치기만 한다(지우기는 앱 화면에서 사람이). 넘긴 칸만 바꾸고, 바뀐 칸의 이전·이후 값을 돌려준다.
+// 모두 safeSectionWrite(데이터 PATCH + _sigs → _revs +1 → 다시 읽어 확인)로 쓴다.
+// 장부·입금·미수금(MONEY_SECTIONS)은 여기서 건드리지 않는다.
+const PRICE_KINDS = {
+  material: { section: "materials", label: "원단 단가표", unit: "yard" },
+  labor: { section: "laborItems", label: "공임 단가표", unit: "벌" },
+};
+const MCP_TAX_BIZ = ["나정엔터프라이즈", "주식회사 엔제이세이프티", "엔제이"];   // index.html TAX_BIZ 와 같아야 한다
+const MCP_TAX_TYPES = ["부가가치세", "원천세", "법인세", "종합소득세", "지방소득세", "4대보험", "기타"];   // index.html TAX_TYPES
+const MCP_MEETING_TYPES = ["긴급회의", "프로젝트 회의", "브레인스토밍", "전략회의"];   // index.html MEETING_TYPES
+
+// 섹션(배열 또는 객체)을 [키, 레코드] 목록으로
+function secList(d) {
+  return (Array.isArray(d) ? d.map((r, i) => [String(i), r]) : Object.entries(d || {}))
+    .filter(([k, r]) => r && typeof r === "object" && k !== "gone");
+}
+// 앱의 uid() 처럼 지금 시각 기반 숫자 id — 겹치면 1씩 올린다
+function secNewId(d) {
+  const ids = new Set(secList(d).map(([, r]) => String(r.id)));
+  let id = Date.now();
+  while (ids.has(String(id))) id++;
+  return id;
+}
+// 새 레코드를 넣을 자리: 배열이면 끝 번호, 객체면 새 키
+function secNewKey(d) {
+  return Array.isArray(d) || d == null ? String(Array.isArray(d) ? d.length : 0) : `c${Date.now()}`;
+}
+function secPut(d, key, row) {
+  if (Array.isArray(d) || d == null) { const x = [...(d || [])]; x[Number(key)] = row; return x; }
+  return { ...d, [key]: row };
+}
+// 비교용: 빈 값(undefined·null·""·[])은 모두 같게 본다 (Firebase 가 빈 배열을 지우므로)
+function secCanon(v) {
+  if (v == null || v === "" || (Array.isArray(v) && v.length === 0)) return "";
+  return typeof v === "object" ? JSON.stringify(v) : String(v);
+}
+function secShow(v) {
+  if (v == null || v === "" || (Array.isArray(v) && v.length === 0)) return "(없음)";
+  if (typeof v === "string") return v.length > 400 ? v.slice(0, 400) + "…" : v;
+  if (typeof v === "object") { const s = JSON.stringify(v); return s.length > 400 ? s.slice(0, 400) + "…" : v; }
+  return v;
+}
+function secChanges(rec, set, labels) {
+  const out = [];
+  for (const [k, v] of Object.entries(set)) {
+    if (secCanon(rec[k]) !== secCanon(v)) out.push({ 칸: labels[k] || k, 이전: secShow(rec[k]), 이후: secShow(v) });
+  }
+  return out;
+}
+const secName = (s) => String(s ?? "").replace(/\s+/g, "").toLowerCase();
+// id → 이름 정확히(띄어쓰기 무시) → 이름 일부가 딱 하나일 때. 애매하면 고르지 않고 후보를 돌려준다.
+function findOne(d, { id, name }, label, brief) {
+  const rows = secList(d);
+  if (id !== undefined && id !== null && String(id).trim() !== "") {
+    const want = String(id).trim();
+    const hit = rows.find(([, r]) => String(r.id) === want);
+    return hit ? { key: hit[0], record: hit[1] } : { error: `${label}에 id=${want} 인 품목이 없습니다.` };
+  }
+  const want = secName(name);
+  if (!want) return { error: "고칠 품목의 id 나 name 이 필요합니다." };
+  const pick = (list, how) => {
+    if (list.length === 1) return { key: list[0][0], record: list[0][1] };
+    return { error: `${label}에서 「${name}」(${how})에 걸리는 품목이 ${list.length}개라 고르지 않았습니다. 아래 후보의 id 나 정확한 이름으로 다시 요청하세요.`, 후보: list.slice(0, 30).map(([, r]) => brief(r)) };
+  };
+  const exact = rows.filter(([, r]) => secName(r.name) === want);
+  if (exact.length) return pick(exact, "이름 일치");
+  const part = rows.filter(([, r]) => secName(r.name).includes(want));
+  if (part.length) return pick(part, "이름 일부");
+  return { error: `${label}에 「${name}」 품목이 없습니다. 새로 넣으려면 add:true 로 요청하세요.` };
+}
+// "17,000" · "17000원" · 17000 → 17000. 숫자가 아니면 NaN
+function parseNum(v) {
+  if (typeof v === "number") return Number.isFinite(v) ? v : NaN;
+  const s = String(v ?? "").replace(/[,\s]/g, "").replace(/원$/, "");
+  return /^-?\d+(\.\d+)?$/.test(s) ? Number(s) : NaN;
+}
+function secToken(a) { return a.token != null && String(a.token).trim() !== "" ? String(a.token).trim().slice(0, 64) : ""; }
+function secErr(e) { return e.후보 ? errContent(`${e.error}\n후보: ${JSON.stringify(e.후보)}`) : errContent(e.error); }
+
+const PRICE_LABELS = { name: "이름", price: "단가", unit: "단위", safeStock: "안전재고", currentStock: "현재고", memo: "메모" };
+function priceBrief(r, isMat) {
+  const o = { id: r.id, 이름: r.name, 단가: r.price, 단위: r.unit };
+  if (isMat) { o.안전재고 = r.safeStock ?? ""; o.현재고 = r.currentStock ?? ""; }
+  if (r.memo) o.메모 = r.memo;
+  return o;
+}
+
+async function toolSavePriceItem(a, env) {
+  const cfg = PRICE_KINDS[a.kind];
+  if (!cfg) return errContent('kind 는 "material"(원단 단가표) 또는 "labor"(공임 단가표)여야 합니다.');
+  const isMat = a.kind === "material";
+  if (!isMat && (a.safeStock !== undefined || a.currentStock !== undefined)) {
+    return errContent("안전재고·현재고는 원단 단가표에만 있는 칸입니다. 공임 단가표에는 넣을 수 없습니다.");
+  }
+  // 넘긴 칸을 먼저 모두 검사한다 — 하나라도 틀리면 아무것도 쓰지 않는다
+  const set = {};
+  if (a.newName !== undefined) {
+    const n = String(a.newName ?? "").trim();
+    if (!n) return errContent("newName(새 이름)이 비었습니다.");
+    set.name = n.slice(0, 100);
+  }
+  if (a.price !== undefined) {
+    if (a.price === null || String(a.price).trim() === "") return errContent("단가는 비울 수 없습니다.");
+    const n = parseNum(a.price);
+    if (!(n > 0)) return errContent(`단가가 잘못됐습니다: "${a.price}". 0보다 큰 숫자여야 합니다.`);
+    set.price = n;
+  }
+  if (a.unit !== undefined) {
+    const u = String(a.unit ?? "").trim();
+    if (!u) return errContent("단위(unit)가 비었습니다.");
+    set.unit = u.slice(0, 20);
+  }
+  for (const f of ["safeStock", "currentStock"]) {
+    if (a[f] === undefined) continue;
+    if (a[f] === null || String(a[f]).trim() === "") { set[f] = ""; continue; }
+    const n = parseNum(a[f]);
+    if (!(n >= 0)) return errContent(`${PRICE_LABELS[f]}가 잘못됐습니다: "${a[f]}". 0 이상의 숫자 또는 빈 문자열이어야 합니다.`);
+    set[f] = n;
+  }
+  if (a.memo !== undefined) set.memo = String(a.memo ?? "").slice(0, 1000);
+  const token = secToken(a);
+  const brief = (r) => priceBrief(r, isMat);
+
+  if (a.add === true) {
+    const name = String(a.name ?? "").trim().slice(0, 100);
+    if (!name) return errContent("새 품목에는 name(이름)이 필요합니다.");
+    if (set.name) return errContent("새 품목의 이름은 name 으로만 주세요 (newName 은 고칠 때 씁니다).");
+    if (set.price === undefined) return errContent("새 품목에는 단가(price)가 필요합니다.");
+    const tok = token || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const plan = await safeSectionWrite(cfg.section, (d) => {
+      const mine = secList(d).find(([, r]) => r.campusToken === tok);
+      if (mine) return { done: true, result: { 결과: "이미 반영됨 (같은 token 의 요청)", 단가표: cfg.label, 품목: brief(mine[1]) } };
+      const same = secList(d).find(([, r]) => secName(r.name) === secName(name));
+      if (same) return errContent(`${cfg.label}에 「${same[1].name}」(id=${same[1].id})이(가) 이미 있어 새로 넣지 않았습니다. 고치려면 add 없이 id 로 요청하세요.`);
+      const key = secNewKey(d);
+      // 앱의 addMaterial / addLabor 와 같은 모양
+      const row = isMat
+        ? { id: secNewId(d), name, price: set.price, unit: set.unit || cfg.unit, safeStock: set.safeStock ?? "", currentStock: set.currentStock ?? "", memo: set.memo || "", sheet: "", campusToken: tok }
+        : { id: secNewId(d), name, price: set.price, unit: set.unit || cfg.unit, memo: set.memo || "", sheet: "", campusToken: tok };
+      return {
+        patch: { [key]: row }, apply: (dd) => secPut(dd, key, row),
+        check: (dd) => secList(dd).some(([, r]) => r.campusToken === tok),
+        result: { 결과: "새 품목 추가", 단가표: cfg.label, 품목: brief(row) },
+      };
+    }, env);
+    return plan.isError ? plan : textContent(plan.result);
+  }
+
+  if (!Object.keys(set).length) return errContent("바꿀 칸이 없습니다. price·unit·memo·newName" + (isMat ? "·safeStock·currentStock" : "") + " 중 하나 이상을 주세요.");
+  const plan = await safeSectionWrite(cfg.section, (d) => {
+    const f = findOne(d, a, cfg.label, brief);
+    if (f.error) return secErr(f);
+    if (set.name) {
+      const clash = secList(d).find(([k, r]) => k !== f.key && secName(r.name) === secName(set.name));
+      if (clash) return errContent(`${cfg.label}에 「${clash[1].name}」(id=${clash[1].id})이(가) 이미 있어 그 이름으로 바꾸지 않았습니다.`);
+    }
+    const changes = secChanges(f.record, set, PRICE_LABELS);
+    if (!changes.length) return { done: true, result: { 결과: "변경 없음", 사유: "넘긴 값이 지금 값과 같습니다.", 단가표: cfg.label, 품목: brief(f.record) } };
+    const row = { ...f.record, ...set };
+    const want = String(f.record.id);
+    return {
+      patch: { [f.key]: row }, apply: (dd) => secPut(dd, f.key, row),
+      check: (dd) => { const g = secList(dd).find(([, r]) => String(r.id) === want); return !!g && Object.keys(set).every((k) => secCanon(g[1][k]) === secCanon(set[k])); },
+      result: { 결과: "수정", 단가표: cfg.label, 품목: brief(row), 바뀐_칸: changes },
+    };
+  }, env);
+  return plan.isError ? plan : textContent(plan.result);
+}
+
+const TAX_LABELS = { biz: "사업체", taxType: "세목", period: "귀속", amount: "금액", dueDate: "납부기한", memo: "메모" };
+function taxBrief(r) {
+  return { id: r.id, 사업체: r.biz, 세목: r.taxType, 귀속: r.period || "", 금액: r.amount, 납부기한: r.dueDate, 납부일: r.paidDate || "(미납)", ...(r.memo ? { 메모: r.memo } : {}) };
+}
+const taxDupKey = (r) => [r.biz, r.taxType, r.period, r.dueDate].map((x) => String(x ?? "").trim()).join("|");
+
+async function toolSaveTax(a, env) {
+  if (a.paidDate !== undefined) return errContent("납부일은 이 도구로 바꾸지 않습니다. 납부 기록은 mark_tax_paid 를 쓰세요.");
+  const set = {};
+  if (a.biz !== undefined) {
+    const b = String(a.biz ?? "").trim();
+    if (!b) return errContent("사업체(biz)가 비었습니다.");
+    set.biz = b.slice(0, 60);
+  }
+  if (a.taxType !== undefined) {
+    const t = String(a.taxType ?? "").trim();
+    if (!MCP_TAX_TYPES.includes(t)) return errContent(`세목이 잘못됐습니다: "${t}". ${MCP_TAX_TYPES.join("·")} 중 하나여야 합니다.`);
+    set.taxType = t;
+  }
+  if (a.period !== undefined) set.period = String(a.period ?? "").trim().slice(0, 60);
+  if (a.amount !== undefined) {
+    const n = parseNum(a.amount);
+    if (!Number.isFinite(n) || n === 0) return errContent(`금액이 잘못됐습니다: "${a.amount}". 0이 아닌 숫자여야 합니다.`);
+    set.amount = n;
+  }
+  if (a.dueDate !== undefined) {
+    const v = String(a.dueDate ?? "").trim();
+    if (!isRealDate(v)) return errContent(`납부기한(dueDate)이 잘못됐습니다: "${v}". 실제로 있는 YYYY-MM-DD 날짜여야 합니다.`);
+    set.dueDate = v;
+  }
+  if (a.memo !== undefined) set.memo = String(a.memo ?? "").slice(0, 2000);
+  const notes = [];
+  if (set.biz && !MCP_TAX_BIZ.includes(set.biz)) {
+    notes.push(`참고: 「${set.biz}」은(는) 앱의 사업체 목록(${MCP_TAX_BIZ.join(" · ")})에 없는 이름입니다. 그대로 저장했지만 앱의 사업체별 보기에서는 따로 묶이지 않을 수 있습니다.`);
+  }
+  const token = secToken(a);
+  const isNew = a.id === undefined || a.id === null || String(a.id).trim() === "";
+
+  if (isNew) {
+    for (const [f, lab] of [["biz", "사업체(biz)"], ["taxType", "세목(taxType)"], ["amount", "금액(amount)"], ["dueDate", "납부기한(dueDate)"]]) {
+      if (set[f] === undefined) return errContent(`새 세무 건에는 ${lab}이(가) 필요합니다.`);
+    }
+    const tok = token || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const plan = await safeSectionWrite("taxes", (d) => {
+      const mine = secList(d).find(([, r]) => r.campusToken === tok);
+      if (mine) return { done: true, result: { 결과: "이미 반영됨 (같은 token 의 요청)", 건: taxBrief(mine[1]) } };
+      // 앱의 세무 건과 같은 모양 (납부일은 비워 둔다)
+      const row = { id: secNewId(d), biz: set.biz, taxType: set.taxType, period: set.period || "", amount: set.amount, dueDate: set.dueDate,
+        paidDate: "", memo: set.memo || "", atts: [], createdAt: Date.now(), campusToken: tok };
+      const dup = secList(d).find(([, r]) => taxDupKey(r) === taxDupKey(row));
+      if (dup) return { done: true, result: { 결과: "이미 있는 건이라 넣지 않음", 사유: "사업체·세목·귀속·납부기한이 모두 같은 건이 이미 있습니다.", 건: taxBrief(dup[1]) } };
+      const key = secNewKey(d);
+      return {
+        patch: { [key]: row }, apply: (dd) => secPut(dd, key, row),
+        check: (dd) => secList(dd).some(([, r]) => r.campusToken === tok),
+        result: { 결과: "새 세무 건 추가", 건: taxBrief(row), ...(notes.length ? { 참고: notes } : {}) },
+      };
+    }, env);
+    return plan.isError ? plan : textContent(plan.result);
+  }
+
+  if (!Object.keys(set).length) return errContent("바꿀 칸이 없습니다. biz·taxType·period·amount·dueDate·memo 중 하나 이상을 주세요.");
+  const want = String(a.id).trim();
+  const plan = await safeSectionWrite("taxes", (d) => {
+    const hit = secList(d).find(([, r]) => String(r.id) === want);
+    if (!hit) return errContent(`세무 탭에 id=${want} 인 건이 없습니다. get_business_section(section:"taxes")로 id 를 확인하세요.`);
+    const [key, rec] = hit;
+    const changes = secChanges(rec, set, TAX_LABELS);
+    if (!changes.length) return { done: true, result: { 결과: "변경 없음", 사유: "넘긴 값이 지금 값과 같습니다.", 건: taxBrief(rec) } };
+    const row = { ...rec, ...set };
+    const twin = secList(d).find(([k, r]) => k !== key && taxDupKey(r) === taxDupKey(row));
+    const n2 = twin ? [...notes, `참고: 고친 뒤 사업체·세목·귀속·납부기한이 id=${twin[1].id} 건과 같아졌습니다. 중복이면 앱에서 한 건을 지워 주세요.`] : notes;
+    return {
+      patch: { [key]: row }, apply: (dd) => secPut(dd, key, row),
+      check: (dd) => { const g = secList(dd).find(([, r]) => String(r.id) === want); return !!g && Object.keys(set).every((k) => secCanon(g[1][k]) === secCanon(set[k])); },
+      result: { 결과: "수정", 건: taxBrief(row), 바뀐_칸: changes, ...(n2.length ? { 참고: n2 } : {}) },
+    };
+  }, env);
+  return plan.isError ? plan : textContent(plan.result);
+}
+
+const MEETING_LABELS = { title: "제목", date: "날짜", meetingType: "회의 종류", attendees: "참석자", tags: "태그", summary: "요약", items: "논의 내용", memo: "메모", actions: "할 일" };
+function meetingBrief(r) {
+  return { id: r.id, 제목: r.title, 날짜: r.date, 종류: r.meetingType, 논의: (r.items || []).length, 할일: (r.actions || []).length, 노션: r.notionPageId ? "연결됨" : "안 올림" };
+}
+
+async function toolSaveMeeting(a, env) {
+  const set = {};
+  if (a.title !== undefined) {
+    const t = String(a.title ?? "").trim();
+    if (!t) return errContent("회의 제목(title)이 비었습니다.");
+    set.title = t.slice(0, 200);
+  }
+  if (a.date !== undefined) {
+    const v = String(a.date ?? "").trim();
+    if (!isRealDate(v)) return errContent(`회의 날짜(date)가 잘못됐습니다: "${v}". 실제로 있는 YYYY-MM-DD 날짜여야 합니다.`);
+    set.date = v;
+  }
+  if (a.meetingType !== undefined) {
+    const t = String(a.meetingType ?? "").trim();
+    if (!MCP_MEETING_TYPES.includes(t)) return errContent(`회의 종류가 잘못됐습니다: "${t}". ${MCP_MEETING_TYPES.join("·")} 중 하나여야 합니다.`);
+    set.meetingType = t;
+  }
+  for (const [f, max, len] of [["attendees", 50, 60], ["tags", 30, 40], ["items", 300, 2000]]) {
+    if (a[f] === undefined) continue;
+    if (!Array.isArray(a[f])) return errContent(`${MEETING_LABELS[f]}(${f})는 글자 목록이어야 합니다.`);
+    set[f] = a[f].map((x) => String(x ?? "").trim().slice(0, len)).filter(Boolean).slice(0, max);
+  }
+  if (a.summary !== undefined) set.summary = String(a.summary ?? "").slice(0, 2000);
+  if (a.memo !== undefined) set.memo = String(a.memo ?? "").slice(0, 20000);
+  if (a.actions !== undefined) {
+    if (!Array.isArray(a.actions)) return errContent("할 일(actions)은 목록이어야 합니다.");
+    const acts = [];
+    for (const x of a.actions.slice(0, 100)) {
+      const text = String((x && x.text) ?? "").trim();
+      if (!text) continue;   // 앱도 내용 없는 할 일은 버린다
+      const due = String((x && x.due) ?? "").trim();
+      if (due && !isRealDate(due)) return errContent(`할 일 「${text.slice(0, 40)}」의 기한(due)이 날짜가 아닙니다: "${due}". YYYY-MM-DD 또는 빈 문자열이어야 합니다.`);
+      acts.push({ text: text.slice(0, 500), owner: String((x && x.owner) ?? "").trim().slice(0, 40), due, done: !!(x && x.done) });
+    }
+    set.actions = acts;
+  }
+  const token = secToken(a);
+  const isNew = a.id === undefined || a.id === null || String(a.id).trim() === "";
+
+  if (isNew) {
+    if (!set.title) return errContent("새 회의록에는 제목(title)이 필요합니다.");
+    const tok = token || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const plan = await safeSectionWrite("meetings", (d) => {
+      const mine = secList(d).find(([, r]) => r.campusToken === tok);
+      if (mine) return { done: true, result: { 결과: "이미 반영됨 (같은 token 의 요청)", 회의록: meetingBrief(mine[1]) } };
+      const now = Date.now();
+      // 앱의 blank() + saveRec 와 같은 모양. 노션에는 아직 안 올린 상태로 저장한다
+      const row = {
+        id: secNewId(d), title: set.title, date: set.date || kstToday(), meetingType: set.meetingType || "프로젝트 회의",
+        tags: set.tags || [], attendees: set.attendees || [], summary: set.summary || "", items: set.items || [],
+        memo: set.memo || "", actions: set.actions || [], atts: [], notionPageId: "", notionUrl: "",
+        createdAt: now, updatedAt: now, campusToken: tok,
+      };
+      const key = secNewKey(d);
+      return {
+        patch: { [key]: row }, apply: (dd) => secPut(dd, key, row),
+        check: (dd) => secList(dd).some(([, r]) => r.campusToken === tok),
+        result: { 결과: "새 회의록 저장", 회의록: meetingBrief(row), 안내: "노션에는 올리지 않았습니다. 필요하면 앱 회의 탭의 「노션에 올리기」로 올리세요." },
+      };
+    }, env);
+    return plan.isError ? plan : textContent(plan.result);
+  }
+
+  if (!Object.keys(set).length) return errContent("바꿀 칸이 없습니다. title·date·meetingType·attendees·tags·summary·items·memo·actions 중 하나 이상을 주세요.");
+  const want = String(a.id).trim();
+  const plan = await safeSectionWrite("meetings", (d) => {
+    const hit = secList(d).find(([, r]) => String(r.id) === want);
+    if (!hit) return errContent(`회의 탭에 id=${want} 인 회의록이 없습니다. get_business_section(section:"meetings")로 id 를 확인하세요.`);
+    const [key, rec] = hit;
+    const changes = secChanges(rec, set, MEETING_LABELS);
+    if (!changes.length) return { done: true, result: { 결과: "변경 없음", 사유: "넘긴 값이 지금 값과 같습니다.", 회의록: meetingBrief(rec) } };
+    const row = { ...rec, ...set, updatedAt: Date.now() };
+    return {
+      patch: { [key]: row }, apply: (dd) => secPut(dd, key, row),
+      check: (dd) => { const g = secList(dd).find(([, r]) => String(r.id) === want); return !!g && Object.keys(set).every((k) => secCanon(g[1][k]) === secCanon(set[k])); },
+      result: {
+        결과: "수정", 회의록: meetingBrief(row), 바뀐_칸: changes,
+        ...(rec.notionPageId ? { 안내: "노션 페이지에는 아직 반영되지 않았습니다. 앱에서 이 회의록을 ✎ 수정 → 저장하면 노션도 맞춰집니다." } : {}),
+      },
+    };
+  }, env);
+  return plan.isError ? plan : textContent(plan.result);
+}
+
 export async function callTool(params, env) {
   const name = params?.name;
   const args = params?.arguments || {};
@@ -2436,6 +2863,9 @@ export async function callTool(params, env) {
     if (name === "delete_todo") return await toolDeleteTodo({ id: String(args.id || "").replace(/^todo:/, "") }, env);
     if (name === "list_backups") return await toolListBackups(args, env);
     if (name === "get_backup_section") return await toolGetBackupSection(args, env);
+    if (name === "save_price_item") return await toolSavePriceItem(args, env);
+    if (name === "save_tax") return await toolSaveTax(args, env);
+    if (name === "save_meeting") return await toolSaveMeeting(args, env);
     return errContent(`알 수 없는 도구: ${name}`);
   } catch (e) {
     return errContent(`도구 실행 오류: ${e?.message || String(e)}`);
