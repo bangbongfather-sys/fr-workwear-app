@@ -1,3 +1,4 @@
+import { meetingSelfTest } from "./meeting.js";
 import { ecountConfigured, ecountStockItems, ecountProbe, buildStockItems, ecountRows } from "./ecount.js";
 import { salesSummary, salesImport, salesCadence } from "./sales.js";
 import { notionTodoCreate, notionTodoPatch, notionTodoArchive, notionTodoConfigured } from "./notiontodo.js";
@@ -598,8 +599,10 @@ async function toolGetSection(args, env) {
   // 배포 확인용 마커 — 어떤 커밋이 라이브인지 원격에서 검증 (Claude가 배포 상태 점검에 사용)
   if (section === "_version") {
     // 배포 확인용 — 앱(index.html)만 바뀐 커밋은 자동 배포가 안 걸리는 경우가 있어, 앱을 고칠 때 이 값을 같이 올려 배포를 확실히 한다
-    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-11-meeting-deck", note: "회의록을 누르면 기록 내용으로 카드뉴스를 바로 만들어 한 장씩 넘겨 보기 — 수정은 카드 화면의 ✎ 수정" }) }] };
+    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-14-meeting-stt-server", note: "회의 녹음 받아쓰기(Workers AI 위스퍼)·요약(Claude 없으면 Workers AI) 서버 준비 — 진단: _meeting:selftest" }) }] };
   }
+  // 회의 녹음 받아쓰기·요약이 서버에서 실제로 도는지 진단 (Workers AI 를 몇 번 부른다)
+  if (section === "_meeting:selftest") return textContent(await meetingSelfTest(env));
   // 커넥터가 새 도구 목록을 늦게 받는 경우를 대비한 우회 경로 (get_campus_snapshot 과 동일)
   if (section === "_campus") return textContent(await buildCampusSnapshot(env));
   // AI 직원용 작은 조회 (큰 섹션은 60KB에서 잘리므로 서버에서 필요한 만큼만 줄여 준다)
