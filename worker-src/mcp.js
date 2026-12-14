@@ -599,7 +599,7 @@ async function toolGetSection(args, env) {
   // 배포 확인용 마커 — 어떤 커밋이 라이브인지 원격에서 검증 (Claude가 배포 상태 점검에 사용)
   if (section === "_version") {
     // 배포 확인용 — 앱(index.html)만 바뀐 커밋은 자동 배포가 안 걸리는 경우가 있어, 앱을 고칠 때 이 값을 같이 올려 배포를 확실히 한다
-    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-14-meeting-record2", note: "회의 녹음 진단용 한국어 시험 음성 위치 수정(stt-test/)" }) }] };
+    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-14-meeting-record3", note: "받아쓰기 낱말 안내를 문장으로(쉼표 줄이기), 진단에 안내 있음·없음 비교" }) }] };
   }
   // 회의 녹음 받아쓰기·요약이 서버에서 실제로 도는지 진단 (Workers AI 를 몇 번 부른다)
   if (section === "_meeting:selftest") return textContent(await meetingSelfTest(env));

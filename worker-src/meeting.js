@@ -137,11 +137,11 @@ const STT_MODEL = "@cf/openai/whisper-large-v3-turbo";
 const STT_DAY_LIMIT = 6000;          // 하루 조각 수 안전장치 (20초 조각 기준 약 33시간)
 const STT_MAX_BYTES = 4 * 1024 * 1024;
 // 회사 말 — 위스퍼에게 미리 알려 주면 이 낱말들을 더 잘 알아듣는다
-const STT_VOCAB = "나정엔터프라이즈, NJ SAFETY, 방염 작업복, 아라미드, 메타아라미드, 노멕스, 케블라, 렌징 FR, 모다크릴, 원단, 야드, 단가, 혼용률, 기모, 플리스, 후드티, 점퍼, 조끼, 안감, 겉감, 시보리, PK니트, 한전, KPS, 신기방적, 입찰, 성적서, 텀블, 수축률, 발주, 납품, 거래처, 미수금, 이카운트.";
+const STT_VOCAB = "나정엔터프라이즈(NJ SAFETY) 회의입니다. 방염 작업복의 아라미드와 노멕스 원단 단가, 혼용률, 기모 플리스와 후드티, 한전 입찰과 성적서, 원단 수축률과 텀블 가공, 발주와 납품 일정을 이야기합니다.";   // 쉼표 나열은 위스퍼가 글투를 따라 해 쉼표가 많아지므로 문장으로
 // 위스퍼가 조용한 구간에서 지어내는 흔한 문장(영상 자막 학습 탓)
 const STT_JUNK = [/시청해\s*주셔서\s*감사/, /구독(과|이랑)?\s*좋아요/, /좋아요(와|랑)?\s*구독/, /다음\s*영상에서/, /MBC\s*뉴스/, /자막\s*(제공|by)/i, /^감사합니다[.!]?$/, /^네[.]?$/, /^\(.*\)$/, /^♪+$/, /^[.\s…]+$/];
 const b64 = (buf) => { const u = new Uint8Array(buf); let s = ""; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); };
-export async function meetingTranscribe(env, buf, prompt) {
+export async function meetingTranscribe(env, buf, prompt, opt = {}) {
   if (!env.AI) return { ok: false, code: "no_ai", error: "서버에 받아쓰기(Workers AI)가 연결돼 있지 않아요" };
   if (!buf || buf.byteLength < 2000) return { ok: true, text: "", segments: [] };
   if (buf.byteLength > STT_MAX_BYTES) return { ok: false, error: "녹음 조각이 너무 커요" };
@@ -153,7 +153,7 @@ export async function meetingTranscribe(env, buf, prompt) {
   const t0 = Date.now();
   const o = await env.AI.run(STT_MODEL, {
     audio: b64(buf), task: "transcribe", language: "ko", vad_filter: true,
-    initial_prompt: clip(`${STT_VOCAB} ${clip(prompt, 160)}`, 400),
+    initial_prompt: opt.noVocab ? (clip(prompt, 160) || undefined) : clip(`${STT_VOCAB} ${clip(prompt, 160)}`, 400),
     condition_on_previous_text: false, no_speech_threshold: 0.6, hallucination_silence_threshold: 2,
   });
   const junk = (t) => STT_JUNK.some((re) => re.test(t.trim()));
@@ -192,9 +192,10 @@ export async function meetingSelfTest(env) {
     const say = "다음 주 화요일까지 아라미드 원단 삼백사십 그램 단가를 삼만 구천 원으로 맞춰 주세요. 공급처는 육십 인치 폭이 되는지 확인해 주기로 했습니다.";
     const f = env.ASSETS && await env.ASSETS.fetch(new Request("https://assets.local/stt-test/ko-sample.wav"));
     if (f && f.ok) {
-      const t0 = Date.now();
-      const r = await meetingTranscribe(env, await f.arrayBuffer(), "");
-      out.받아쓰기_한국어 = { 말한것: say, 알아들은것: r.text, 조각: r.segments, ms: Date.now() - t0 };
+      const buf = await f.arrayBuffer(), t0 = Date.now();
+      const r = await meetingTranscribe(env, buf, "");
+      const r2 = await meetingTranscribe(env, buf, "", { noVocab: true });
+      out.받아쓰기_한국어 = { 말한것: say, 알아들은것: r.text, 낱말안내없이: r2.text, ms: Date.now() - t0 };
     } else out.받아쓰기_한국어 = { 건너뜀: `시험 녹음을 못 읽음 ${f ? f.status : ""}` };
   } catch (e) { out.받아쓰기_한국어 = { 건너뜀: clip(e && e.message, 200) }; }
   // 3) 요약
