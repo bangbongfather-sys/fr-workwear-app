@@ -187,10 +187,10 @@ export async function meetingSelfTest(env) {
     const o = await env.AI.run(STT_MODEL, { audio: b64(buf), language: "ko", vad_filter: true });
     out.받아쓰기_WAV = { ok: true, ms: Date.now() - t0, 글: clip(o && o.text, 80) };
   } catch (e) { out.받아쓰기_WAV = { ok: false, 오류: clip(e && e.message, 300) }; }
-  // 2) 한국어 시험 녹음(docs/stt-sample-ko.wav — 기계 음성) → 받아쓰기 (알아듣는지)
+  // 2) 한국어 시험 녹음(stt-test/ko-sample.wav — 기계 음성) → 받아쓰기 (알아듣는지)
   try {
     const say = "다음 주 화요일까지 아라미드 원단 삼백사십 그램 단가를 삼만 구천 원으로 맞춰 주세요. 공급처는 육십 인치 폭이 되는지 확인해 주기로 했습니다.";
-    const f = env.ASSETS && await env.ASSETS.fetch(new Request("https://assets.local/docs/stt-sample-ko.wav"));
+    const f = env.ASSETS && await env.ASSETS.fetch(new Request("https://assets.local/stt-test/ko-sample.wav"));
     if (f && f.ok) {
       const t0 = Date.now();
       const r = await meetingTranscribe(env, await f.arrayBuffer(), "");
