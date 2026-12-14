@@ -1,6 +1,6 @@
 // ── 회의 녹음 → 받아쓰기 → 요약 ──
 //
-// 앱(회의록 화면 「회의 녹음」)이 녹음을 20~40초 조각(16kHz 모노 WAV)으로 잘라 보내면,
+// 앱(회의록 화면 「회의 녹음」)이 녹음을 12~30초 조각(16kHz 모노 WAV)으로 잘라 보내면,
 // 서버가 Cloudflare Workers AI 의 위스퍼(whisper-large-v3-turbo)로 글로 바꿔 돌려준다 — 따로 가입한 서비스 없이 회사 서버 안에서.
 // 요약은 Claude 키(ANTHROPIC_API_KEY, Secret)가 있으면 Claude 로, 없으면 Workers AI 의 언어 모델로 한다.
 //  - 녹음·받아쓰기·요약은 서버에 남기지 않는다(하루 사용 횟수만 센다). 녹음은 글로 바꾸자마자 버린다.
@@ -60,11 +60,12 @@ export function meetingShape(text) {
 }
 
 // Workers AI 언어 모델 — 앞에서부터 차례로 시도(계정에서 안 되는 모델은 건너뛴다). MEETING_CF_MODEL 로 맨 앞을 바꿀 수 있다.
+// 2026-12-14 진단: 이 계정에서 qwen3.8-27b 가 바로 됐고(한국어 요약 양호), deepseek·kimi 는 실패해 뒤로 뺐다.
 const CF_MODELS = [
-  ["@cf/deepseek-ai/deepseek-v4-pro-0813", { reasoning_effort: "none" }],
-  ["@cf/moonshotai/kimi-k2.6", { reasoning_effort: "none" }],
   ["@cf/qwen/qwen3.8-27b", { reasoning_effort: "low" }],
   ["@cf/openai/gpt-oss-120b", { reasoning_effort: "low" }],
+  ["@cf/moonshotai/kimi-k2.6", { reasoning_effort: "none" }],
+  ["@cf/deepseek-ai/deepseek-v4-pro-0813", { reasoning_effort: "none" }],
   ["@cf/meta/llama-3.3-70b-instruct-fp8-fast", {}],
 ];
 const aiText = (o) => {   // 모델마다 다른 결과 모양에서 글만 꺼낸다
@@ -82,14 +83,16 @@ const aiText = (o) => {   // 모델마다 다른 결과 모양에서 글만 꺼�
 export function meetingEngine(env) { return env.ANTHROPIC_API_KEY ? "claude" : env.AI ? "workers-ai" : ""; }
 async function cfChat(env, system, user) {
   const list = env.MEETING_CF_MODEL ? [[env.MEETING_CF_MODEL, {}], ...CF_MODELS.filter((m) => m[0] !== env.MEETING_CF_MODEL)] : CF_MODELS;
-  let last = null;
+  let last = null; const tried = [];
   for (const [model, extra] of list) {
+    const t0 = Date.now();
     try {
       const o = await env.AI.run(model, { messages: [{ role: "system", content: system }, { role: "user", content: user }], max_tokens: 4000, temperature: 0.2, response_format: { type: "json_object" }, ...extra });
       const t = aiText(o);
-      if (t && t.includes("{")) return { text: t, model };
+      if (t && t.includes("{")) return { text: t, model, tried };
       last = new Error(`${model}: 빈 응답`);
     } catch (e) { last = e; }
+    tried.push({ model, ms: Date.now() - t0, 오류: clip(last && last.message, 160) });
   }
   throw last || new Error("요약 모델을 쓰지 못했어요");
 }
@@ -126,12 +129,12 @@ ${transcript || "(없음)"}`;
     return { ok: true, summary: meetingShape(text), ms: Date.now() - t0, engine };
   }
   const r = await cfChat(env, SYSTEM, user);
-  return { ok: true, summary: meetingShape(r.text), ms: Date.now() - t0, engine, model: r.model };
+  return { ok: true, summary: meetingShape(r.text), ms: Date.now() - t0, engine, model: r.model, tried: r.tried };
 }
 
 // ── 받아쓰기 — 녹음 조각(WAV) → 글 ──
 const STT_MODEL = "@cf/openai/whisper-large-v3-turbo";
-const STT_DAY_LIMIT = 4000;          // 하루 조각 수 안전장치 (30초 조각 기준 약 33시간)
+const STT_DAY_LIMIT = 6000;          // 하루 조각 수 안전장치 (20초 조각 기준 약 33시간)
 const STT_MAX_BYTES = 4 * 1024 * 1024;
 // 회사 말 — 위스퍼에게 미리 알려 주면 이 낱말들을 더 잘 알아듣는다
 const STT_VOCAB = "나정엔터프라이즈, NJ SAFETY, 방염 작업복, 아라미드, 메타아라미드, 노멕스, 케블라, 렌징 FR, 모다크릴, 원단, 야드, 단가, 혼용률, 기모, 플리스, 후드티, 점퍼, 조끼, 안감, 겉감, 시보리, PK니트, 한전, KPS, 신기방적, 입찰, 성적서, 텀블, 수축률, 발주, 납품, 거래처, 미수금, 이카운트.";
@@ -184,20 +187,20 @@ export async function meetingSelfTest(env) {
     const o = await env.AI.run(STT_MODEL, { audio: b64(buf), language: "ko", vad_filter: true });
     out.받아쓰기_WAV = { ok: true, ms: Date.now() - t0, 글: clip(o && o.text, 80) };
   } catch (e) { out.받아쓰기_WAV = { ok: false, 오류: clip(e && e.message, 300) }; }
-  // 2) 한국어 음성 합성 → 받아쓰기 (알아듣는지)
+  // 2) 한국어 시험 녹음(docs/stt-sample-ko.wav — 기계 음성) → 받아쓰기 (알아듣는지)
   try {
-    const say = "다음 주 화요일까지 아라미드 원단 340그램 단가를 삼만 구천 원으로 맞춰 주세요.";
-    const tts = await env.AI.run("@cf/myshell-ai/melotts", { prompt: say, lang: "kr" });
-    const audio = tts && (tts.audio || (typeof tts === "string" ? tts : ""));
-    if (audio) {
-      const o = await env.AI.run(STT_MODEL, { audio, language: "ko", vad_filter: true });
-      out.받아쓰기_한국어 = { 말한것: say, 알아들은것: clip(o && o.text, 200) };
-    } else out.받아쓰기_한국어 = { 건너뜀: "음성 합성 결과 없음" };
+    const say = "다음 주 화요일까지 아라미드 원단 삼백사십 그램 단가를 삼만 구천 원으로 맞춰 주세요. 공급처는 육십 인치 폭이 되는지 확인해 주기로 했습니다.";
+    const f = env.ASSETS && await env.ASSETS.fetch(new Request("https://assets.local/docs/stt-sample-ko.wav"));
+    if (f && f.ok) {
+      const t0 = Date.now();
+      const r = await meetingTranscribe(env, await f.arrayBuffer(), "");
+      out.받아쓰기_한국어 = { 말한것: say, 알아들은것: r.text, 조각: r.segments, ms: Date.now() - t0 };
+    } else out.받아쓰기_한국어 = { 건너뜀: `시험 녹음을 못 읽음 ${f ? f.status : ""}` };
   } catch (e) { out.받아쓰기_한국어 = { 건너뜀: clip(e && e.message, 200) }; }
   // 3) 요약
   try {
     const r = await meetingSummarize(env, { title: "시험", final: true, transcript: "[0:05] 후드티 원단은 340그램으로 낮추고 단가는 39,000원으로 세팅하기로 했습니다.\n[0:40] 공급처에서 다음 주 월요일까지 60인치 폭 가능 여부를 알려 주기로 했어요.\n[1:10] 버프 원단 색상은 아직 못 정했습니다." });
-    out.요약 = r.ok ? { ok: true, 엔진: r.engine, 모델: r.model || "", ms: r.ms, 결과: r.summary } : r;
+    out.요약 = r.ok ? { ok: true, 엔진: r.engine, 모델: r.model || "", 건너뛴모델: r.tried || [], ms: r.ms, 결과: r.summary } : r;
   } catch (e) { out.요약 = { ok: false, 오류: clip(e && e.message, 300) }; }
   return out;
 }
