@@ -121,7 +121,8 @@ async function handleAuthApi(request, env, url) {
   return new Response(JSON.stringify({ error: "Not found" }), { status: 404, headers: corsHeaders });
 }
 
-export default {
+// 실제 처리 — 아래 export default 가 예외를 잡아 감싼다
+const app = {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
@@ -140,7 +141,7 @@ export default {
     // ── 인증 게이트 ──
     // 정적 자산(index.html)과 아래 예외를 뺀 모든 /api/*, /mcp 는 인증 필수.
     //  - /api/auth/*      : 로그인 자체 (여기서 토큰 발급)
-    //  - /api/kakao/login·callback : 카카오 OAuth 브라우저 이동 — 헤더를 못 붙임 (자체 state 검증)
+    //  - /api/kakao/login·callback : 카카오 OAuth 브라우저 이동 — 헤더를 못 붙임 (handleKakaoApi 가 서명 쿠키·서명 state 로 직접 검증)
     //  - /mcp             : Claude 커넥터는 로그인 토큰이 없으므로 별도 키(?key=MCP_SECRET)로 통과
     const path = url.pathname;
     if (path.startsWith("/api/auth/")) {
@@ -350,7 +351,7 @@ export default {
     }
 
     // 은행 문자 → 입금함 (공개, 토큰 검증) / 문자 주소 발급·상태 (로그인)
-    if (url.pathname.startsWith("/api/bank/sms/")) return handleBankSmsPublic(request, env, url);
+    if (url.pathname.startsWith("/api/bank/sms/")) return handleBankSmsPublic(request, env, url, ctx);
     // 말로 묻는 회사 비서 — 단축어(토큰 주소) / 앱 마이크·관리(로그인)
     if (url.pathname.startsWith("/api/voice/ask/")) return handleVoicePublic(request, env, url);
     if (url.pathname.startsWith("/api/voice/")) return handleVoiceApp(request, env, url);
@@ -438,6 +439,18 @@ export default {
 
     console.warn(`[scheduled] 등록되지 않은 cron 스케줄: ${event.cron}`);
   },
+};
+
+export default {
+  // 어느 경로에서 예외가 나도 Cloudflare 오류 화면(1101) 대신 JSON 오류 + CORS 머리글로 답한다 — 앱·단축어·중계 컴퓨터가 「서버 오류」를 제대로 알아듣게
+  async fetch(request, env, ctx) {
+    try { return await app.fetch(request, env, ctx); }
+    catch (e) {
+      console.error("[fetch] 처리 중 예외:", e?.stack || e);
+      return new Response(JSON.stringify({ ok: false, error: `서버 처리 중 오류: ${String(e?.message ?? e).slice(0, 300)}` }), { status: 500, headers: corsHeaders });
+    }
+  },
+  scheduled: (event, env, ctx) => app.scheduled(event, env, ctx),
 };
 
 const corsHeaders = {
@@ -545,6 +558,10 @@ async function handleFirebaseSync(request, env, url) {
       return new Response(JSON.stringify({ error: "Not found", path: url.pathname }), { status: 404, headers: corsHeaders });
     }
     fbPath = `/frw_backup_${m[1]}.json`;
+    // 자동 백업 슬롯(하루·4시간 = 분이 없는 이름)은 한 번만, 서버가 가진 값으로 만든다.
+    // 예전엔 기기마다 자기 로컬 값으로 같은 슬롯을 다시 써서, 오래된 기기 자료가 정상 백업을 덮었다.
+    // (분까지 있는 _HHMM 은 사람이 누른 백업·되돌리기 직전 안전 사본 — 보낸 값을 그대로 쓴다)
+    if (request.method === "PUT" && !/_\d{4}$/.test(m[1])) return syncBackupOnce(env, m[1]);
   }
 
   // 허용 메서드 화이트리스트
@@ -552,6 +569,8 @@ async function handleFirebaseSync(request, env, url) {
   if (!["GET", "PUT", "PATCH"].includes(method)) {
     return new Response(JSON.stringify({ error: `메서드 ${method} 미지원 (GET/PUT/PATCH만 허용)` }), { status: 405, headers: corsHeaders });
   }
+  // 메인 데이터 PATCH 에 판 번호(_revs/<섹션>)가 실려 있으면 조건부로 쓴다 — 두 기기가 같은 판 번호로 서로 덮는 것 방지
+  if (method === "PATCH" && fbPath === "/frw.json") return syncPatchGuarded(request, env);
 
   // Firebase 호출
   const fbUrl = `https://${FB_HOST}${fbPath}?auth=${encodeURIComponent(env.FIREBASE_DB_SECRET)}`;
@@ -570,6 +589,120 @@ async function handleFirebaseSync(request, env, url) {
     });
   } catch (e) {
     return new Response(JSON.stringify({ error: e.message || "Firebase 프록시 오류" }), { status: 502, headers: corsHeaders });
+  }
+}
+
+// ── 판 번호 조건부 저장 ──
+// 앱은 「서버 판 번호 확인 → 저장」 사이에 틈이 있다. 그 틈에 다른 기기가 저장하면 두 기기가 같은 판 번호(N+1)를 쓰고,
+// 먼저 쓴 쪽 변경이 아무 표시 없이 사라졌다. 그래서 서버가 판 번호를 「잡고(_wip_<섹션>)」 → 데이터를 쓰고 → 판 번호를 올린다.
+//  ① _revs 를 ETag 조건부(if-match)로 다시 써서 그 섹션을 잡는다. 잡는 조건: 올리려는 번호 = 서버 번호 + 1 (서버에 번호가 없으면 첫 저장),
+//     그리고 다른 저장이 그 섹션을 잡고 있지 않음. 하나라도 어긋나면 아무것도 쓰지 않고 409 → 앱은 다시 읽고 합친다.
+//  ② 데이터(+지문)를 PATCH.  ③ _revs 를 다시 조건부로 써서 번호를 올리고 잡은 표시를 푼다.
+// 번호는 데이터보다 늦게 올라가므로, 다른 기기가 「새 번호 + 옛 데이터」를 받는 일이 없다(반대로 「옛 번호 + 새 데이터」는 한 번 더 받을 뿐 무해).
+// 옛 앱도 같은 PATCH 를 보내므로 같은 보호를 받는다(거절되면 옛 앱도 다시 읽고 합치는 길로 간다).
+const SYNC_WIP_TTL = 60000;   // 잡은 채 서버가 멈췄을 때 이 시간이 지나면 풀린 것으로 본다
+const syncJson = (obj, status) => new Response(JSON.stringify(obj), { status, headers: corsHeaders });
+async function fbRevsTagged(env) {
+  const res = await fetch(`https://${FB_HOST}/frw/_revs.json?auth=${encodeURIComponent(env.FIREBASE_DB_SECRET)}`, { headers: { "X-Firebase-ETag": "true" } });
+  if (!res.ok) throw new Error(`Firebase ${res.status}`);
+  const v = await res.json();
+  return { etag: res.headers.get("ETag"), revs: v && typeof v === "object" && !Array.isArray(v) ? v : {} };
+}
+async function fbRevsPutIfMatch(env, revs, etag) {
+  const res = await fetch(`https://${FB_HOST}/frw/_revs.json?auth=${encodeURIComponent(env.FIREBASE_DB_SECRET)}`, {
+    method: "PUT", headers: { "Content-Type": "application/json", "if-match": etag || "" }, body: JSON.stringify(revs),
+  });
+  if (res.status === 412) return false;
+  if (!res.ok) throw new Error(`Firebase ${res.status}`);
+  return true;
+}
+const syncWipLive = (w, now) => !!w && typeof w === "object" && Number(w.at) > now - SYNC_WIP_TTL;
+async function syncPatchGuarded(request, env) {
+  const text = await request.text();
+  let body;
+  try { body = JSON.parse(text); } catch { return syncJson({ error: "JSON 이 아닙니다" }, 400); }
+  if (!body || typeof body !== "object" || Array.isArray(body)) return syncJson({ error: "객체만 됩니다" }, 400);
+  const claims = {}, data = {};
+  for (const [k, v] of Object.entries(body)) {
+    const mm = /^_revs\/([A-Za-z][A-Za-z0-9]{0,60})$/.exec(k);
+    if (mm) claims[mm[1]] = v; else data[k] = v;
+  }
+  const secs = Object.keys(claims);
+  const S = env.FIREBASE_DB_SECRET;
+  const patch = (obj) => fetch(`https://${FB_HOST}/frw.json?auth=${encodeURIComponent(S)}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(obj) });
+  try {
+    if (!secs.length) {   // 판 번호 없는 저장(지문만 심기 등) — 예전처럼 그대로
+      const res = await patch(data);
+      return new Response(await res.text(), { status: res.status, headers: corsHeaders });
+    }
+    for (const s of secs) if (typeof claims[s] !== "number" || !Number.isFinite(claims[s])) return syncJson({ error: `판 번호가 숫자가 아닙니다: ${s}` }, 400);
+    // ① 잡기
+    const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+    let held = false;
+    for (let i = 0; i < 8 && !held; i++) {
+      const now = Date.now();
+      const { etag, revs } = await fbRevsTagged(env);
+      const bad = secs.filter((s) => syncWipLive(revs[`_wip_${s}`], now) || (revs[s] != null && revs[s] !== claims[s] - 1));
+      if (bad.length) {
+        const shown = {}; for (const [k, v] of Object.entries(revs)) if (!k.startsWith("_wip_")) shown[k] = v;
+        return syncJson({ error: "rev_conflict", sections: bad, revs: shown }, 409);
+      }
+      const next = {};
+      for (const [k, v] of Object.entries(revs)) if (!(k.startsWith("_wip_") && !syncWipLive(v, now))) next[k] = v;   // 오래된 잡은 표시는 치운다
+      for (const s of secs) next[`_wip_${s}`] = { id, at: now, to: claims[s] };
+      held = await fbRevsPutIfMatch(env, next, etag);
+    }
+    if (!held) return syncJson({ error: "rev_busy", sections: secs }, 409);
+    // 잡은 표시 풀기 (+ 성공했으면 번호 올리기). 그 사이 MCP 가 번호를 올렸으면 그보다 하나 더 올린다(번호가 뒤로 가지 않게).
+    const release = async (bump) => {
+      for (let i = 0; i < 8; i++) {
+        const { etag, revs } = await fbRevsTagged(env);
+        const next = { ...revs };
+        for (const s of secs) {
+          const w = revs[`_wip_${s}`];
+          if (!w || w.id !== id) continue;   // 이미 남이 가져감(시간 초과) — 손대지 않는다
+          delete next[`_wip_${s}`];
+          if (bump) next[s] = (revs[s] == null || revs[s] === claims[s] - 1) ? claims[s] : Math.max(Number(revs[s]) || 0, claims[s] - 1) + 1;
+        }
+        if (await fbRevsPutIfMatch(env, next, etag)) return true;
+      }
+      return false;
+    };
+    // ② 데이터 쓰기
+    let res;
+    try { res = await patch(data); } catch (e) { await release(false).catch(() => {}); throw e; }
+    const out = await res.text();
+    if (!res.ok) { await release(false).catch(() => {}); return new Response(out, { status: res.status, headers: corsHeaders }); }
+    // ③ 번호 올리기 — 못 올리면 앱이 다시 시도하게 실패로 돌려준다(잡은 표시는 시간이 지나면 풀린다)
+    if (!(await release(true))) return syncJson({ error: "rev_release_failed" }, 503);
+    return new Response(out, { status: res.status, headers: corsHeaders });
+  } catch (e) {
+    return syncJson({ error: e.message || "Firebase 프록시 오류" }, 502);
+  }
+}
+
+// 자동 백업 슬롯 — 이미 있으면 쓰지 않고, 없으면 서버의 지금 값(/frw)을 그대로 복사한다. 앱이 보낸 본문은 쓰지 않는다.
+function syncBackupValid(d) {   // index.html 의 validateBackupData 와 같은 기준
+  if (!d || typeof d !== "object") return false;
+  if (!["materials", "products", "clients", "ledgers", "orders", "yearlyRevenue"].some((k) => d[k] !== undefined && d[k] !== null)) return false;
+  if (d.yearlyRevenue != null && !Array.isArray(d.yearlyRevenue)) return false;
+  return true;
+}
+async function syncBackupOnce(env, slot) {
+  const S = encodeURIComponent(env.FIREBASE_DB_SECRET);
+  try {
+    const ex = await fetch(`https://${FB_HOST}/frw_backup_${slot}.json?shallow=true&auth=${S}`);
+    if (!ex.ok) return syncJson({ error: `Firebase ${ex.status}` }, 502);
+    if ((await ex.json()) != null) return syncJson({ ok: true, skipped: "exists" }, 200);
+    const cur = await fetch(`https://${FB_HOST}/frw.json?auth=${S}`);
+    if (!cur.ok) return syncJson({ error: `Firebase ${cur.status}` }, 502);
+    const text = await cur.text();
+    let d = null; try { d = JSON.parse(text); } catch { /* 아래에서 거른다 */ }
+    if (!syncBackupValid(d)) return syncJson({ ok: false, skipped: "invalid" }, 200);
+    const res = await fetch(`https://${FB_HOST}/frw_backup_${slot}.json?auth=${S}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: text });
+    return syncJson({ ok: res.ok }, res.ok ? 200 : 502);
+  } catch (e) {
+    return syncJson({ error: e.message || "백업 실패" }, 502);
   }
 }
 
@@ -1010,6 +1143,14 @@ async function handleIcsAdminApi(request, env, url) {
 // 구독은 Firebase /frw_push 에 { <id>: {endpoint, keys, label, at} } 로 둔다.
 // id 는 엔드포인트의 해시라 같은 기기가 다시 구독해도 늘어나지 않는다.
 const PUSH_PATH = "/frw_push.json";
+const PUSH_DIR = "/frw_push";
+// 실패를 알려 주는 PUT (fbPut 은 실패해도 조용하다) — 구독 등록·해제가 실제로 됐는지 앱에 정확히 알린다
+async function fbPutStrict(env, path, data) {
+  const r = await fetch(`https://${FB_HOST}${path}?auth=${encodeURIComponent(env.FIREBASE_DB_SECRET)}`, {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
+  });
+  if (!r.ok) throw new Error(`Firebase ${r.status}`);
+}
 
 async function pushSubId(endpoint) {
   const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(endpoint));
@@ -1026,10 +1167,9 @@ async function pushBroadcast(env, title, body, url, badge, tag) {
   for (const id of ids) {
     const r = await sendWebPush(subs[id], payload, env);
     if (r.ok) sent++;
-    else if (r.gone) { gone++; delete subs[id]; }
+    else if (r.gone) { gone++; await fbPutStrict(env, `${PUSH_DIR}/${id}.json`, null).catch(() => {}); } // 만료된 그 기기만 지운다(목록 통째로 다시 쓰지 않음)
     else errors.push(`${(subs[id].label || id)}: ${r.status || ""} ${r.error || ""}`.trim());
   }
-  if (gone) await fbPut(env, PUSH_PATH, subs); // 만료분 정리
   return { sent, gone, total: ids.length, errors };
 }
 
@@ -1064,20 +1204,19 @@ async function handlePushApi(request, env, url) {
     let b; try { b = await request.json(); } catch { return json({ error: "잘못된 요청" }, 400); }
     const sub = b && b.subscription;
     if (!sub || !sub.endpoint || !sub.keys) return json({ error: "구독 정보가 없습니다" }, 400);
-    const subs = (await fbGet(env, PUSH_PATH)) || {};
+    // 이 기기 한 칸만 쓴다 — 예전엔 목록을 읽어 통째로 다시 썼는데, 읽기가 실패하면 {} 에 이 기기만 넣어 다른 기기 구독이 사라졌다
     const id = await pushSubId(sub.endpoint);
-    subs[id] = { endpoint: sub.endpoint, keys: sub.keys, label: (b.label || "").slice(0, 40), at: new Date().toISOString() };
-    await fbPut(env, PUSH_PATH, subs);
-    return json({ ok: true, id, devices: Object.keys(subs).length });
+    await fbPutStrict(env, `${PUSH_DIR}/${id}.json`, { endpoint: sub.endpoint, keys: sub.keys, label: (b.label || "").slice(0, 40), at: new Date().toISOString() });
+    const subs = await fbGet(env, PUSH_PATH);
+    return json({ ok: true, id, devices: subs ? Object.keys(subs).length : 1 });   // 목록을 못 읽어도 적어도 이 기기는 들어갔다
   }
 
   if (url.pathname === "/api/push/unsubscribe" && request.method === "POST") {
     let b; try { b = await request.json(); } catch { return json({ error: "잘못된 요청" }, 400); }
     if (!b || !b.endpoint) return json({ error: "endpoint 가 없습니다" }, 400);
-    const subs = (await fbGet(env, PUSH_PATH)) || {};
-    delete subs[await pushSubId(b.endpoint)];
-    await fbPut(env, PUSH_PATH, subs);
-    return json({ ok: true, devices: Object.keys(subs).length });
+    await fbPutStrict(env, `${PUSH_DIR}/${await pushSubId(b.endpoint)}.json`, null);   // 이 기기 한 칸만 지운다
+    const subs = await fbGet(env, PUSH_PATH);
+    return json({ ok: true, devices: subs ? Object.keys(subs).length : 0 });
   }
 
   if (url.pathname === "/api/push/status") {
@@ -1099,31 +1238,77 @@ async function handlePushApi(request, env, url) {
   return json({ error: "Not found", path: url.pathname }, 404);
 }
 
+// ─── 카카오 연결 보안 ───
+// 앱의 「카카오로 연결」 단추는 /api/kakao/login 으로 브라우저를 그냥 보낸다(window.location — 로그인 헤더를 못 붙인다).
+// 그래서 앱이 로그인 헤더를 붙여 부르는 /api/kakao/status 응답에 짧은 입장권 쿠키(AUTH_SECRET 서명, 30분, HttpOnly)를 심고,
+// /api/kakao/login 은 그 쿠키(또는 로그인 헤더)가 있을 때만 카카오로 보낸다. 카카오에 넘기는 state 도 서명(10분)하고,
+// callback 은 state 와 쿠키가 둘 다 맞을 때만 받은 토큰을 저장한다(예전엔 아무나 자기 카카오 계정을 연결할 수 있었다).
+const KAKAO_COOKIE = "nj_kakao", KAKAO_TICKET_TTL = 30 * 60e3, KAKAO_STATE_TTL = 10 * 60e3;
+async function signTicket(env, purpose, ttl) {
+  if (!env.AUTH_SECRET) throw new Error("AUTH_SECRET 미설정");
+  const payload = b64u(_te.encode(JSON.stringify({ p: purpose, exp: Date.now() + ttl, n: crypto.randomUUID() })));
+  return `${payload}.${await hmacB64u(env.AUTH_SECRET, payload)}`;
+}
+async function checkTicket(env, purpose, tok) {
+  if (!env.AUTH_SECRET || !tok) return false;
+  const i = String(tok).lastIndexOf(".");
+  if (i < 1) return false;
+  const payload = tok.slice(0, i), sig = tok.slice(i + 1), expect = await hmacB64u(env.AUTH_SECRET, payload);
+  if (sig.length !== expect.length) return false;
+  let diff = 0;
+  for (let j = 0; j < sig.length; j++) diff |= sig.charCodeAt(j) ^ expect.charCodeAt(j);
+  if (diff !== 0) return false;
+  try {
+    const t = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(payload.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0))));
+    return t.p === purpose && Number(t.exp) > Date.now();
+  } catch { return false; }
+}
+function cookieOf(request, name) {
+  const m = (request.headers.get("Cookie") || "").match(new RegExp(`(?:^|;\\s*)${name}=([^;]+)`));
+  return m ? decodeURIComponent(m[1]) : "";
+}
+async function kakaoCookie(env) {
+  if (!env.AUTH_SECRET) return `${KAKAO_COOKIE}=; Path=/api/kakao; Max-Age=0; HttpOnly; Secure; SameSite=Lax`;
+  return `${KAKAO_COOKIE}=${await signTicket(env, "kakao-login", KAKAO_TICKET_TTL)}; Path=/api/kakao; Max-Age=${KAKAO_TICKET_TTL / 1000}; HttpOnly; Secure; SameSite=Lax`;
+}
+async function kakaoAllowed(request, env) {
+  const m = (request.headers.get("Authorization") || "").match(/^Bearer\s+(.+)$/);
+  if (m && await verifyAuthToken(env, m[1])) return true;
+  return checkTicket(env, "kakao-login", cookieOf(request, KAKAO_COOKIE));
+}
+
 async function handleKakaoApi(request, env, url) {
   if (!env.KAKAO_REST_KEY) {
     return new Response(JSON.stringify({ error: "KAKAO_REST_KEY 미설정 — wrangler secret put KAKAO_REST_KEY" }), { status: 500, headers: corsHeaders });
   }
   const redirectUri = `${url.origin}/api/kakao/callback`;
+  const back = (r) => Response.redirect(url.origin + `/?kakao=${r}`, 302);
   try {
     if (url.pathname === "/api/kakao/login") {
-      const auth = `https://kauth.kakao.com/oauth/authorize?client_id=${env.KAKAO_REST_KEY}&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=code&scope=talk_message`;
-      return Response.redirect(auth, 302);
+      // 로그인한 사람만 — 앱이 로그인 헤더로 부른 /api/kakao/status 가 심은 쿠키(서명, 30분) 또는 로그인 헤더가 있어야 한다
+      if (!(await kakaoAllowed(request, env))) return back("fail");
+      const state = await signTicket(env, "kakao-state", KAKAO_STATE_TTL);
+      const auth = `https://kauth.kakao.com/oauth/authorize?client_id=${env.KAKAO_REST_KEY}&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=code&scope=talk_message&state=${encodeURIComponent(state)}`;
+      return new Response(null, { status: 302, headers: { Location: auth, "Set-Cookie": await kakaoCookie(env), "Cache-Control": "no-store" } });
     }
     if (url.pathname === "/api/kakao/callback") {
       const code = url.searchParams.get("code");
-      if (!code) return Response.redirect(url.origin + "/?kakao=fail", 302);
+      if (!code) return back("fail");
+      // 우리가 방금 발급한 state(서명·10분)이고, 같은 브라우저에 로그인 쿠키가 있을 때만 받아 저장한다 — 남의 카카오 계정이 끼어들지 못하게
+      if (!(await checkTicket(env, "kakao-state", url.searchParams.get("state"))) || !(await checkTicket(env, "kakao-login", cookieOf(request, KAKAO_COOKIE)))) return back("fail");
       const body = new URLSearchParams({ grant_type: "authorization_code", client_id: env.KAKAO_REST_KEY, redirect_uri: redirectUri, code });
       const r = await fetch("https://kauth.kakao.com/oauth/token", {
         method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body,
       });
       const j = await r.json();
-      if (!j.refresh_token) return Response.redirect(url.origin + "/?kakao=fail", 302);
+      if (!j.refresh_token) return back("fail");
       await fbPut(env, KAKAO_TOKEN_PATH, { refresh_token: j.refresh_token, connected: Date.now() });
-      return Response.redirect(url.origin + "/?kakao=ok", 302);
+      return back("ok");
     }
     if (url.pathname === "/api/kakao/status") {
       const saved = await fbGet(env, KAKAO_TOKEN_PATH);
-      return new Response(JSON.stringify({ connected: !!(saved && saved.refresh_token) }), { headers: corsHeaders });
+      // 앱이 로그인 헤더를 붙여 부른다 — 「카카오로 연결」(브라우저 이동)이 쓸 짧은 입장권 쿠키를 같이 심는다
+      return new Response(JSON.stringify({ connected: !!(saved && saved.refresh_token) }), { headers: { ...corsHeaders, "Set-Cookie": await kakaoCookie(env) } });
     }
     if (url.pathname === "/api/kakao/test" && request.method === "POST") {
       const text = (await buildKakaoBriefing(env)) || "📅 NJ SAFETY 카카오 알림 연결 테스트입니다. 오늘·내일 등록된 일정이 없어 테스트 메시지를 보냈어요.";

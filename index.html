@@ -2527,7 +2527,11 @@ function fbEscapeKeys(v) {
   if (Array.isArray(v)) return v.map(fbEscapeKeys);
   if (v && typeof v === "object") {
     const o = {};
-    for (const k of Object.keys(v)) o[fbEscKey(k)] = fbEscapeKeys(v[k]);
+    for (const k of Object.keys(v)) {
+      // 빈 키는 Firebase 가 거부해 저장 전체가 실패한다 → 그 항목만 버리고 콘솔에 남긴다
+      if (k === "") { try { console.warn("[동기화] 빈 이름 키 항목을 저장에서 뺐습니다", v[k]); } catch {} continue; }
+      o[fbEscKey(k)] = fbEscapeKeys(v[k]);
+    }
     return o;
   }
   return v;
@@ -2557,7 +2561,30 @@ async function cloudSave(data) {
   const safe = {};
   for (const k of Object.keys(data)) safe[k] = (k.startsWith("_revs/") || k.startsWith("_sigs/")) ? data[k] : fbEscapeKeys(data[k]);
   const r = await fetch(FB_URL, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(safe) });
-  if (!r.ok) throw new Error("save failed");
+  // 409 = 서버가 판 번호가 어긋났다고 거절(그 사이 다른 기기가 저장함) → 부르는 쪽이 다시 읽고 합친다
+  if (!r.ok) { const e = new Error("save failed"); e.status = r.status; throw e; }
+}
+// 섹션이 비었을 때의 모양. Firebase 는 빈 목록·빈 객체를 저장하지 않고 키째 지우므로,
+// 서버 _revs 에 번호는 있는데 값이 없으면 「마지막 항목까지 지운 것」이다 → 이 빈 값으로 받아야 옛 목록이 되살아나지 않는다.
+const SECTION_EMPTY_OBJ = new Set(["monthlySales", "ledgers", "clientAR", "purchaseDateMemos", "payables", "dailyNotes", "weeklyGoals", "planner", "payrolls", "hrSettings", "finance"]);
+function emptySectionValue(s) {
+  if (s === "apiKey" || s === "companySeal") return "";
+  if (s === "stock") return { items: [], updatedAt: "", fileName: "" };
+  if (s === "bankDeposits") return { items: [], nameMap: {} };
+  return SECTION_EMPTY_OBJ.has(s) ? {} : [];
+}
+// 서버에서 통째로 받은 값 d 에서 secs 섹션만 골라 낸다 (값이 없고 번호만 있으면 빈 값). _revs 는 그대로 붙인다.
+function cloudPick(d, secs) {
+  if (!d || typeof d !== "object") return d;
+  const revs = d._revs && typeof d._revs === "object" ? d._revs : {};
+  const o = {};
+  if (d._rev !== undefined) o._rev = d._rev;
+  if (d._revs !== undefined) o._revs = d._revs;
+  for (const s of secs) {
+    if (d[s] !== undefined && d[s] !== null) o[s] = d[s];
+    else if (revs[s] != null) o[s] = emptySectionValue(s);
+  }
+  return o;
 }
 
 // 백업 스냅샷: 4시간 슬롯마다 1회(UTC 00/04/08/12/16/20), 별도 노드에 저장.
@@ -3133,6 +3160,11 @@ function fabricInfo(f, materials) {
   if (!(price > 0)) return null;   // 단가가 없으면 원가에 넣을 수 없다
   return { m: null, name: (f.customName || "").trim() || "직접 입력 원단", price, unit: f.unit || "yard", custom: true };
 }
+
+// 요척 줄이 단가표에서 지워진(찾을 수 없는) 원단·공임을 가리키는지.
+// 그런 줄은 원가에 0원으로 조용히 빠지므로, 계산기에서 「단가표에 없는 원단/공임」 경고를 띄우는 데 쓴다.
+const fabricMissing = (f, materials) => !!f && f.matId !== "" && f.matId != null && !(materials || []).some(x => x.id == f.matId);
+const laborMissing = (e, laborItems) => !!e && e.laborId !== "" && e.laborId != null && !(laborItems || []).some(l => l.id == e.laborId);
 
 // 모든 제품의 비용을 계산하는 helper
 function computeProduct(p, materials, laborItems) {
@@ -4694,8 +4726,20 @@ function PriceDB({ materials, setMaterials, laborItems, setLaborItems, stock = {
   };
   const saveMat = () => { if (!editMat) return; setMaterials(ms => ms.map(m => m.id === editMat.id ? { ...editMat, price: parseFloat(editMat.price) || 0 } : m)); setEditMat(null); showToast("저장했습니다"); };
   const saveLab = () => { if (!editLab) return; setLaborItems(ls => ls.map(l => l.id === editLab.id ? { ...editLab, price: parseFloat(editLab.price) || 0 } : l)); setEditLab(null); showToast("저장했습니다"); };
-  const delMat = (m) => { if (!confirm(`「${m.name}」을(를) 삭제할까요?\n이 원단을 쓰는 요척서에서는 원단 선택이 비워집니다.`)) return; setMaterials(ms => ms.filter(x => x.id !== m.id)); setEditMat(null); setSelMatId(null); };
-  const delLab = (l) => { if (!confirm(`「${l.name}」을(를) 삭제할까요?`)) return; setLaborItems(ls => ls.filter(x => x.id !== l.id)); setEditLab(null); setSelLabId(null); };
+  // 지우기 전에 이 원단·공임을 쓰는 제품을 센다 — 보고 있지 않은 요척서까지 모두 (지우면 그 줄은 원가에서 0원으로 빠진다)
+  const refUsers = (field, list, id) => {
+    const out = [];
+    (products || []).forEach(p => {
+      const specs = Array.isArray(p.specs) && p.specs.length ? p.specs : [p];
+      const hit = specs.filter(sp => (sp[list] || []).some(x => x[field] !== "" && x[field] != null && String(x[field]) === String(id)));
+      if (hit.length) out.push(p.name + (specs.length > 1 ? ` (${hit.map(sp => sp.name || "요척서").join(", ")})` : ""));
+    });
+    return out;
+  };
+  const delWarn = (kind, users) => users.length === 0 ? `\n이 ${kind}을 쓰는 제품은 없습니다.`
+    : `\n\n⚠ 이 ${kind}을 쓰는 제품 ${users.length}개:\n${users.slice(0, 12).map(n => "· " + n).join("\n")}${users.length > 12 ? `\n… 외 ${users.length - 12}개` : ""}\n\n지우면 이 제품들 원가에서 이 ${kind} 값이 0원으로 빠집니다.\n(계산기에서 「단가표에 없는 ${kind}」 경고로 보입니다)`;
+  const delMat = (m) => { if (!confirm(`「${m.name}」을(를) 삭제할까요?${delWarn("원단", refUsers("matId", "fabrics", m.id))}`)) return; setMaterials(ms => ms.filter(x => x.id !== m.id)); setEditMat(null); setSelMatId(null); };
+  const delLab = (l) => { if (!confirm(`「${l.name}」을(를) 삭제할까요?${delWarn("공임", refUsers("laborId", "extras", l.id))}`)) return; setLaborItems(ls => ls.filter(x => x.id !== l.id)); setEditLab(null); setSelLabId(null); };
 
   // ── 목록 드래그 정렬 (기존 기능 유지) ──
   const listDragProps = (id, dragRef, dropInfo, setDropInfo, setList) => ({
@@ -8012,6 +8056,10 @@ function SalesDetailView({ onBack, thisYear, months12, monthLabels, monthValues,
   );
 }
 
+// 판매 주문 수량 — 비었을 때만 1. 0은 0, 1.5는 1.5 그대로 (parseInt(q)||1 은 0→1, 1.5→1 로 바꿔 버렸다)
+const ordQty = (q) => { if (q == null || String(q).trim() === "") return 1; const n = parseFloat(q); return isFinite(n) ? n : 1; };
+// CSV 한 칸 — 쉼표·따옴표·줄바꿈이 있어도 칸이 밀리지 않게 큰따옴표로 감싼다 (안의 " 는 "" 로)
+const ordCsvCell = (v) => `"${String(v == null ? "" : v).replace(/"/g, '""')}"`;
 // 판매 현황 전용 상세 페이지
 function OrdersDetailView({ onBack, orders, setOrders, clients, products = [], darkMode }) {
   const [search, setSearch] = useState("");
@@ -8024,13 +8072,13 @@ function OrdersDetailView({ onBack, orders, setOrders, clients, products = [], d
   const [editingId, setEditingId] = useState(null);
   const [draft, setDraft] = useState(null);
   const [addingNew, setAddingNew] = useState(false);
-  const [newDraft, setNewDraft] = useState({ date: new Date().toISOString().slice(0,10), productName: "", qty: "1", unitPrice: "", client: "", note: "", paymentDue: "", paidDate: "" });
+  const [newDraft, setNewDraft] = useState({ date: kstTodayYmd(), productName: "", qty: "1", unitPrice: "", client: "", note: "", paymentDue: "", paidDate: "" });
 
-  const todayStr = new Date().toISOString().slice(0,10);
+  const todayStr = kstTodayYmd();
 
   const startAdd = () => {
     setAddingNew(true);
-    setNewDraft({ date: new Date().toISOString().slice(0,10), productName: "", qty: "1", unitPrice: "", client: "", note: "", paymentDue: "", paidDate: "" });
+    setNewDraft({ date: kstTodayYmd(), productName: "", qty: "1", unitPrice: "", client: "", note: "", paymentDue: "", paidDate: "" });
   };
   const cancelAdd = () => { setAddingNew(false); };
   const saveAdd = () => {
@@ -8039,7 +8087,7 @@ function OrdersDetailView({ onBack, orders, setOrders, clients, products = [], d
       id: uid(),
       date: newDraft.date || todayStr,
       productName: newDraft.productName.trim(),
-      qty: parseInt(newDraft.qty) || 1,
+      qty: ordQty(newDraft.qty),
       unitPrice: parseFloat(newDraft.unitPrice) || 0,
       client: (newDraft.client || "").trim(),
       paymentDue: newDraft.paymentDue || "",
@@ -8051,7 +8099,7 @@ function OrdersDetailView({ onBack, orders, setOrders, clients, products = [], d
   };
 
   const filtered = orders.filter(o => {
-    const total = parseFloat(o.unitPrice||0)*parseInt(o.qty||1);
+    const total = parseFloat(o.unitPrice||0)*ordQty(o.qty);
     const isPaid = !!o.paidDate;
     const isOverdue = !isPaid && o.paymentDue && o.paymentDue < todayStr;
     if (filterStatus === "paid" && !isPaid) return false;
@@ -8064,15 +8112,15 @@ function OrdersDetailView({ onBack, orders, setOrders, clients, products = [], d
     return true;
   }).sort((a,b)=>(b.date||"").localeCompare(a.date||""));
 
-  const totalRev = filtered.reduce((s,o)=>s+parseFloat(o.unitPrice||0)*parseInt(o.qty||1),0);
-  const unpaidAmt = filtered.filter(o=>!o.paidDate).reduce((s,o)=>s+parseFloat(o.unitPrice||0)*parseInt(o.qty||1),0);
-  const overdueAmt = filtered.filter(o=>!o.paidDate && o.paymentDue && o.paymentDue < todayStr).reduce((s,o)=>s+parseFloat(o.unitPrice||0)*parseInt(o.qty||1),0);
+  const totalRev = filtered.reduce((s,o)=>s+parseFloat(o.unitPrice||0)*ordQty(o.qty),0);
+  const unpaidAmt = filtered.filter(o=>!o.paidDate).reduce((s,o)=>s+parseFloat(o.unitPrice||0)*ordQty(o.qty),0);
+  const overdueAmt = filtered.filter(o=>!o.paidDate && o.paymentDue && o.paymentDue < todayStr).reduce((s,o)=>s+parseFloat(o.unitPrice||0)*ordQty(o.qty),0);
   const uniqueClients = Array.from(new Set(orders.map(o=>o.client).filter(Boolean)));
 
   const togglePaid = (id) => {
     const o = orders.find(x=>x.id===id);
     if (!o) return;
-    const today = new Date().toISOString().slice(0,10);
+    const today = kstTodayYmd();
     setOrders(prev => prev.map(x => x.id===id ? {...x, paidDate: o.paidDate?"":today} : x));
   };
 
@@ -8080,24 +8128,24 @@ function OrdersDetailView({ onBack, orders, setOrders, clients, products = [], d
   const cancelEdit = () => { setEditingId(null); setDraft(null); };
   const saveEdit = () => {
     if (!draft || !draft.productName || !draft.unitPrice) return;
-    setOrders(prev => prev.map(x => x.id === editingId ? {...draft} : x));
+    setOrders(prev => prev.map(x => x.id === editingId ? {...draft, qty: ordQty(draft.qty)} : x));
     cancelEdit();
   };
 
   const exportCSV = () => {
     const header = ["날짜","제품명","수량","단가","합계","거래처","결제예정일","결제완료일","결제상태","비고"];
     const rows = filtered.map(o => {
-      const total = parseFloat(o.unitPrice||0)*parseInt(o.qty||1);
+      const total = parseFloat(o.unitPrice||0)*ordQty(o.qty);
       const isPaid = !!o.paidDate;
       const isOverdue = !isPaid && o.paymentDue && o.paymentDue < todayStr;
       const status = isPaid ? "완납" : isOverdue ? "연체" : o.paymentDue ? "미수" : "—";
-      return [o.date||"", o.productName||"", o.qty||"", o.unitPrice||"", total, o.client||"", o.paymentDue||"", o.paidDate||"", status, (o.note||"").replace(/,/g," ")];
+      return [o.date||"", o.productName||"", ordQty(o.qty), o.unitPrice||"", total, o.client||"", o.paymentDue||"", o.paidDate||"", status, o.note||""];
     });
-    const csv = "﻿" + [header, ...rows].map(r => r.join(",")).join("\n");
+    const csv = "﻿" + [header, ...rows].map(r => r.map(ordCsvCell).join(",")).join("\n");
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = `판매현황_${new Date().toISOString().slice(0,10)}.csv`;
+    a.download = `판매현황_${kstTodayYmd()}.csv`;
     a.click();
   };
 
@@ -8202,13 +8250,13 @@ function OrdersDetailView({ onBack, orders, setOrders, clients, products = [], d
               <tbody>
                 {filtered.map(o => {
                   const isEditing = editingId === o.id;
-                  const total = parseFloat(o.unitPrice||0)*parseInt(o.qty||1);
+                  const total = parseFloat(o.unitPrice||0)*ordQty(o.qty);
                   const isPaid = !!o.paidDate;
                   const isOverdue = !isPaid && o.paymentDue && o.paymentDue < todayStr;
                   const isPending = !isPaid && o.paymentDue && o.paymentDue >= todayStr;
                   const rowBg = isOverdue ? (darkMode?"rgba(240,68,82,0.06)":"rgba(240,68,82,0.04)") : "transparent";
                   if (isEditing && draft) {
-                    const editTotal = parseFloat(draft.unitPrice||0)*parseInt(draft.qty||1);
+                    const editTotal = parseFloat(draft.unitPrice||0)*ordQty(draft.qty);
                     return (
                       <tr key={o.id} style={{background:"var(--surface2)"}}>
                         <td><input type="date" value={draft.date||""} onChange={e=>setDraft(d=>({...d,date:e.target.value}))} style={{height:32,fontSize:12,padding:"0 6px"}}/></td>
@@ -8218,7 +8266,7 @@ function OrdersDetailView({ onBack, orders, setOrders, clients, products = [], d
                         <td style={{textAlign:"right",fontWeight:700,fontSize:13}}>{Math.round(editTotal).toLocaleString()}원</td>
                         <td>
                           {clients.length > 0 ? (
-                            <select value={draft.clientId||""} onChange={e=>{ const id=e.target.value; const c=clients.find(x=>x.id===id); setDraft(d=>({...d, clientId:id, client: c?c.name:d.client})); }} style={{height:32,fontSize:12,padding:"0 6px"}}>
+                            <select value={draft.clientId||""} onChange={e=>{ const id=e.target.value; const c=clients.find(x=>String(x.id)===String(id)); setDraft(d=>({...d, clientId:id, client: c?c.name:d.client})); }} style={{height:32,fontSize:12,padding:"0 6px"}}>
                               <option value="">선택</option>
                               {clients.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}
                             </select>
@@ -8245,7 +8293,7 @@ function OrdersDetailView({ onBack, orders, setOrders, clients, products = [], d
                     <tr key={o.id} style={{background:rowBg}}>
                       <td style={{whiteSpace:"nowrap",fontSize:13}}>{o.date}</td>
                       <td style={{fontWeight:600}}>{o.productName}</td>
-                      <td style={{textAlign:"right"}}>{parseInt(o.qty||1).toLocaleString()}</td>
+                      <td style={{textAlign:"right"}}>{ordQty(o.qty).toLocaleString()}</td>
                       <td style={{textAlign:"right"}}>{parseFloat(o.unitPrice||0).toLocaleString()}원</td>
                       <td style={{textAlign:"right",fontWeight:700}}>{Math.round(total).toLocaleString()}원</td>
                       <td style={{fontSize:13}}>{o.client}</td>
@@ -8353,7 +8401,7 @@ function useFxRate() {
 }
 
 function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, setProducts, materials, setMaterials, laborItems, setLaborItems, orders, setOrders, monthlySales, setMonthlySales, darkMode, setTab, setActiveProdId, clients = [], ledgers = {}, clientAR = {}, accounts = [], fabricIntakes = [], scheduledExpenses = [], stock = null }) {
-  const [newOrder, setNewOrder] = useState({ date: new Date().toISOString().slice(0,10), productName: "", qty: "1", unitPrice: "", client: "", clientId: "", note: "", paymentDue: "", paidDate: "" });
+  const [newOrder, setNewOrder] = useState({ date: kstTodayYmd(), productName: "", qty: "1", unitPrice: "", client: "", clientId: "", note: "", paymentDue: "", paidDate: "" });
   const [selectedOrderIds, setSelectedOrderIds] = useState(new Set());
   const [showOrderForm, setShowOrderForm] = useState(false);
   const [editingOrderId, setEditingOrderId] = useState(null);
@@ -8544,7 +8592,7 @@ function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, 
 
   // 월별 매출: 직접 입력 우선 → 장부 합계 → 주문 기록 합산
   const monthlyRevOrders = {};
-  orders.forEach(o => { const m=(o.date||"").slice(0,7); monthlyRevOrders[m]=(monthlyRevOrders[m]||0)+parseFloat(o.unitPrice||0)*parseInt(o.qty||1); });
+  orders.forEach(o => { const m=(o.date||"").slice(0,7); monthlyRevOrders[m]=(monthlyRevOrders[m]||0)+parseFloat(o.unitPrice||0)*ordQty(o.qty); });
   // 장부(ledgers) 월별 청구합계 집계
   const monthlyRevLedger = {};
   Object.entries(ledgers || {}).forEach(([ym, m]) => {
@@ -8587,7 +8635,7 @@ function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, 
   const hasAnyData = monthValues.some(v => v > 0);
   const totalYearRevenue = monthValues.reduce((s,v)=>s+v,0);
 
-  const totalOrderRevenue = orders.reduce((s,o) => s + parseFloat(o.unitPrice||0)*parseInt(o.qty||1), 0);
+  const totalOrderRevenue = orders.reduce((s,o) => s + parseFloat(o.unitPrice||0)*ordQty(o.qty), 0);
   const computed = products.map(p => computeProduct(p, materials, laborItems)).filter(c => c.base > 0);
   const avgMarginSell = computed.length > 0 ? computed.reduce((s,c) => s + (c.finalPrice-c.beforeMargin)/c.finalPrice*100, 0)/computed.length : 0;
   // 등급 판매 비중을 반영한 마진율 — 실제 매출이 A·B·C·D 급에 나뉘어 팔리므로 제품마다 가중 평균 단가로 마진을 낸다
@@ -8601,7 +8649,7 @@ function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, 
   }).filter(v => v != null);
   const avgMarginMix = mixMargins.length ? mixMargins.reduce((a, v) => a + v, 0) / mixMargins.length : 0;
   const productSales = {};
-  orders.forEach(o => { if (!o.productName) return; productSales[o.productName] = (productSales[o.productName]||0) + parseFloat(o.unitPrice||0)*parseInt(o.qty||1); });
+  orders.forEach(o => { if (!o.productName) return; productSales[o.productName] = (productSales[o.productName]||0) + parseFloat(o.unitPrice||0)*ordQty(o.qty); });
   const topProduct = Object.entries(productSales).sort((a,b)=>b[1]-a[1])[0];
 
   const prodLabels = Object.keys(productSales);
@@ -8669,18 +8717,18 @@ function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, 
 
   const addOrder = () => {
     if (!newOrder.productName || !newOrder.unitPrice) return;
-    let finalOrder = { ...newOrder };
+    let finalOrder = { ...newOrder, qty: ordQty(newOrder.qty) };
     if (newOrder.clientId) {
-      const c = clients.find(x => x.id === newOrder.clientId);
+      const c = clients.find(x => String(x.id) === String(newOrder.clientId));
       if (c) finalOrder.client = c.name;
     }
     setOrders(prev => [...prev, { id:uid(), ...finalOrder }]);
-    setNewOrder({ date:new Date().toISOString().slice(0,10), productName:"", qty:"1", unitPrice:"", client:"", clientId:"", note:"", paymentDue:"", paidDate:"" });
+    setNewOrder({ date:kstTodayYmd(), productName:"", qty:"1", unitPrice:"", client:"", clientId:"", note:"", paymentDue:"", paidDate:"" });
     setShowOrderForm(false);
   };
   // 미수금 계산
-  const todayStr = new Date().toISOString().slice(0,10);
-  const totalOverdueAmt = orders.filter(o => !o.paidDate && o.paymentDue && o.paymentDue < todayStr).reduce((s,o) => s + parseFloat(o.unitPrice||0)*parseInt(o.qty||1), 0);
+  const todayStr = kstTodayYmd();
+  const totalOverdueAmt = orders.filter(o => !o.paidDate && o.paymentDue && o.paymentDue < todayStr).reduce((s,o) => s + parseFloat(o.unitPrice||0)*ordQty(o.qty), 0);
   const overdueCount = orders.filter(o => !o.paidDate && o.paymentDue && o.paymentDue < todayStr).length;
   const paidCount = orders.filter(o => !!o.paidDate).length;
   // 총 미수금: 장부탭 - 거래처별 미수금의 "미수금 합계"와 동일한 계산식
@@ -11068,31 +11116,46 @@ function ClientSuggestInput({ value, onChange, names, listId, placeholder, style
 // 거래처가 밀린 두세 달 치를 한 번에(또는 몇 번에 나눠) 보내면, 입금액이 한 달 청구와는 안 맞고 몇 달 청구의 합과 맞는다.
 // 미입금 청구 중 2~4달을 골라 합이 입금액과 「원 단위까지」 똑같은 묶음을 찾는다 — 달 수가 적은 것, 오래된 달부터.
 // (한 달 청구와 똑같으면 그쪽이 먼저다. 이 함수는 그게 없을 때만 쓴다.)
+// 합이 맞는 묶음이 둘 이상이면(달 수가 달라도) 어느 것인지 알 수 없으니 추천하지 않는다 — 사람이 고른다.
 const _depComboCache = new WeakMap();   // 미입금 목록(같은 배열) × 금액 → 결과 — 입금 수백 줄을 그릴 때마다 다시 찾지 않게
-function depBillCombo(ups, amount) {
+// { combo: 맞는 묶음(하나뿐일 때), many: 맞는 묶음이 둘 이상 } 또는 null(없음)
+function depBillComboInfo(ups, amount) {
   const amt = Math.round(Number(amount) || 0);
   if (!amt || !Array.isArray(ups) || ups.length < 2) return null;
   let memo = _depComboCache.get(ups); if (!memo) { memo = new Map(); _depComboCache.set(ups, memo); }
   if (memo.has(amt)) return memo.get(amt);
   const res = depBillComboFind(ups, amt); memo.set(amt, res); return res;
 }
+function depBillCombo(ups, amount) { const r = depBillComboInfo(ups, amount); return r && !r.many ? r.combo : null; }
 function depBillComboFind(ups, amt) {
   const list = ups.filter(u => Math.round(u.total) > 0 && Math.round(u.total) < amt).slice().sort((a, b) => a.ym.localeCompare(b.ym) || String(a.id).localeCompare(String(b.id))).slice(0, 18);
-  for (let k = 2; k <= Math.min(4, list.length); k++) {
-    let found = null;
+  let first = null, count = 0;
+  for (let k = 2; k <= Math.min(4, list.length) && count < 2; k++) {
     const pick = (start, left, chosen) => {
-      if (found) return;
-      if (chosen.length === k) { if (left === 0) found = chosen.slice(); return; }
-      for (let i = start; i < list.length && !found; i++) { const v = Math.round(list[i].total); if (v <= left) { chosen.push(list[i]); pick(i + 1, left - v, chosen); chosen.pop(); } }
+      if (count >= 2) return;
+      if (chosen.length === k) { if (left === 0) { count++; if (!first) first = chosen.slice(); } return; }
+      for (let i = start; i < list.length && count < 2; i++) { const v = Math.round(list[i].total); if (v <= left) { chosen.push(list[i]); pick(i + 1, left - v, chosen); chosen.pop(); } }
     };
     pick(0, amt, []);
-    if (found) return found;
   }
-  return null;
+  return count ? { combo: count === 1 ? first : null, many: count > 1 } : null;
 }
 // 묶음을 한 달 청구처럼 다룰 수 있게 — ym 은 「2026-09 + 2026-10」, total 은 합계
 const depComboAsBill = (combo) => ({ ym: combo.map(u => u.ym).join(" + "), total: combo.reduce((a, u) => a + (Number(u.total) || 0), 0), combo });
 const depComboLink = (combo) => `leds|${combo.map(u => `${u.ym}:${u.id}`).join(",")}`;
+// 입금 금액과 1원까지 맞는 청구 찾기 — 상대가 하나뿐일 때만 { bill } 또는 { combo }(여러 달 묶음).
+// 금액이 같은 청구(또는 합이 맞는 묶음)가 둘 이상이면 { many } — 어느 것인지 모르니 추천하지 않고 사람이 고른다. 없으면 {}.
+function depExactTarget(ups, amount) {
+  const amt = Math.round(Number(amount) || 0);
+  if (!(amt > 0)) return {};
+  const ex = (ups || []).filter(u => Math.round(u.total) === amt);
+  if (ex.length > 1) return { many: ex.length };
+  if (ex.length === 1) return { bill: ex[0] };
+  const info = depBillComboInfo(ups, amt);
+  if (info && info.many) return { many: 2 };
+  if (info) return { combo: info.combo };
+  return {};
+}
 // 고른 값("led|ym|id" · "leds|ym:id,ym:id") → 붙일 청구들 [{ym, id}]
 function depLinkTargets(link) {
   const s = String(link || "");
@@ -11114,6 +11177,7 @@ function DepositProcessPanel({ dep, initialClient, initialLink, clientNames, unp
   const [link, setLink] = React.useState(initialLink || "none");
   const ups = unpaidOf(client);
   const combo = ups.some(u => Math.round(u.total) === Math.round(dep.amount)) ? null : depBillCombo(ups, dep.amount);
+  const many = depExactTarget(ups, dep.amount).many;
   return (
     <td colSpan={6} style={{ padding: "12px 16px", borderTop: "1px dashed rgba(219,107,46,0.3)" }}>
       <div style={{ display: "flex", gap: 10, alignItems: "flex-end", flexWrap: "wrap" }}>
@@ -11128,6 +11192,7 @@ function DepositProcessPanel({ dep, initialClient, initialLink, clientNames, unp
           <label style={{ fontSize: 11, fontWeight: 700, color: "var(--text3)" }}>연결할 항목</label>
           <select value={link} onChange={e => setLink(e.target.value)}
             style={{ height: 38, padding: "0 10px", fontSize: 12.5, borderRadius: 9, border: "1px solid var(--border)", background: "var(--surface)", color: "var(--text1)", maxWidth: 300 }}>
+            {link === "" && <option value="">— 금액이 맞는 청구가 {many ? "여러 개예요" : "정해지지 않았어요"} · 골라 주세요 —</option>}
             {combo && <option value={depComboLink(combo)}>{combo.map(u => u.ym).join(" + ")} 청구 합계 {fmt(depComboAsBill(combo).total)}원 → 모두 입금완료 (금액 일치)</option>}
             {ups.map(u => (
               <option key={`${u.ym}-${u.id}`} value={`led|${u.ym}|${u.id}`}>
@@ -11197,22 +11262,26 @@ function mergeBankInbox(prev, inbox) {
   const claimed = new Set();
   const hm = (t) => String(t || "").slice(0, 5);
   let base = Date.now(), added = 0, merged = 0, suspects = 0;
+  const gapDone = [];
+  // 엑셀로 입금자를 채운 「문자 누락」 줄(src 는 빠지고 ext 가 gap|… 로 남은 예전 줄)도 엑셀 줄처럼 짝짓기 후보로 본다
+  const noExt = (x) => !x.ext || (x.src !== "gap" && String(x.ext).startsWith("gap|"));
   list.forEach(it => {
     if (have.has(it.ext)) return;               // 같은 수집함 안의 중복
     const biz = DEP_BIZ.some(o => o.id === it.biz) ? it.biz : DEP_BIZ_DEFAULT;
     const amt = Math.round(Number(it.amount));
     const name = String(it.name || "").trim();
-    const gapRow = gapRowFor(next, biz, it.date, amt, claimed);
+    const gapRow = gapRowFor(next, biz, it.date, amt, claimed, it.time);
     if (gapRow) {
       claimed.add(gapRow.id); have.add(it.ext);
-      const { gapFrom, ...keep } = gapRow;
+      if (String(gapRow.ext || "").startsWith("gap|")) gapDone.push(gapRow.ext.slice(4));
+      const { gapFrom, gapFromAt, gapToAt, ...keep } = gapRow;
       next[next.indexOf(gapRow)] = { ...keep, date: it.date, time: it.time || "", name: name || gapRow.name, memo: String(it.memo || "").trim(),
         src: it.src === "sms" ? "sms" : it.src === "manual" ? "manual" : "api", ext: it.ext, acct: it.acct || "",
         ...(it.bal != null && it.bal !== "" ? { bal: Number(it.bal) } : {}) };
       merged++;
       return;
     }
-    const cands = next.filter(x => x && !x.ext && !claimed.has(x.id) && depBizOf(x) === biz
+    const cands = next.filter(x => x && noExt(x) && !claimed.has(x.id) && depBizOf(x) === biz
       && x.date === it.date && Math.round(Number(x.amount)) === amt);
     const same = cands.find(x => (x.time && it.time && hm(x.time) === hm(it.time)) || (name && payablesNameMatch(x.name, name)));
     have.add(it.ext);
@@ -11238,7 +11307,7 @@ function mergeBankInbox(prev, inbox) {
   });
   if (!added && !merged) return { next: prev, added: 0, merged: 0, suspects: 0 };
   next.sort((a, b) => String(b.date || "").localeCompare(String(a.date || "")) || (a.id - b.id));
-  return { next: { ...p, items: next, nameMap: p.nameMap || {} }, added, merged, suspects };
+  return { next: { ...p, items: next, nameMap: p.nameMap || {}, ...gapOkWith(p, gapDone) }, added, merged, suspects };
 }
 
 // ── 잔액 점검 — 은행 문자 잔액이 앞뒤로 이어지는지 보고 「문자로 안 들어온 거래」를 찾는다 ──
@@ -11249,6 +11318,8 @@ function mergeBankInbox(prev, inbox) {
 // 같은 분에 온 문자는 순서를 모르니, 잔액이 가장 잘 이어지는 순서를 고른다.
 const balSign = (x) => (x.kind === "in" ? 1 : -1) * Math.round(Number(x.amount) || 0);
 const balDt = (x) => `${x.date || ""} ${String(x.time || "").slice(0, 5)}`;
+// 입금 시각 → "HH:MM" ("9:05", "09:05:12" 모두). 시각이 없으면 ""
+const depHm = (t) => { const m = String(t || "").match(/(\d{1,2}):(\d{2})/); return m ? `${m[1].padStart(2, "0")}:${m[2]}` : ""; };
 function balOrderGroup(group, prevBal) {
   if (group.length < 2) return group;
   const run = (start) => {
@@ -11284,6 +11355,9 @@ function bankBalanceGaps(chain, deposits = []) {
   const byAcct = new Map();
   list.forEach(x => { const k = x.last4 || ""; if (!byAcct.has(k)) byAcct.set(k, []); byAcct.get(k).push(x); });
   const gaps = []; let links = 0, outs = 0;
+  // 입금 한 건은 빈틈 하나에만 쓴다 — 시각 없는 줄 하나가 같은 날 빈틈 여러 개를 한꺼번에 「채워짐」으로 만들지 않게
+  const usedDep = new Set();
+  const depKey = (d) => d.id != null ? `id:${d.id}` : `ext:${d.ext || ""}|${d.date}|${d.amount}|${d.name || ""}`;
   for (const [acct, arr] of byAcct) {
     arr.sort((a, b) => balDt(a).localeCompare(balDt(b)) || String(a.at || "").localeCompare(String(b.at || "")));
     // 같은 분에 온 문자 묶음은 잔액이 이어지는 순서로
@@ -11312,16 +11386,19 @@ function bankBalanceGaps(chain, deposits = []) {
       if (!diff) continue;
       // 그 사이에 엑셀·직접 입력으로 들어온 입금(문자로 안 온 것)
       const fromDt = balDt(a), toDt = balDt(b);
-      const between = deposits.filter(d => d && d.date && !(d.ext && chainExt.has(d.ext)) && Number(d.amount) > 0 && (() => {
+      const gapKey = `${acct}|${a.ext}|${b.ext}`;
+      // 「문자 누락」 줄(src:"gap")은 자기 빈틈에만 센다 — 같은 날 다른 빈틈을 채운 것으로 보지 않는다
+      const between = deposits.filter(d => d && d.date && !(d.ext && chainExt.has(d.ext)) && Number(d.amount) > 0 && !usedDep.has(depKey(d)) && (d.src === "gap" ? d.ext === "gap|" + gapKey : (() => {
         if (d.date > a.date && d.date < b.date) return true;
         if (d.date < a.date || d.date > b.date) return false;
-        const t = String(d.time || "").slice(0, 5);
+        const t = depHm(d.time);
         if (!t) return true;                                  // 시각 없는 엑셀 줄은 그날이면 사이로 본다
         const dt = `${d.date} ${t}`;
         return dt >= fromDt && dt <= toDt;
-      })()).map(d => ({ ...d, amount: Math.round(Number(d.amount)) }));
+      })())).map(d => ({ ...d, amount: Math.round(Number(d.amount)) }));
       const filled = diff > 0 ? balSubsetSum(between, diff) : null;
-      gaps.push({ key: `${acct}|${a.ext}|${b.ext}`, acct, from: a, to: b, diff, filled });
+      if (filled) filled.forEach(d => usedDep.add(depKey(d)));
+      gaps.push({ key: gapKey, acct, from: a, to: b, diff, filled });
     }
   }
   gaps.sort((x, y) => balDt(y.to).localeCompare(balDt(x.to)));
@@ -11330,27 +11407,68 @@ function bankBalanceGaps(chain, deposits = []) {
 // 잔액 차이로 찾은 「문자 누락 입금」을 입금내역 한 줄로 만든다.
 // 어느 기기에서 만들어도 같은 줄이 되게 id·ext 를 빈틈 키에서 만든다(기기 두 대가 같이 채워도 한 줄).
 const GAP_DEP_NAME = "(문자 누락 입금 — 입금자 확인)";
+// ── 입금자명 → 거래처 기억(nameMap) ──
+// 「(문자 누락 입금 — 입금자 확인)」·「(입금자명 없음)」은 이름이 아니라 자리표시라 기억에 쓰지도 읽지도 않는다
+// (한 번 처리하면 그 뒤 누락 줄이 모두 그 거래처로 추천되던 문제). 정규화해서 빈 글자가 되는 이름도 키로 쓰지 않는다 —
+// 빈 키는 Firebase 가 받지 않아 저장 전체가 막힌다.
+const DEP_NONAME = "(입금자명 없음)";
+const DEP_PLACEHOLDER_KEYS = new Set([GAP_DEP_NAME, DEP_NONAME, "입금자명 없음", "이름 없음"].map(payablesNameNorm));
+const depNameKey = (name) => { const k = payablesNameNorm(name); return k && !DEP_PLACEHOLDER_KEYS.has(k) ? k : ""; };
+// 기억된 거래처 (자리표시·빈 이름이면 "")
+const depSavedClient = (nameMap, name) => { const k = depNameKey(name); return k ? ((nameMap || {})[k] || "") : ""; };
+// 입금자명이 거래처 이름으로 읽히는가 — 자리표시 이름은 어느 거래처와도 맞지 않는다
+const depNameMatch = (client, name) => !!depNameKey(name) && payablesNameMatch(client, name);
+// 기억에 더하기 — 자리표시·빈 키는 빼고, 예전에 잘못 들어간 빈 키("")도 함께 걷어 낸다
+function depNameMapAdd(prevMap, pairs) {
+  const nm = { ...(prevMap || {}) };
+  delete nm[""];
+  (pairs || []).forEach(([name, client]) => { const k = depNameKey(name), c = String(client || "").trim(); if (k && c) nm[k] = c; });
+  return nm;
+}
 const GAP_AUTO_SINCE = "2026-11-10";   // 이 날 이후에 생긴 빈틈만 자동으로 채운다 (그 앞 것은 알림의 「입금내역에 넣기」로)
 function gapDepositRow(g, biz) {
   const ext = "gap|" + g.key;
   let h = 0; for (let i = 0; i < ext.length; i++) h = (h * 31 + ext.charCodeAt(i)) >>> 0;
   const when = (x) => `${Number(x.date.slice(5, 7))}/${Number(x.date.slice(8))}${x.time ? " " + String(x.time).slice(0, 5) : ""}`;
+  const at = (x) => `${x.date} ${depHm(x.time)}`.trim();
+  // gapFromAt·gapToAt — 빈틈 앞 문자·뒤 문자의 일시. 그 사이에 들어온 입금만 이 줄과 짝짓는다
   return { id: 9000000000000 + h, date: g.to.date, time: "", amount: Math.round(g.diff), name: GAP_DEP_NAME,
     memo: `잔액 차이로 찾음 · ${when(g.from)} ~ ${when(g.to)} 사이 · 은행 앱에서 입금자 확인`,
-    biz, status: "pending", client: "", link: null, src: "gap", ext, acct: g.acct || "", gapFrom: g.from.date };
+    biz, status: "pending", client: "", link: null, src: "gap", ext, acct: g.acct || "", gapFrom: g.from.date, gapFromAt: at(g.from), gapToAt: at(g.to) };
 }
-// 실제 입금(문자·엑셀)이 뒤늦게 들어왔을 때 짝이 되는 「문자 누락」 줄 찾기 — 금액이 같고 날짜가 그 빈틈 사이
-const gapRowFor = (rows, biz, date, amt, skip) => rows.find(x => x && x.src === "gap" && !(skip && skip.has(x.id)) && depBizOf(x) === biz
-  && Math.round(Number(x.amount)) === Math.round(Number(amt)) && date <= x.date && date >= (x.gapFrom || x.date));
+// 「문자 누락」 줄의 빈틈 앞뒤 일시 { from, to } ("YYYY-MM-DD HH:MM", 시각을 모르면 날짜만).
+// 예전 줄(gapFromAt 없음)은 ext = "gap|계좌|앞 문자 ext|뒤 문자 ext" 에서 읽는다 — 문자 ext 는 "계좌끝|YYYYMMDDHHMM|금액|잔액".
+function gapWindowOf(x) {
+  if (x.gapFromAt && x.gapToAt) return { from: x.gapFromAt, to: x.gapToAt };
+  const ps = String(x.ext || "").split("|");
+  const dt = (v) => { const m = String(v || "").match(/^(\d{4})(\d{2})(\d{2})(?:(\d{2})(\d{2}))?$/); return m ? `${m[1]}-${m[2]}-${m[3]}${m[4] ? ` ${m[4]}:${m[5]}` : ""}` : ""; };
+  const f = ps.length === 10 ? dt(ps[3]) : "", t = ps.length === 10 ? dt(ps[7]) : "";
+  if (f && t) return { from: f, to: t };
+  return { from: x.gapFrom || x.date || "", to: x.date || "" };
+}
+// 이 일시(date, time)가 빈틈 안인가 — 시각이 있으면 앞 문자 ~ 뒤 문자 사이(분 단위), 시각이 없으면 날짜만 본다
+function gapWindowHas(w, date, time) {
+  const d = String(date || ""), t = depHm(time);
+  if (!d || !w.from || !w.to) return false;
+  if (!t) return d >= w.from.slice(0, 10) && d <= w.to.slice(0, 10);
+  const dt = `${d} ${t}`, lo = w.from.length > 10 ? w.from : `${w.from} 00:00`, hi = w.to.length > 10 ? w.to : `${w.to} 23:59`;
+  return dt >= lo && dt <= hi;
+}
+// 실제 입금(문자·엑셀)이 뒤늦게 들어왔을 때 짝이 되는 「문자 누락」 줄 찾기 — 금액이 같고 일시가 그 빈틈 사이(앞 문자 ~ 뒤 문자)
+const gapRowFor = (rows, biz, date, amt, skip, time) => rows.find(x => x && x.src === "gap" && !(skip && skip.has(x.id)) && depBizOf(x) === biz
+  && Math.round(Number(x.amount)) === Math.round(Number(amt)) && gapWindowHas(gapWindowOf(x), date, time));
+// 「문자 누락」 줄이 실제 입금으로 바뀐 뒤, 그 빈틈을 「처리됨」(gapOk)에 남긴다 — 같은 빈틈 줄이 다시 생기지 않게
+const gapOkWith = (p, keys) => keys.length ? { gapOk: [...new Set([...(((p || {}).gapOk) || []), ...keys])].slice(-300) } : {};
 // 새로 생긴 빈틈(입금 문자 누락)을 입금내역에 자동으로 채운다. 뒤 문자가 온 지 3분이 지난 것만(순서가 바뀌어 늦게 오는 문자 기다림).
 function fillBalanceGaps(prev, chain, nowKstIso) {
   if (!chain || !chain.enabled || !Array.isArray(chain.list)) return { next: prev, added: [] };
   const p = prev || {}, items = Array.isArray(p.items) ? p.items : [], biz = chain.biz || "nj";
   const res = bankBalanceGaps(chain.list, items.filter(x => x && depBizOf(x) === biz));
   const ok = new Set(p.gapOk || []), gone = new Set(Array.isArray(p.gone) ? p.gone : []), have = new Set(items.map(x => x && x.ext).filter(Boolean));
+  const haveId = new Set(items.map(x => x && x.id));   // 짝지어 실제 입금이 된 줄은 번호를 그대로 쓴다 — 같은 번호의 줄을 또 만들지 않는다
   const limit = new Date(Date.parse(nowKstIso) - 3 * 60000).toISOString();
   const rows = res.gaps.filter(g => g.diff > 0 && !g.filled && !ok.has(g.key) && g.to.at && String(g.to.at).slice(0, 10) >= GAP_AUTO_SINCE && String(g.to.at) <= limit)
-    .map(g => gapDepositRow(g, biz)).filter(r => !have.has(r.ext) && !gone.has(r.ext));
+    .map(g => gapDepositRow(g, biz)).filter(r => !have.has(r.ext) && !gone.has(r.ext) && !haveId.has(r.id));
   if (!rows.length) return { next: prev, added: [] };
   const next = [...items, ...rows].sort((a, b) => String(b.date || "").localeCompare(String(a.date || "")) || (a.id - b.id));
   return { next: { ...p, items: next, nameMap: p.nameMap || {} }, added: rows };
@@ -11690,7 +11808,8 @@ function applyARSettle({ name, row, picks, mode, date, entries: curEntries = [] 
   const note = short > 0 ? (mode === "writeoff" ? `부분 입금 ${fmtW(used)} · 차액 ${fmtW(short)}원 수수료·할인 처리` : `부분 입금 ${fmtW(used)} · 잔액 ${fmtW(short)}원 미수금 청구로 넘김`) : `부분 입금 ${picks.length}건으로 수금`;
   // 마감 기록 — 어느 원장 입금에서 얼마를 썼는지 청구 줄에 남긴다. 장부에서 미입금으로 되돌릴 때 이 기록대로 정확히 되돌린다.
   const carryId = short > 0 && mode === "carry" ? uid() : null;
-  const settle = { at: Date.now(), mode: short > 0 ? mode : "exact", used, short, note,
+  // name — 닫을 때의 거래처 이름(미수금 원장 키). 되돌릴 때 이 이름의 원장으로 돌려놓는다(그 사이 이름이 바뀌어도 두 번 잡히지 않게)
+  const settle = { at: Date.now(), name: key, mode: short > 0 ? mode : "exact", used, short, note,
     parts: picks.filter(p => p.take > 0).map(p => { const e = curEntries.find(x => x.id === p.id) || {}; return { entryId: p.id, take: p.take, desc: e.desc || "", date: e.date || "" }; }),
     ...(carryId != null ? { carryId } : {}) };
   setLedgers(prev => {
@@ -11749,9 +11868,9 @@ function ledgerPayCandidates(name, total, bankDeposits, clientAR) {
   ((bankDeposits && bankDeposits.items) || []).forEach(x => {
     if (!x || x.status !== "pending") return;
     const amount = Math.round(Number(x.amount) || 0); if (!(amount > 0)) return;
-    const saved = nameMap[payablesNameNorm(x.name)];
+    const saved = depSavedClient(nameMap, x.name);
     out.push({ key: `bank:${x.id}`, kind: "bank", id: x.id, date: x.date || "", time: x.time || "", name: x.name || "", amount, biz: depBizOf(x),
-      matched: saved ? saved === key : payablesNameMatch(key, x.name), exact: amount === T });
+      matched: saved ? saved === key : depNameMatch(key, x.name), exact: amount === T });
   });
   return out.sort((a, b) => String(a.date).localeCompare(String(b.date)) || (a.kind === b.kind ? 0 : a.kind === "ar" ? -1 : 1) || String(a.time).localeCompare(String(b.time)) || String(a.id).localeCompare(String(b.id)));
 }
@@ -11780,13 +11899,13 @@ function applyLedgerPayMatch({ name, row, sel, mode, clientAR }, { setLedgers, s
   const now = Date.now();
   const banks = use.filter(x => x.c.kind === "bank").map(x => x.c);
   const bankIds = new Set(banks.map(c => c.id));
-  const mapAdd = {}; banks.forEach(c => { const k = payablesNameNorm(c.name); if (k) mapAdd[k] = key; });
+  const mapPairs = banks.map(c => [c.name, key]);
   if (banks.length === use.length && plan.short === 0 && plan.over === 0) {
     // 은행 입금만으로 1원까지 맞음 — 입금내역에서 그 청구에 붙인 것과 똑같이 저장한다
     setLedgers(prev => { const m = prev[row.ym]; if (!m) return prev; return { ...prev, [row.ym]: { ...m, clients: (m.clients || []).map(c => String(c.id) === String(row.id) ? { ...c, status: "입금완료" } : c) } }; });
     setBankDeposits(prev => ({ ...(prev || {}),
       items: (((prev || {}).items) || []).map(x => bankIds.has(x.id) && x.status === "pending" ? { ...x, status: "done", client: key, link: { kind: "ledger", ym: row.ym, clientId: String(row.id) }, doneAt: now } : x),
-      nameMap: { ...(((prev || {}).nameMap) || {}), ...mapAdd } }));
+      nameMap: depNameMapAdd((prev || {}).nameMap, mapPairs) }));
     return { way: "direct", plan, count: use.length };
   }
   // 나머지 경우 — 은행 입금을 먼저 미수금 원장의 「입금」으로 적고, 원장 입금에서 쓴 만큼 빼는 기존 방식으로 닫는다
@@ -11798,7 +11917,7 @@ function applyLedgerPayMatch({ name, row, sel, mode, clientAR }, { setLedgers, s
     setClientAR(prev => { const cur = prev[key] || { entries: [] }; return { ...prev, [key]: { ...cur, entries: [...(cur.entries || []), ...newEntries] } }; });
     setBankDeposits(prev => ({ ...(prev || {}),
       items: (((prev || {}).items) || []).map(x => bankIds.has(x.id) && x.status === "pending" ? { ...x, status: "done", client: key, link: { kind: "ar", entryId: entryOf.get(x.id) }, doneAt: now } : x),
-      nameMap: { ...(((prev || {}).nameMap) || {}), ...mapAdd } }));
+      nameMap: depNameMapAdd((prev || {}).nameMap, mapPairs) }));
   }
   const picks = use.map(x => ({ id: x.c.kind === "bank" ? entryOf.get(x.c.id) : x.c.id, take: x.take }));
   applyARSettle({ name: key, row, picks, mode: plan.short > 0 ? mode : "exact", entries: [...curEntries, ...newEntries] }, { setLedgers, setClientAR, setBankDeposits });
@@ -11807,7 +11926,8 @@ function applyLedgerPayMatch({ name, row, sel, mode, clientAR }, { setLedgers, s
 // 마감 기록(settle)대로 정확히 되돌린다 — 쓴 만큼을 미수금 원장 입금으로 돌려놓고, 넘긴 잔액 청구를 지우고, 은행 입금의 연결을 원장 입금으로 되돌린다.
 // 되돌린 뒤: 청구는 미입금, 입금은 「미수금 원장 입금 기록」 상태 — 미수금 잔액은 마감 전과 같다.
 function revertLedgerSettle({ name, ym, row }, { setLedgers, setClientAR, setBankDeposits }) {
-  const key = (name || "").trim(), st = row.settle || {}, parts = st.parts || [];
+  const st = row.settle || {}, parts = st.parts || [];
+  const key = String(st.name || name || "").trim();     // 닫을 때의 거래처 이름(원장 키)이 남아 있으면 그쪽으로 되돌린다
   const partIds = new Set(parts.map(p => p.entryId));
   setClientAR(prev => {
     const cur = prev[key] || { entries: [] };
@@ -11842,7 +11962,7 @@ function revertLedgerSettle({ name, ym, row }, { setLedgers, setClientAR, setBan
 //  amount — 이름은 다르지만(개인 이름 등) 금액이 같은 청구·입금이 서로 하나뿐 → 사람이 확인하고 고른다
 //  manual — 이름은 맞는데 금액이 안 맞아(전표 단위 입금 등) 직접 맞춰야 하는 청구
 // 조금이라도 겹치거나 애매하면(한 입금이 두 청구에 맞음 등) 자동 추천에서 빼고 manual 로 돌린다.
-function ledgerDepositAudit(ledgers, bankDeposits) {
+function ledgerDepositAudit(ledgers, bankDeposits, clientAR) {
   const items = ((bankDeposits && bankDeposits.items) || []).filter(Boolean);
   const nameMap = (bankDeposits && bankDeposits.nameMap) || {};
   const linked = new Set();
@@ -11869,8 +11989,8 @@ function ledgerDepositAudit(ledgers, bankDeposits) {
   }));
   const nameList = [...names];
   const pend = items.filter(x => x.status === "pending" && Math.round(Number(x.amount) || 0) > 0 && x.date).map(x => {
-    const saved = nameMap[payablesNameNorm(x.name)];
-    return { id: x.id, date: x.date, time: x.time || "", name: x.name || "", amount: Math.round(Number(x.amount) || 0), biz: depBizOf(x), saved: saved || "", known: saved ? [saved] : nameList.filter(n => payablesNameMatch(n, x.name)) };
+    const saved = depSavedClient(nameMap, x.name);
+    return { id: x.id, date: x.date, time: x.time || "", name: x.name || "", amount: Math.round(Number(x.amount) || 0), biz: depBizOf(x), saved: saved || "", known: saved ? [saved] : nameList.filter(n => depNameMatch(n, x.name)) };
   }).sort((a, b) => String(a.date).localeCompare(String(b.date)) || String(a.time).localeCompare(String(b.time)) || String(a.id).localeCompare(String(b.id)));
   const inWin = (d, b) => d.date >= b.from && d.date <= b.to;
   const mine = (d, b) => d.known.includes(b.name);
@@ -11921,18 +12041,31 @@ function ledgerDepositAudit(ledgers, bankDeposits) {
       canPending: simple, canComplete: simple && !!m0.row && m0.row.status === "미입금" && sum === ledgerRowTotal(m0.row) && !m0.row.settle });
   });
   stray.sort((a, b) => String(b.dep.date).localeCompare(String(a.dep.date)));
-  return { sure: sure.sort(byNew), amount: amount.sort(byNew), manual, wrong: wrong.sort(byNew), stray,
-    count: sure.length + amount.length + manual.length + wrong.length + stray.length, urgent: sure.length + amount.length + wrong.length + stray.length };
+  // ⑤ 미수금 연결이 끊긴 입금 — 입금은 「미수금 원장 입금 기록」으로 처리완료인데, 원장에 그 기록이 없다 (원장 줄만 지워진 경우)
+  const arOrphan = [];
+  if (clientAR) {
+    const arIds = new Set();
+    Object.values(clientAR || {}).forEach(v => (((v || {}).entries) || []).forEach(e => { if (e && e.id != null) arIds.add(String(e.id)); }));
+    // 원장 입금이 청구 마감(부분 입금)에 다 쓰여 사라진 것은 끊긴 게 아니다 — 그 돈은 마감된 청구에 들어가 있다
+    Object.values(ledgers || {}).forEach(m => (((m || {}).clients) || []).forEach(c => ((((c || {}).settle || {}).parts) || []).forEach(pt => { if (pt && pt.entryId != null) arIds.add(String(pt.entryId)); })));
+    items.forEach(x => {
+      if (x.status !== "done" || !x.link || x.link.kind !== "ar" || x.link.entryId == null || arIds.has(String(x.link.entryId))) return;
+      arOrphan.push({ key: `arorphan|${x.id}`, dep: { id: x.id, date: x.date || "", name: x.name || "", amount: Math.round(Number(x.amount) || 0), biz: depBizOf(x), client: x.client || "" } });
+    });
+    arOrphan.sort((a, b) => String(b.dep.date).localeCompare(String(a.dep.date)));
+  }
+  return { sure: sure.sort(byNew), amount: amount.sort(byNew), manual, wrong: wrong.sort(byNew), stray, arOrphan,
+    count: sure.length + amount.length + manual.length + wrong.length + stray.length + arOrphan.length, urgent: sure.length + amount.length + wrong.length + stray.length + arOrphan.length };
 }
 // 점검에서 고른 짝을 연결한다 — 장부(이미 입금완료)는 건드리지 않고, 입금만 그 청구에 붙여 처리완료로 바꾼다.
 // 저장하는 순간에도 그 입금이 아직 미처리일 때만 바꾼다.
 function applyAuditLinks(pairs, { setBankDeposits }) {
   const now = Date.now();
-  const linkOf = new Map(), mapAdd = {};
-  pairs.forEach(p => p.deps.forEach(d => { linkOf.set(d.id, { client: p.bill.name, link: { kind: "ledger", ym: p.bill.ym, clientId: String(p.bill.id) } }); const k = payablesNameNorm(d.name); if (k) mapAdd[k] = p.bill.name; }));
+  const linkOf = new Map(), mapPairs = [];
+  pairs.forEach(p => p.deps.forEach(d => { linkOf.set(d.id, { client: p.bill.name, link: { kind: "ledger", ym: p.bill.ym, clientId: String(p.bill.id) } }); mapPairs.push([d.name, p.bill.name]); }));
   setBankDeposits(prev => ({ ...(prev || {}),
     items: (((prev || {}).items) || []).map(x => linkOf.has(x.id) && x.status === "pending" ? { ...x, status: "done", client: linkOf.get(x.id).client, link: linkOf.get(x.id).link, doneAt: now } : x),
-    nameMap: { ...(((prev || {}).nameMap) || {}), ...mapAdd } }));
+    nameMap: depNameMapAdd((prev || {}).nameMap, mapPairs) }));
   return { bills: pairs.length, deps: linkOf.size };
 }
 function LedgerDepositAuditModal({ audit, onClose, onApply, onManual, onRematch, onAck, onStrayPending, onStrayComplete }) {
@@ -11970,6 +12103,14 @@ function LedgerDepositAuditModal({ audit, onClose, onApply, onManual, onRematch,
       <button type="button" disabled={!picked.length} onClick={() => picked.length && onApply(picked)} style={{ ...hrBtn(true), opacity: picked.length ? 1 : 0.4, cursor: picked.length ? "pointer" : "not-allowed" }}>고른 {picked.length}건 연결하기</button>
     </>}>
       <div style={{ fontSize: 13, color: "var(--text2)", lineHeight: 1.55 }}>장부는 「입금완료」인데 입금내역에서는 아직 미처리인 건을 찾았습니다. 연결하면 <b style={{ color: "var(--text1)" }}>입금내역의 입금만 그 청구에 붙어 처리완료</b>가 되고, 장부와 미수금 금액은 바뀌지 않습니다.</div>
+      {(audit.arOrphan || []).length > 0 && <><div style={h}>미수금 연결이 끊긴 입금 · {audit.arOrphan.length}건</div><div style={sub}>입금내역에서는 「미수금 원장에 입금으로 기록」해 처리완료인데, 미수금 원장에는 그 입금 기록이 없습니다(원장 줄만 지워진 경우). 입금을 미처리로 되돌린 뒤 다시 처리해 주세요.</div>
+        <div style={{ border: "1px solid var(--divider)", borderRadius: 12, overflow: "hidden" }}>{audit.arOrphan.map((p, i) => (
+          <div key={p.key} style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", padding: "9px 12px", borderTop: i ? "1px solid var(--divider)" : "none" }}>
+            <span style={{ flex: 1, minWidth: 160, fontSize: 13, fontWeight: 800, color: "var(--text1)", overflowWrap: "anywhere" }}>입금 {p.dep.date} · {p.dep.name}{p.dep.client ? <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text3)" }}> → {p.dep.client}</span> : null}</span>
+            <span style={{ fontSize: 13.5, fontWeight: 800, color: "var(--text1)", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>{W(p.dep.amount)}원</span>
+            <button type="button" onClick={() => onStrayPending(p)} style={{ ...hrBtn(false), height: 34, padding: "0 12px", fontSize: 12.5 }}>입금을 미처리로</button>
+          </div>
+        ))}</div></>}
       {audit.stray.length > 0 && <><div style={h}>입금은 처리완료인데 청구가 미입금이거나 없는 건 · {audit.stray.length}건</div><div style={sub}>입금내역에서는 그 청구로 받은 것으로 돼 있는데, 장부의 청구는 미입금이거나 지워졌습니다(저장이 한쪽만 됐거나 줄이 지워진 경우). 금액이 맞으면 청구를 입금완료로, 아니면 입금을 미처리로 되돌린 뒤 다시 맞춰 주세요.</div>
         <div style={{ border: "1px solid var(--divider)", borderRadius: 12, overflow: "hidden" }}>{audit.stray.map((p, i) => (
           <div key={p.key} style={{ padding: "9px 12px", borderTop: i ? "1px solid var(--divider)" : "none" }}>
@@ -12013,6 +12154,45 @@ function ledgerRowTies(bankDeposits, ym, c) {
   const viaSettle = linked.filter(x => x.link.entryId != null && partIds.has(x.link.entryId));
   const direct = linked.filter(x => !viaSettle.includes(x));
   return { linked, direct, multi: direct.filter(x => depLinkMonths(x.link).length > 1), any: linked.length > 0 || !!c.settle };
+}
+// ── 미수금 원장 줄에 묶인 입금 ──
+// 은행 입금을 「미수금 원장에 입금으로 기록」하면 원장 줄(id)과 입금내역의 입금(link.kind "ar", entryId)이 한 쌍이 된다.
+// 원장 줄만 지우거나 금액을 고치면 입금내역은 처리완료로 남아 어긋난다. 그래서 지우기 전에 묶인 입금을 같이 미처리로 되돌리고,
+// 그 원장 입금이 장부 청구를 닫는 데(부분 입금 마감) 일부라도 쓰였으면 여기서는 지우지 않는다(입금내역의 「되돌리기」로).
+function arEntryTies(name, ids, ledgers, bankDeposits) {
+  const key = (name || "").trim(), want = new Set((ids || []).map(String));
+  const deps = (((bankDeposits || {}).items) || []).filter(x => x && x.status === "done" && x.link && x.link.kind === "ar" && x.link.entryId != null && want.has(String(x.link.entryId)));
+  const settled = [];
+  Object.entries(ledgers || {}).forEach(([ym, m]) => (((m || {}).clients) || []).forEach(c => {
+    if (!c.settle || (c.name || "").trim() !== key) return;
+    if ((c.settle.parts || []).some(p => want.has(String(p.entryId)))) settled.push({ ym, row: c });
+  }));
+  return { deps, settled };
+}
+// 원장 줄 지우기 — 묶인 입금은 미처리로 함께 되돌린다. 확인을 받고, 마감에 쓰인 줄이면 막는다. 지웠으면 true
+function arDeleteEntries({ name, ids, ledgers, bankDeposits, setClientAR, setBankDeposits, ask, all }) {
+  const key = (name || "").trim(), W = (n) => Math.round(Math.abs(parseFloat(n) || 0)).toLocaleString();
+  const want = new Set((ids || []).map(String));
+  const t = arEntryTies(key, ids, ledgers, bankDeposits);
+  if (t.settled.length) {
+    window.alert(`"${key}" 미수금 원장의 입금 기록 중 일부가 ${t.settled.map(h => h.ym).join(", ")} 청구를 닫는 데 쓰였습니다.\n\n여기서 지우면 장부·입금내역·미수금이 서로 어긋납니다. 먼저 월별 장부에서 그 청구의 입금현황을 「미입금」으로 되돌리거나, 입금내역에서 그 입금을 「되돌리기」 해 주세요.`);
+    return false;
+  }
+  if (t.deps.length && !setBankDeposits) { window.alert("입금내역과 연결된 기록이라 여기서는 지울 수 없습니다. 입금내역에서 그 입금을 「되돌리기」 해 주세요."); return false; }
+  const lines = [ask];
+  if (t.deps.length) lines.push("", `이 중 ${t.deps.length}건은 입금내역의 은행 입금과 연결돼 있습니다 — 그 입금도 「미처리」로 함께 되돌립니다:`, ...t.deps.slice(0, 5).map(x => `· ${x.date || ""} ${x.name || ""} ${W(x.amount)}원`), ...(t.deps.length > 5 ? [`· 외 ${t.deps.length - 5}건`] : []));
+  if (!window.confirm(lines.join("\n"))) return false;
+  setClientAR(prev => {
+    const k = prev && prev[name] ? name : key;      // 예전 자료에 앞뒤 빈칸이 붙은 거래처 키도 그대로 찾는다
+    const cur = (prev || {})[k]; if (!cur) return prev;
+    if (all) { const next = { ...prev }; delete next[k]; return next; }
+    return { ...prev, [k]: { ...cur, entries: (cur.entries || []).filter(a => !want.has(String(a.id))) } };
+  });
+  if (t.deps.length) {
+    const depIds = new Set(t.deps.map(x => x.id));
+    setBankDeposits(prev => ({ ...(prev || {}), items: (((prev || {}).items) || []).map(x => depIds.has(x.id) && x.status === "done" && x.link && x.link.kind === "ar" ? { ...x, status: "pending", client: "", link: null } : x), nameMap: ((prev || {}).nameMap) || {} }));
+  }
+  return true;
 }
 // 청구 줄을 「연결 없는 미입금」으로 되돌린다 — 금액을 고치거나 줄을 지우기 전에, 묶인 입금이 갈 곳을 잃지 않게.
 //  · 마감 기록(settle)이 있으면 기록대로 되돌림(쓴 입금은 미수금 원장 입금으로)  · 바로 붙은 입금은 미처리로
@@ -12202,6 +12382,8 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
   // 「연결될 청구」 칸 내용 — 넓을 땐 따로 한 칸, 좁을 땐 거래처 버튼 아래
   const depLinkInfo = (t, dep) => !t.client ? (
     <span style={{ color: "var(--warning-text)" }}>거래처를 고르면 붙일 청구를 찾아드립니다</span>
+  ) : t.many ? (
+    <span style={{ color: "var(--warning-text)", fontWeight: 700 }}>금액이 맞는 청구가 여러 개 — 거래처를 눌러 직접 골라 주세요</span>
   ) : t.exact ? (
     <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
       <span style={{ color: "var(--text2)" }}>{t.exact.ym} 청구 <b style={{ color: "var(--text1)", fontVariantNumeric: "tabular-nums" }}>{fmt(t.exact.total)}원</b></span>
@@ -12268,9 +12450,9 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
 
   // 입금자명 → 추천 거래처 (저장된 매핑 우선, 없으면 이름 유사 매칭)
   const suggestClient = (depName) => {
-    const saved = nameMap[payablesNameNorm(depName)];
+    const saved = depSavedClient(nameMap, depName);
     if (saved) return saved;
-    return clientNames.find(n => payablesNameMatch(n, depName)) || "";
+    return clientNames.find(n => depNameMatch(n, depName)) || "";
   };
 
   // 거래처별 미입금 청구 (모든 월, 최신순) — 표의 모든 행이 이걸 조회하므로 한 번만 만들어 쓴다
@@ -12280,12 +12462,28 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
       ((((ledgers || {})[ym]) || {}).clients || []).forEach(c => {
         if (c.status !== "미입금") return;
         const n = (c.name || "").trim(); if (!n) return;
-        (by[n] = by[n] || []).push({ ym, id: c.id, total: parseFloat(c.total) || 0 });
+        (by[n] = by[n] || []).push({ ym, id: c.id, total: ledgerRowTotal(c) });
       });
     });
     return by;
   }, [ledgers]);
   const unpaidOf = (clientName) => unpaidCache[(clientName || "").trim()] || [];
+  // 처리 직전에 붙일 청구를 지금 장부로 다시 본다 — 처리 칸을 열어 둔 사이 청구가 닫혔거나, 이름·금액이 바뀌었거나, 합계 칸이 비었을 수 있다.
+  // { ok, rows: [{ym, id, total}], sum } 또는 { ok: false, why }
+  const liveBills = (tg, client) => {
+    const rows = [], key = (client || "").trim();
+    for (const t of tg) {
+      const c = ((((ledgers || {})[t.ym]) || {}).clients || []).find(x => String(x.id) === String(t.id));
+      if (!c) return { ok: false, why: `${t.ym} 청구가 장부에 없습니다` };
+      const nm = (c.name || "").trim();
+      if (key && nm !== key) return { ok: false, why: `${t.ym} 청구의 거래처가 「${nm}」(으)로 바뀌었습니다` };
+      if (c.status !== "미입금") return { ok: false, why: `${t.ym} "${nm}" 청구는 이미 「${c.status || "상태 없음"}」입니다` };
+      const total = ledgerRowTotal(c);
+      if (!(total > 0)) return { ok: false, why: `${t.ym} "${nm}" 청구 금액이 비어 있습니다 — 장부에서 금액을 먼저 넣어 주세요` };
+      rows.push({ ym: t.ym, id: c.id, total });
+    }
+    return { ok: true, rows, sum: rows.reduce((a, r) => a + r.total, 0) };
+  };
 
   // ── 거래처 요약 (입금내역에서 업체명을 누르면 바로 뜨는 패널) ──
   // 장부(월별 청구·입금)와 이 거래처의 은행 입금내역을 한 화면에 모아 보여준다.
@@ -12314,19 +12512,20 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
     const deps = items.filter(x => {
       const c = (x.client || "").trim();
       if (c) return c === name;
-      return x.status !== "done" && payablesNameMatch(name, x.name);
+      return x.status !== "done" && depNameMatch(name, x.name);
     }).sort(depNewestFirst);
     const ar = (clientAR || {})[name] || null;
     const arBalance = ar ? (ar.entries || []).reduce((a, e) => a + (e.type === "입금" ? -1 : 1) * (parseFloat(e.amount) || 0), parseFloat(ar.opening) || 0) : null;
     return { name, months, billed, paid, unpaid, deps, arBalance };
   }, [clientPeek, ledgers, items, clientAR]);
   // 거래처/금액이 정해졌을 때 기본 연결 대상: 금액이 정확히 일치하는 미입금 청구 우선
+  // 금액이 1원까지 맞는 청구가 하나뿐일 때만 그 청구를 미리 고른다. 여럿이면 ""(사람이 고름), 없으면 미수금 원장 기록.
   const defaultLinkFor = (clientName, amount) => {
-    const ups = unpaidOf(clientName);
-    const exact = ups.find(u => Math.round(u.total) === Math.round(amount));
-    if (!exact) { const combo = depBillCombo(ups, amount); if (combo) return depComboLink(combo); }
-    const pick = exact || ups[0];
-    return pick ? `led|${pick.ym}|${pick.id}` : "ar";
+    const hit = depExactTarget(unpaidOf(clientName), amount);
+    if (hit.many) return "";
+    if (hit.bill) return `led|${hit.bill.ym}|${hit.bill.id}`;
+    if (hit.combo) return depComboLink(hit.combo);
+    return "ar";
   };
 
   // ── 엑셀 업로드 파싱 ──
@@ -12455,7 +12654,7 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
         };
         const gapFix = new Map();
         rest.forEach(x => {
-          const g = gapRowFor(items, biz, x.date, x.amount, used);
+          const g = gapRowFor(items, biz, x.date, x.amount, used, x.time);
           if (g) { used.add(g.id); gapFix.set(g.id, x); return; }
           if (takeApi(x)) { apiSkipped.push(x); return; }
           fresh.push({ id: ++base, ...strip(x), biz, status: "pending", client: "", link: null });
@@ -12476,12 +12675,14 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
           ...(prev || {}),
           items: [
             ...((((prev || {}).items) || []).map(x => {
-              if (gapFix.has(x.id) && x.src === "gap") { const f = gapFix.get(x.id); const { gapFrom, src, ...keep } = x; return { ...keep, date: f.date, time: f.time || "", name: f.name, memo: f.memo || "" }; }
+              // 엑셀로 채운 「문자 누락」 줄은 엑셀 줄이 된다 — ext(gap|…)를 떼어 나중에 들어오는 자동수집 건과 짝지어지게 하고, 빈틈은 「처리됨」에 남긴다
+              if (gapFix.has(x.id) && x.src === "gap") { const f = gapFix.get(x.id); const { gapFrom, gapFromAt, gapToAt, src, ext, ...keep } = x; return { ...keep, date: f.date, time: f.time || "", name: f.name, memo: f.memo || "" }; }
               return rename.has(x.id) ? { ...x, name: rename.get(x.id).name, memo: x.memo || rename.get(x.id).alt } : x;
             })),
             ...fresh,
           ].sort((a, b) => String(b.date||"").localeCompare(String(a.date||"")) || (a.id - b.id)),
           nameMap: ((prev || {}).nameMap) || {},
+          ...gapOkWith(prev, (((prev || {}).items) || []).filter(x => gapFix.has(x.id) && x.src === "gap" && String(x.ext || "").startsWith("gap|")).map(x => x.ext.slice(4))),
         }));
         const parts = [];
         if (fresh.length) parts.push(`입금 ${fresh.length}건 가져왔습니다`);
@@ -12514,14 +12715,20 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
   const completeDeposit = (dep, pickClient, pickLink) => {
     const name = (pickClient || "").trim();
     if (!name) { showToast("거래처를 선택하세요"); return; }
+    if (!pickLink) { showToast("연결할 항목을 고르세요 — 금액이 맞는 청구가 여러 개입니다"); return; }
+    const curDep = allItems.find(x => x.id === dep.id);
+    if (!curDep || curDep.status !== "pending") { showToast("이 입금은 이미 처리됐거나 지워졌습니다"); setOpenId(null); return; }
     let link = { kind: "none" };
     let tg = depLinkTargets(pickLink);
+    // 처리 직전에 청구를 다시 본다 — 이미 닫혔거나 금액이 비었으면 붙이지 않는다
+    const lv = tg.length ? liveBills(tg, name) : null;
+    if (lv && !lv.ok) { showToast(`처리하지 않았습니다 — ${lv.why}`); return; }
+    if (tg.length > 1 && lv.sum !== Math.round(Number(dep.amount) || 0)) { showToast(`여러 달 묶음은 청구 합계가 입금액과 1원까지 같을 때만 붙일 수 있습니다 (청구 합계 ${fmt(lv.sum)}원 · 입금 ${fmt(dep.amount)}원)`); return; }
     // 금액이 다른 청구에 붙이는 경우 — 그대로 「입금완료」로 만들면 덜 받은 청구가 닫히거나 더 받은 돈이 사라진다.
     //  더 많으면: 청구를 닫고 남는 돈을 선입금으로 남긴다 / 적으면: 청구는 미입금으로 두고 미수금 원장에 입금으로 적는다
     if (tg.length === 1) {
-      const u = unpaidOf(name).find(x => x.ym === tg[0].ym && String(x.id) === String(tg[0].id));
-      const total = u ? Math.round(u.total) : null, amt = Math.round(Number(dep.amount) || 0);
-      if (total != null && total > 0 && amt !== total) {
+      const total = lv.rows[0].total, amt = Math.round(Number(dep.amount) || 0);
+      if (amt !== total) {
         if (amt > total) {
           if (!window.confirm(`입금 ${fmt(amt)}원이 ${tg[0].ym} 청구 ${fmt(total)}원보다 ${fmt(amt - total)}원 많습니다.\n\n· ${tg[0].ym} 청구는 입금완료로 닫습니다\n· 남는 ${fmt(amt - total)}원은 미수금 원장에 선입금으로 남겨 다음 청구에서 뺍니다\n\n계속할까요?`)) return;
           applyLedgerPayMatch({ name, row: { ym: tg[0].ym, id: tg[0].id, total }, sel: [depAsPayCand(dep)], mode: "exact", clientAR }, { setLedgers, setClientAR, setBankDeposits });
@@ -12551,7 +12758,7 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
     setBankDeposits(prev => ({
       ...(prev || {}),
       items: (((prev || {}).items) || []).map(x => x.id === dep.id ? { ...x, status: "done", client: name, link, doneAt: Date.now() } : x),
-      nameMap: { ...(((prev || {}).nameMap) || {}), [payablesNameNorm(dep.name)]: name },
+      nameMap: depNameMapAdd((prev || {}).nameMap, [[dep.name, name]]),
     }));
     setOpenId(null);
     markJustDone([dep.id]);
@@ -12565,7 +12772,7 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
     if (link.entryId != null && (link.kind === "ledger" || link.kind === "ar")) {
       const hit = [];
       Object.entries(ledgers || {}).forEach(([ym, m]) => ((m && m.clients) || []).forEach(c => {
-        if (c.settle && (c.settle.parts || []).some(p => p.entryId === link.entryId) && (c.name || "").trim() === (dep.client || "").trim()) hit.push({ ym, row: c });
+        if (c.settle && (c.settle.parts || []).some(p => p.entryId === link.entryId) && String(c.settle.name || c.name || "").trim() === (dep.client || "").trim()) hit.push({ ym, row: c });
       }));
       if (hit.length) {
         const others = hit.reduce((a, h) => a + (h.row.settle.parts || []).filter(p => p.entryId !== link.entryId).length, 0);
@@ -12714,10 +12921,8 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
     items.forEach(x => {
       if (x.status === "done") { const ms = depLinkMonths(x.link).map(k => k.ym); if (ms.length) m[x.id] = ms; return; }
       const client = (sugMap[x.id] || "").trim(); if (!client) return;
-      const ups = unpaidCache[client] || [];
-      const exact = ups.find(u => Math.round(u.total) === Math.round(x.amount));
-      if (exact) { m[x.id] = [exact.ym]; return; }
-      const combo = depBillCombo(ups, x.amount); if (combo) m[x.id] = combo.map(u => u.ym);
+      const hit = depExactTarget(unpaidCache[client] || [], x.amount);
+      if (hit.bill) m[x.id] = [hit.bill.ym]; else if (hit.combo) m[x.id] = hit.combo.map(u => u.ym);
     });
     return m;
   }, [items, sugMap, unpaidCache]);
@@ -12821,13 +13026,16 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
   }, [selKey]);
   const bulkUnpaid = React.useMemo(() => unpaidOf(bulkClient), [bulkClient, ledgers]);
   // 합계가 정확히 맞는 청구 (반올림 원 단위) — 한 달이 없으면 여러 달 묶음
-  const bulkMatch = bulkUnpaid.find(u => Math.round(u.total) === Math.round(selectedPendingTotal));
-  const bulkCombo = bulkMatch ? null : depBillCombo(bulkUnpaid, selectedPendingTotal);
+  // 합계와 1원까지 맞는 청구가 하나뿐일 때만 미리 고른다 — 여럿이면 비워 두고 사람이 고른다, 없으면 미수금 원장 기록
+  const bulkHit = depExactTarget(bulkUnpaid, selectedPendingTotal);
+  const bulkMatch = bulkHit.bill || null;
+  const bulkCombo = bulkHit.combo || null;
   useEffect(() => {
     if (!bulkClient) { setBulkLink(""); return; }
-    if (bulkMatch) setBulkLink(`led|${bulkMatch.ym}|${bulkMatch.id}`);
+    if (bulkHit.many) setBulkLink("");
+    else if (bulkMatch) setBulkLink(`led|${bulkMatch.ym}|${bulkMatch.id}`);
     else if (bulkCombo) setBulkLink(depComboLink(bulkCombo));
-    else setBulkLink(bulkUnpaid[0] ? `led|${bulkUnpaid[0].ym}|${bulkUnpaid[0].id}` : "ar");
+    else setBulkLink("ar");
   }, [bulkClient, selKey, bulkUnpaid.length]);
   const bulkTarget = bulkLink.startsWith("led|")
     ? bulkUnpaid.find(u => `led|${u.ym}|${u.id}` === bulkLink)
@@ -12845,15 +13053,22 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
     if (!name) { showToast("거래처를 선택하세요"); return; }
     const rows = selectedPending;
     if (rows.length === 0) return;
+    if (!bulkLink) { showToast("연결할 청구를 고르세요 — 합계가 맞는 청구가 여러 개입니다"); return; }
     if (bulkOdd.length && !window.confirm(`선택한 입금 ${rows.length}건 중 ${bulkOdd.length}건은 입금자 이름이 다른 거래처로 읽힙니다.\n\n${bulkOdd.slice(0, 5).map(o => `· ${o.x.date} ${o.x.name} ${fmt(o.x.amount)}원 → ${o.as}`).join("\n")}${bulkOdd.length > 5 ? `\n· 외 ${bulkOdd.length - 5}건` : ""}\n\n그래도 모두 「${name}」 입금으로 처리할까요?`)) return;
     let link = null;
     let asAR = false;   // 합계가 청구액보다 적으면 청구를 닫지 않고 미수금 원장에 입금으로만 적는다
     const btg = depLinkTargets(bulkLink);
     if (btg.length) {
-      const ym = bulkTarget ? bulkTarget.ym : btg.map(x => x.ym).join(" + ");
-      if (bulkDiff !== 0 && btg.length === 1 && bulkTarget && Math.round(bulkTarget.total) > 0) {
+      // 처리 직전에 청구를 지금 장부로 다시 본다 (이미 닫혔거나 금액이 비었으면 붙이지 않는다)
+      const lv = liveBills(btg, name);
+      if (!lv.ok) { showToast(`처리하지 않았습니다 — ${lv.why}`); return; }
+      const ym = btg.map(x => x.ym).join(" + ");
+      const bulkDiff = Math.round(selectedPendingTotal) - lv.sum;
+      // 여러 달 묶음은 합계가 1원까지 같을 때만 — 금액이 다른 입금으로 청구를 입금완료로 만들지 않는다
+      if (bulkDiff !== 0 && btg.length > 1) { showToast(`여러 달 묶음은 합계가 1원까지 같을 때만 붙일 수 있습니다 (청구 합계 ${fmt(lv.sum)}원 · 선택 합계 ${fmt(selectedPendingTotal)}원)`); return; }
+      if (bulkDiff !== 0) {
         // 합계가 청구액과 다름 — 그대로 닫지 않는다 (입금 맞추기와 같은 규칙)
-        const total = Math.round(bulkTarget.total);
+        const total = lv.rows[0].total;
         const cands = rows.map(depAsPayCand).sort((a, b) => String(a.date).localeCompare(String(b.date)) || String(a.time).localeCompare(String(b.time)) || String(a.id).localeCompare(String(b.id)));
         if (bulkDiff > 0) {
           const plan = ledgerPayPlan(total, cands);
@@ -12866,9 +13081,7 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
         }
         if (!window.confirm(`선택한 ${rows.length}건 합계 ${fmt(selectedPendingTotal)}원이 ${ym} 청구 ${fmt(total)}원보다 ${fmt(-bulkDiff)}원 적습니다.\n\n· 청구는 「미입금」으로 둡니다 (덜 받은 청구를 닫지 않습니다)\n· 이 입금들은 미수금 원장에 「입금」으로 적어 미수금에서 뺍니다\n· 나머지가 들어와 합이 맞으면 그때 청구를 닫을 수 있습니다\n\n계속할까요?`)) return;
         asAR = true;
-      } else if (bulkDiff !== 0 && !window.confirm(
-        `선택한 ${rows.length}건 합계 ${fmt(selectedPendingTotal)}원이\n${ym} 청구액 ${fmt(bulkTarget ? bulkTarget.total : 0)}원보다 ${fmt(Math.abs(bulkDiff || 0))}원 ${(bulkDiff || 0) > 0 ? "많습니다" : "적습니다"}.\n\n그래도 입금완료 처리할까요?`
-      )) return;
+      }
     }
     if (btg.length && !asAR) {
       setLedgers(prev => {
@@ -12894,8 +13107,7 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
       rows.forEach(r => { linkOf[r.id] = { kind: "none" }; });
     }
     setBankDeposits(prev => {
-      const nm = { ...(((prev || {}).nameMap) || {}) };
-      rows.forEach(r => { nm[payablesNameNorm(r.name)] = name; });
+      const nm = depNameMapAdd((prev || {}).nameMap, rows.map(r => [r.name, name]));
       return {
         ...(prev || {}),
         items: (((prev || {}).items) || []).map(x => linkOf[x.id] ? { ...x, status: "done", client: name, link: linkOf[x.id], doneAt: Date.now() } : x),
@@ -12916,21 +13128,39 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
 
   // 자동으로 장부 청구에 붙이는 것은 금액이 정확히 맞을 때뿐이다.
   // 안 그러면 소액 입금 한 건으로 큰 청구가 통째로 입금완료가 되어버린다.
+  // 금액이 같은 청구(또는 합이 맞는 묶음)가 둘 이상이면 many — 추천하지 않고(link "") 사람이 고르게 한다
   const targetFor = (dep, clientName) => {
     const client = (clientName || "").trim();
-    if (!client) return { client: "", link: "", exact: null, near: null };
+    if (!client) return { client: "", link: "", exact: null, near: null, many: 0 };
     const ups = unpaidOf(client);
-    const exact = ups.find(u => Math.round(u.total) === Math.round(dep.amount)) || null;
-    if (!exact) { const combo = depBillCombo(ups, dep.amount); if (combo) return { client, link: depComboLink(combo), exact: depComboAsBill(combo), near: null }; }
-    return { client, link: exact ? `led|${exact.ym}|${exact.id}` : "ar", exact, near: exact ? null : (ups[0] || null) };
+    const hit = depExactTarget(ups, dep.amount);
+    if (hit.many) return { client, link: "", exact: null, near: null, many: hit.many };
+    if (hit.combo) return { client, link: depComboLink(hit.combo), exact: depComboAsBill(hit.combo), near: null, many: 0 };
+    if (hit.bill) return { client, link: `led|${hit.bill.ym}|${hit.bill.id}`, exact: hit.bill, near: null, many: 0 };
+    return { client, link: "ar", exact: null, near: ups[0] || null, many: 0 };
   };
   const autoTargetOf = (dep) => targetFor(dep, sugMap[dep.id]);
 
   // 여러 건을 한 번에 — 장부/미수금/입금내역을 각각 한 번씩만 갱신한다 (429건 × 3회 setState 방지)
+  // 처리할 줄 정하기 — 추천이 애매한 줄(link "")은 빼고, 한 청구를 둘 이상의 입금이 가리키면 어느 입금인지 모르니 모두 뺀다(사람이 고른다).
+  // 붙일 청구는 지금 장부로 다시 본다(아직 미입금이고 금액이 1원까지 같은지). { plan, skipped }
+  const planRows = (rows, resolve) => {
+    const cand = [], skipped = [];
+    rows.forEach(r => { const t = resolve(r); if (t && t.client && t.link) cand.push({ row: r, client: t.client, link: t.link }); else skipped.push(r); });
+    const billCnt = new Map();
+    cand.forEach(p => depLinkTargets(p.link).forEach(t => { const k = `${t.ym}|${t.id}`; billCnt.set(k, (billCnt.get(k) || 0) + 1); }));
+    const plan = cand.filter(p => {
+      const tg = depLinkTargets(p.link);
+      if (!tg.length) return true;
+      const ok = !tg.some(t => billCnt.get(`${t.ym}|${t.id}`) > 1) && (() => { const lv = liveBills(tg, p.client); return lv.ok && lv.sum === Math.round(Number(p.row.amount) || 0); })();
+      if (!ok) skipped.push(p.row);
+      return ok;
+    });
+    return { plan, skipped };
+  };
   const completeRows = (rows, resolve) => {
-    const plan = [];
-    rows.forEach(r => { const t = resolve(r); if (t && t.client) plan.push({ row: r, client: t.client, link: t.link }); });
-    if (!plan.length) return 0;
+    const { plan } = planRows(rows, resolve);
+    if (!plan.length) return [];
 
     const ledgerHits = {};
     plan.forEach(p => { depLinkTargets(p.link).forEach(({ ym, id }) => { (ledgerHits[ym] = ledgerHits[ym] || new Set()).add(String(id)); }); });
@@ -12966,8 +13196,7 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
       });
     }
     setBankDeposits(prev => {
-      const nm = { ...(((prev || {}).nameMap) || {}) };
-      plan.forEach(p => { nm[payablesNameNorm(p.row.name)] = p.client; });
+      const nm = depNameMapAdd((prev || {}).nameMap, plan.map(p => [p.row.name, p.client]));
       return {
         ...(prev || {}),
         items: (((prev || {}).items) || []).map(x => linkOf[x.id] ? { ...x, status: "done", client: clientOf[x.id], link: linkOf[x.id], doneAt: Date.now() } : x),
@@ -12981,7 +13210,9 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
   const confirmOne = (dep, clientName) => {
     const t = clientName != null ? targetFor(dep, clientName) : autoTargetOf(dep);
     if (!t.client) { openProcess(dep); showToast("거래처를 먼저 고르세요"); return; }
+    if (t.many) { setFocusMode(false); openProcess(dep); showToast(`"${t.client}"에 금액이 맞는 청구가 여러 개입니다 — 어느 청구인지 직접 골라 주세요`); return; }
     const doneIds = completeRows([dep], () => t);
+    if (!doneIds.length) { showToast("처리하지 않았습니다 — 붙일 청구가 이미 닫혔거나 금액이 바뀌었습니다. 다시 확인해 주세요"); return; }
     lastDoneRef.current = dep.id;
     markJustDone(doneIds);
     showToast(`${fmt(dep.amount)}원 → "${t.client}" 입금완료`, "success");
@@ -13001,15 +13232,19 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
   const doneTotal = done.reduce((s, x) => s + (parseFloat(x.amount) || 0), 0);
   const confirmAllSuggested = () => {
     if (!pendingSug.length) return;
-    const exactN = pendingSug.filter(x => autoTargetOf(x).exact).length;
+    const { plan, skipped } = planRows(pendingSug, autoTargetOf);
+    const exactN = plan.filter(p => depLinkTargets(p.link).length).length;
+    if (!plan.length) { showToast(`바로 처리할 수 있는 건이 없습니다 — ${skipped.length}건은 금액이 맞는 청구가 여러 개이거나 같은 청구에 입금이 여러 건이라 직접 골라야 합니다`); return; }
     if (!window.confirm(
-      `추천이 잡힌 ${pendingSug.length}건 ${fmt(pendingSugTotal)}원을 입금완료 처리합니다.\n\n` +
+      `추천이 잡힌 ${pendingSug.length}건 중 ${plan.length}건 ${fmt(plan.reduce((a, p) => a + (parseFloat(p.row.amount) || 0), 0))}원을 입금완료 처리합니다.\n\n` +
       `· 청구액과 금액이 정확히 일치하는 ${exactN}건 — 그 달 장부를 입금완료로 바꿉니다\n` +
-      `· 나머지 ${pendingSug.length - exactN}건 — 미수금 원장에 입금으로 기록합니다 (장부 청구는 건드리지 않습니다)\n\n계속할까요?`
+      `· 나머지 ${plan.length - exactN}건 — 미수금 원장에 입금으로 기록합니다 (장부 청구는 건드리지 않습니다)\n` +
+      (skipped.length ? `· ${skipped.length}건은 건너뜁니다 — 금액이 맞는 청구가 여러 개이거나, 같은 청구에 금액이 맞는 입금이 여러 건이라 사람이 골라야 합니다\n` : "") +
+      `\n계속할까요?`
     )) return;
     const doneIds = completeRows(pendingSug, autoTargetOf);
     markJustDone(doneIds);
-    showToast(`${doneIds.length}건 입금완료 처리했습니다`, "success");
+    showToast(`${doneIds.length}건 입금완료 처리했습니다${pendingSug.length - doneIds.length ? ` · ${pendingSug.length - doneIds.length}건은 직접 골라 주세요` : ""}`, "success");
   };
 
   // ── 미수금 원장에 쌓인 입금이 어느 달 청구액과 맞는지 ──
@@ -13053,7 +13288,8 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
   const focusQueue = shownSorted.filter(x => x.status === "pending");
   const focusDep = focusQueue.length ? focusQueue[Math.min(focusIdx, focusQueue.length - 1)] : null;
   const focusRef = useRef({});
-  focusRef.current = { dep: focusDep, len: focusQueue.length, pick: focusPick };
+  // 키 처리는 처음 켤 때 한 번 등록된다 — 그때의 함수(옛 장부·입금 자료를 쥔 것)를 부르지 않게, 그릴 때마다 최신 함수를 담아 둔다
+  focusRef.current = { dep: focusDep, len: focusQueue.length, pick: focusPick, confirmOne, undoLast, removeDeposit };
   const focusDepId = focusDep ? focusDep.id : null;
   useEffect(() => { setFocusPick(focusDepId != null ? (sugMap[focusDepId] || "") : ""); }, [focusDepId]);
   useEffect(() => {
@@ -13064,7 +13300,7 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
         if (e.key === "Escape") e.target.blur();
         return;
       }
-      const { dep, len, pick } = focusRef.current;
+      const { dep, len, pick, confirmOne, undoLast, removeDeposit } = focusRef.current;
       const k = e.key;
       if (k === "Enter") { if (dep) { e.preventDefault(); confirmOne(dep, pick); } }
       else if (k === "ArrowRight" || k === "s" || k === "S" || k === "ㄴ") { e.preventDefault(); setFocusIdx(i => Math.min(i + 1, Math.max(0, len - 1))); }
@@ -13188,7 +13424,7 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
                     </>
                   ) : (
                     <>
-                      <div style={{ fontSize: 15, fontWeight: 700, color: "var(--text1)", marginTop: 8 }}>{t && t.client ? "미수금 원장에 입금 기록" : "거래처를 고르면 정해집니다"}</div>
+                      <div style={{ fontSize: 15, fontWeight: 700, color: t && t.many ? "var(--warning-text)" : "var(--text1)", marginTop: 8 }}>{t && t.many ? `금액이 맞는 청구가 여러 개 — 직접 골라 주세요` : t && t.client ? "미수금 원장에 입금 기록" : "거래처를 고르면 정해집니다"}</div>
                       {t && t.near && (
                         <div style={{ fontSize: 11.5, color: "var(--text3)", marginTop: 6 }}>
                           {t.near.ym} 청구 {fmt(t.near.total)}원 · 차액 {fmt(Math.abs(Math.round(focusDep.amount) - Math.round(t.near.total)))}원 — 금액이 달라 장부는 건드리지 않습니다
@@ -13600,6 +13836,7 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
             <div style={{ minWidth: 260, flex: "2 1 300px" }}>
               <label style={{ fontSize: 11, fontWeight: 700, color: "var(--text3)", display: "block", marginBottom: 4 }}>연결할 청구 (월)</label>
               <select value={bulkLink} onChange={e => setBulkLink(e.target.value)} style={{ width: "100%", height: 38, fontSize: 13 }}>
+                {bulkLink === "" && <option value="">{bulkHit.many ? "— 합계가 맞는 청구가 여러 개예요 · 골라 주세요 —" : "— 연결할 청구를 골라 주세요 —"}</option>}
                 {bulkUnpaid.length === 0 && <option value="ar">미입금 청구 없음 — 미수금 원장에 입금 기록</option>}
                 {bulkCombo && <option value={depComboLink(bulkCombo)}>✓ 합계 일치 · {bulkCombo.map(u => u.ym).join(" + ")} 청구 {fmt(depComboAsBill(bulkCombo).total)}원 → 모두 입금완료</option>}
                 {bulkUnpaid.map(u => (
@@ -13782,7 +14019,7 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
                                 </td>}
                                 <td style={{ padding: "8px 12px", textAlign: "center", whiteSpace: "nowrap" }}>
                                   <span style={{ display: "inline-flex", gap: 4, alignItems: "center" }}>
-                                    <button onClick={() => confirmOne(dep)} disabled={!t.client} title={t.exact ? "청구액과 일치 — 그 달 장부를 입금완료로" : "미수금 원장에 입금으로 기록"}
+                                    <button onClick={() => confirmOne(dep)} disabled={!t.client} title={t.many ? "금액이 맞는 청구가 여러 개 — 눌러서 직접 고르기" : t.exact ? "청구액과 일치 — 그 달 장부를 입금완료로" : "미수금 원장에 입금으로 기록"}
                                       style={{ height: 28, padding: "0 12px", borderRadius: 8, cursor: t.client ? "pointer" : "not-allowed", fontFamily: "inherit", fontSize: 12, fontWeight: 700, opacity: t.client ? 1 : 0.4,
                                         border: t.exact ? "1px solid #03B26C" : "1px solid var(--border)",
                                         background: t.exact ? "#03B26C" : "var(--surface)",
@@ -14016,7 +14253,7 @@ function LedgerTab({ ledgers, setLedgers, clientAR = {}, setClientAR, yearlyReve
   const [showPaidHistory, setShowPaidHistory] = useViewState("ledger.paidOpen", () => new Set(), { revive: (x) => new Set(x) }); // 완납 내역 펼친 거래처 id 목록
   const payToggle = useLedgerPayToggle({ ledgers, setLedgers, clientAR, setClientAR, bankDeposits, setBankDeposits });
   // 장부만 완료로 바꾸고 입금내역은 미처리로 남은 건 — 한꺼번에 찾아 맞춘다
-  const depAudit = React.useMemo(() => ledgerDepositAudit(ledgers, bankDeposits), [ledgers, bankDeposits]);
+  const depAudit = React.useMemo(() => ledgerDepositAudit(ledgers, bankDeposits, clientAR), [ledgers, bankDeposits, clientAR]);
   const [auditOpen, setAuditOpen] = useState(false);
 
   // 거래처별 AR 헬퍼: 거래처명을 키로 사용 → 모든 월에서 공유됨
@@ -14198,9 +14435,13 @@ function LedgerTab({ ledgers, setLedgers, clientAR = {}, setClientAR, yearlyReve
     const supply = parseFloat(draft.supply) || 0;
     const tax = parseFloat(draft.tax) || (supply * 0.1);
     const total = parseFloat(draft.total) || (supply + tax);
-    updateMonth(cs => [...cs, { id: uid(), name: draft.name.trim(), supply, tax, total, status: draft.status, memo: draft.memo.trim(), ar: [] }]);
+    // 「입금완료」로 등록하면 미입금으로 넣은 뒤 입금현황 단추와 같은 길(입금 맞추기)로 넘긴다 — 장부만 완료가 되지 않게
+    const paidNow = draft.status === "입금완료";
+    const row = { id: uid(), name: draft.name.trim(), supply, tax, total, status: paidNow ? "미입금" : draft.status, memo: draft.memo.trim(), ar: [] };
+    updateMonth(cs => [...cs, row]);
     setDraft({ name:"", supply:"", tax:"", total:"", status:"미입금", memo:"" });
     setShowForm(false);
+    if (paidNow) payToggle.request(selectedYM, row);
   };
 
   // 입금현황 단추 — 완료로 바꿀 땐 그 거래처의 미처리 입금을 같이 맞추고, 되돌릴 땐 묶인 입금도 같이 되돌린다 (useLedgerPayToggle)
@@ -14222,6 +14463,28 @@ function LedgerTab({ ledgers, setLedgers, clientAR = {}, setClientAR, yearlyReve
     const flip = !!orig && orig.status !== editDraft.status && paySt(orig.status) && paySt(editDraft.status);
     const amtChanged = !!orig && ledgerRowTotal(orig) !== Math.round(total);
     const tie = orig ? payToggle.ties(selectedYM, orig) : { any: false, direct: [], multi: [] };
+    // 부분 입금으로 닫은 청구(마감 기록)는 이름을 바꾸지 않는다 — 되돌릴 때 미수금이 다른 이름으로 돌아가 두 번 잡힌다
+    if (orig && orig.settle && String(orig.name || "").trim() !== String(editDraft.name || "").trim()) {
+      window.alert(`[${selectedYM}] "${orig.name}" 은 부분 입금으로 닫은 청구라 거래처 이름을 바꿀 수 없습니다.\n\n바꾸려면 먼저 입금현황 단추로 「미입금」으로 되돌린 뒤 이름을 고치고, 입금을 다시 맞춰 주세요.`);
+      return;
+    }
+    // 「입금완료」가 끼는 상태 변경(법인 거래 ↔ 입금완료)은 여기서 바로 하지 않는다 — 입금현황 단추와 같은 길로만
+    if (orig && orig.status !== editDraft.status && !flip && editDraft.status === "입금완료") {
+      window.alert(`[${selectedYM}] "${orig.name}" — 「${orig.status || "상태 없음"}」에서 바로 「입금완료」로 바꿀 수 없습니다.\n\n장부만 완료가 되면 입금내역과 어긋납니다. 상태를 「미입금」으로 저장한 뒤 입금현황 단추를 눌러 입금을 맞춰 주세요.`);
+      return;
+    }
+    if (orig && orig.status === "입금완료" && editDraft.status !== "입금완료" && !flip && tie.any) {
+      // 입금완료 → 법인 거래 등: 묶인 입금을 먼저 풀고(미처리 · 부분 입금은 원장 입금으로) 상태를 바꾼다
+      if (tie.multi.length) { window.alert("이 청구는 여러 달을 한 번에 받은 입금에 묶여 있어 상태를 바로 바꿀 수 없습니다.\n\n입금내역에서 그 입금을 「되돌리기」 한 뒤 바꿔 주세요."); return; }
+      if (!window.confirm(`[${selectedYM}] "${orig.name}" 은 입금이 연결된 청구입니다.\n\n상태를 「${editDraft.status}」(으)로 바꾸면\n· 연결된 입금은 ${orig.settle ? "미수금 원장의 입금 기록으로 돌려놓습니다" : "입금내역에서 「미처리」로 되돌립니다"}\n\n계속할까요?`)) return;
+      payToggle.reopen(selectedYM, orig);
+      const note = (orig.settle && orig.settle.note) || "";
+      const memoKeep = note ? String(editDraft.memo || "").split(" · " + note).join("").split(note).join("").trim() : (editDraft.memo || "");
+      updateMonth(cs => cs.map(c => { if (c.id !== editId) return c; const { settle, linkAck, ...rest } = { ...c, ...editDraft }; return { ...rest, memo: memoKeep, supply, tax, total, status: editDraft.status }; }));
+      cancelEdit();
+      showToast(`${selectedYM} "${orig.name}" 상태를 「${editDraft.status}」(으)로 바꾸고 연결된 입금을 풀었습니다`, "info");
+      return;
+    }
     // 입금이 묶인 청구의 금액을 바꾸면 「받은 돈 = 청구액」이 깨진다 → 묶인 입금을 풀고 미입금으로 되돌린 뒤 금액을 고친다
     if (orig && amtChanged && tie.any) {
       if (tie.multi.length) { window.alert("이 청구는 여러 달을 한 번에 받은 입금에 묶여 있어 금액을 바로 고칠 수 없습니다.\n\n입금내역에서 그 입금을 「되돌리기」 한 뒤 고쳐 주세요."); return; }
@@ -14501,14 +14764,11 @@ function LedgerTab({ ledgers, setLedgers, clientAR = {}, setClientAR, yearlyReve
     });
     setArDraft({ type:"청구", desc:"", amount:"", date:"", memo:"" });
   };
+  // 지우기 전에 확인 — 은행 입금과 묶인 줄이면 그 입금도 미처리로 함께 되돌린다 (arDeleteEntries)
   const deleteAR = (clientName, arId) => {
     const key = (clientName || "").trim();
     if (!key) return;
-    setClientAR(prev => {
-      const cur = prev[key];
-      if (!cur) return prev;
-      return { ...prev, [key]: { ...cur, entries: (cur.entries||[]).filter(a => a.id !== arId) } };
-    });
+    arDeleteEntries({ name: key, ids: [arId], ledgers, bankDeposits, setClientAR, setBankDeposits, ask: "이 미수금 내역을 삭제할까요?" });
   };
   const updateAR = (clientName, arId, patch) => {
     const key = (clientName || "").trim();
@@ -14631,7 +14891,16 @@ function LedgerTab({ ledgers, setLedgers, clientAR = {}, setClientAR, yearlyReve
         }
 
         if (newClients.length === 0) { showToast("가져올 데이터가 없습니다."); return; }
-        if (!window.confirm(`📂 ${file.name}\n${importedYM}에 ${newClients.length}곳을 가져옵니다.\n${ledgers[importedYM] ? "(기존 데이터를 덮어씁니다)" : ""}\n진행할까요?`)) return;
+        // 그 달을 통째로 새 번호로 덮어쓰므로, 입금이 연결됐거나 부분 입금으로 닫은 청구가 있으면 덮어쓰지 않는다 —
+        // 연결된 처리완료 입금·마감 기록(settle)이 갈 곳을 잃어 장부·입금내역·미수금이 어긋난다
+        const oldRows = ((ledgers[importedYM] || {}).clients) || [];
+        const tiedRows = oldRows.filter(c => payToggle.ties(importedYM, c).any);
+        if (tiedRows.length) {
+          window.alert(`📂 ${file.name}\n\n${importedYM} 장부에는 입금이 연결된 청구가 ${tiedRows.length}곳 있어 엑셀로 덮어쓸 수 없습니다.\n${tiedRows.slice(0, 6).map(c => `· ${c.name} ${ledgerRowTotal(c).toLocaleString()}원${c.settle ? " (부분 입금으로 닫음)" : ""}`).join("\n")}${tiedRows.length > 6 ? `\n· 외 ${tiedRows.length - 6}곳` : ""}\n\n덮어쓰면 연결된 입금이 갈 곳을 잃습니다. 먼저 그 청구들의 입금현황을 「미입금」으로 되돌리거나(입금은 미처리로 돌아갑니다), 판매 현황 맞추기로 금액만 맞춰 주세요.`);
+          return;
+        }
+        const paidIn = newClients.filter(c => c.status === "입금완료");
+        if (!window.confirm(`📂 ${file.name}\n${importedYM}에 ${newClients.length}곳을 가져옵니다.\n${ledgers[importedYM] ? `(기존 ${oldRows.length}곳을 모두 지우고 덮어씁니다)\n` : ""}${paidIn.length ? `\n⚠️ 엑셀에서 「입금완료」인 ${paidIn.length}곳은 입금내역의 입금과 연결 없이 완료로 들어옵니다 — 그 입금은 입금내역에서 미처리로 남으니, 가져온 뒤 「장부·입금내역 맞춤 점검」으로 맞춰 주세요.\n` : ""}\n진행할까요?`)) return;
         setLedgers(prev => ({ ...prev, [importedYM]: { clients: newClients } }));
         setSelectedYM(importedYM);
         showToast(`✅ ${importedYM}에 ${newClients.length}곳 가져왔습니다!`);
@@ -15669,17 +15938,21 @@ function ARDetailView({ ledgers, setLedgers, clientAR, setClientAR, darkMode, fo
     setArDraft({ type:"청구", desc:"", amount:"", date:"", memo:"" });
   };
   const deleteAR = (name, arId) => {
-    if (!window.confirm("이 내역을 삭제할까요?")) return;
-    setClientAR(prev => {
-      const cur = prev[name];
-      if (!cur) return prev;
-      return { ...prev, [name]: { ...cur, entries: (cur.entries||[]).filter(a => a.id !== arId) } };
-    });
+    arDeleteEntries({ name, ids: [arId], ledgers, bankDeposits, setClientAR, setBankDeposits, ask: "이 내역을 삭제할까요?" });
   };
   const startEditAR = (e) => { setEditArId(e.id); setEditArDraft({ ...e }); };
   const cancelEditAR = () => { setEditArId(null); setEditArDraft(null); };
   const saveEditAR = (name) => {
     if (!editArDraft || !editArDraft.amount) { showToast("금액 필수"); return; }
+    // 은행 입금과 묶인 줄(또는 청구 마감에 쓰인 줄)은 금액·종류를 여기서 바꾸지 않는다 — 입금내역·장부와 어긋난다. 내용·날짜·메모는 고칠 수 있다.
+    const orig = ((((clientAR || {})[name]) || {}).entries || []).find(a => a.id === editArId);
+    if (orig && (Math.round(parseFloat(orig.amount) || 0) !== Math.round(parseFloat(editArDraft.amount) || 0) || orig.type !== editArDraft.type)) {
+      const t = arEntryTies(name, [orig.id], ledgers, bankDeposits);
+      if (t.deps.length || t.settled.length) {
+        window.alert(`이 기록은 ${t.deps.length ? `입금내역의 은행 입금(${t.deps.map(x => `${x.date || ""} ${Math.round(Number(x.amount) || 0).toLocaleString()}원`).join(", ")})` : ""}${t.deps.length && t.settled.length ? "과 " : ""}${t.settled.length ? `${t.settled.map(h => h.ym).join(", ")} 청구 마감` : ""}에 연결돼 있어 금액·종류를 여기서 바꿀 수 없습니다.\n\n입금내역에서 그 입금을 「되돌리기」 한 뒤 다시 처리해 주세요. (내용·날짜·메모는 고칠 수 있습니다)`);
+        return;
+      }
+    }
     setClientAR(prev => {
       const cur = prev[name];
       if (!cur) return prev;
@@ -15690,12 +15963,8 @@ function ARDetailView({ ledgers, setLedgers, clientAR, setClientAR, darkMode, fo
     cancelEditAR();
   };
   const deleteAllForClient = (name) => {
-    if (!window.confirm(`${name}의 모든 미수금 내역을 삭제할까요?\n복구 불가능합니다.`)) return;
-    setClientAR(prev => {
-      const next = { ...prev };
-      delete next[name];
-      return next;
-    });
+    const ids = ((((clientAR || {})[name]) || {}).entries || []).map(a => a.id);
+    arDeleteEntries({ name, ids, ledgers, bankDeposits, setClientAR, setBankDeposits, all: true, ask: `${name}의 모든 미수금 내역을 삭제할까요?\n복구 불가능합니다.` });
   };
 
   // 시안 B — 한 거래처의 전 기간 원장을 오른쪽 패널에서 통으로 본다.
@@ -16772,7 +17041,7 @@ function TreasuryTab({ accounts, setAccounts, investments, setInvestments, cashF
   const [invClose, setInvClose] = useState(null);    // { id, accountId, amount, date, addBalance } — 만기·매도 돈을 통장으로
   const [showClosedInv, setShowClosedInv] = useViewState("treasury.closedInv", false);
   const [showCfForm, setShowCfForm] = useState(false);
-  const [cfDraft, setCfDraft] = useState({ accountId:"", client:"", type:"입금", amount:"", category:"", date: new Date().toISOString().slice(0,10), memo:"" });
+  const [cfDraft, setCfDraft] = useState({ accountId:"", client:"", type:"입금", amount:"", category:"", date: kstTodayYmd(), memo:"" });
   const [cfClientFilter, setCfClientFilter] = useViewState("treasury.cfClient", ""); // 거래처별 합산 보기 — 선택된 거래처
   // ── 통장 관리 화면 상태 ──
   // 고른 통장·기간은 다음에 들어와도 그대로 (탭을 오가며 보는 화면이라)
@@ -16977,7 +17246,7 @@ function TreasuryTab({ accounts, setAccounts, investments, setInvestments, cashF
   };
   const startEditAcct = (a) => { setEditAcctId(a.id); setEditAcctDraft({...a, balance: String(a.balance)}); };
   const saveEditAcct = () => {
-    setAccounts(prev => prev.map(a => a.id === editAcctId ? { ...editAcctDraft, balance: parseFloat(editAcctDraft.balance)||0 } : a));
+    setAccounts(prev => prev.map(a => sameAcc(a.id, editAcctId) ? { ...editAcctDraft, balance: parseFloat(editAcctDraft.balance)||0 } : a));
     setEditAcctId(null); setEditAcctDraft(null);
   };
   const deleteAcct = (id) => { if (window.confirm("이 계좌를 삭제할까요?")) setAccounts(prev => prev.filter(a => a.id !== id)); };
@@ -17023,7 +17292,7 @@ function TreasuryTab({ accounts, setAccounts, investments, setInvestments, cashF
         id: inv.id,
         dest: lastDest === "inv" && others.length ? "inv" : (accounts.length ? "account" : (others.length ? "inv" : "account")),
         toInvId: others.some(i => i.id === lastInv) ? lastInv : (others[0] ? others[0].id : null),
-        accountId: accounts.some(a => a.id === lastAcct) ? lastAcct : (accounts[0] ? accounts[0].id : ""),
+        accountId: (accOf(lastAcct) || accounts[0] || { id: "" }).id,
         amount: String(gross > 0 ? pr + net : Math.round(cur)),
         date: inv.maturityDate && inv.maturityDate <= today ? inv.maturityDate : today,
         addBalance: true,
@@ -17054,13 +17323,14 @@ function TreasuryTab({ accounts, setAccounts, investments, setInvestments, cashF
       showToast(`${inv.name} ${fmt(amt)}원 → ${target.name} (원금·평가액에 더함)`, "success");
       return;
     }
-    const acct = accounts.find(a => a.id === invClose.accountId);
+    // 선택 상자는 통장 id 를 문자열로 돌려준다 → sameAcc 로 비교 (=== 이면 숫자 id 통장을 못 찾아 저장이 안 됐다)
+    const acct = accOf(invClose.accountId);
     if (!acct) { showToast("받을 통장을 골라 주세요"); return; }
     const date = invClose.date || plistToday();
     const matured = inv.maturityDate && inv.maturityDate <= date;
     const cfId = uid();
     setCashFlows(prev => [...prev, { id: cfId, accountId: acct.id, client: inv.name, type: "입금", amount: amt, category: "투자 회수", date, memo: `${inv.type} ${matured ? "만기" : "회수"}` }]);
-    if (invClose.addBalance) setAccounts(prev => prev.map(a => a.id === acct.id ? { ...a, balance: (parseFloat(a.balance)||0) + amt } : a));
+    if (invClose.addBalance) setAccounts(prev => prev.map(a => sameAcc(a.id, acct.id) ? { ...a, balance: (parseFloat(a.balance)||0) + amt } : a));
     setInvestments(prev => prev.map(i => i.id === inv.id ? {
       ...invWithValue(i, amt, date),
       closedAt: date, closedAmount: amt, closedAccountId: acct.id, closedAccountName: acct.name, closedCfId: cfId, closedBalanceAdded: !!invClose.addBalance,
@@ -17088,7 +17358,7 @@ function TreasuryTab({ accounts, setAccounts, investments, setInvestments, cashF
     }
     if (!window.confirm(`「${inv.name}」을(를) 다시 투자 중으로 되돌릴까요?\n\n${inv.closedAccountName || "통장"} 입금 기록${inv.closedBalanceAdded ? "과 잔액에 더했던 " + fmt(inv.closedAmount) + "원" : ""}도 함께 되돌립니다.`)) return;
     if (inv.closedCfId) setCashFlows(prev => prev.filter(c => c.id !== inv.closedCfId));
-    if (inv.closedBalanceAdded && inv.closedAccountId) setAccounts(prev => prev.map(a => a.id === inv.closedAccountId ? { ...a, balance: (parseFloat(a.balance)||0) - (parseFloat(inv.closedAmount)||0) } : a));
+    if (inv.closedBalanceAdded && inv.closedAccountId) setAccounts(prev => prev.map(a => sameAcc(a.id, inv.closedAccountId) ? { ...a, balance: (parseFloat(a.balance)||0) - (parseFloat(inv.closedAmount)||0) } : a));
     setInvestments(prev => prev.map(i => {
       if (i.id !== inv.id) return i;
       const { closedAt, closedAmount, closedAccountId, closedAccountName, closedCfId, closedBalanceAdded, closedPrev, ...rest } = i;
@@ -17105,7 +17375,7 @@ function TreasuryTab({ accounts, setAccounts, investments, setInvestments, cashF
     if (cfDraft.accountId) {
       setAccounts(prev => prev.map(a => sameAcc(a.id, cfDraft.accountId) ? { ...a, balance: (parseFloat(a.balance)||0) + (cfDraft.type === "입금" ? amt : -amt) } : a));
     }
-    setCfDraft({ accountId:"", client:"", type:"입금", amount:"", category:"", date: new Date().toISOString().slice(0,10), memo:"" });
+    setCfDraft({ accountId:"", client:"", type:"입금", amount:"", category:"", date: kstTodayYmd(), memo:"" });
     setShowCfForm(false);
   };
   const deleteCf = (id) => {
@@ -17194,7 +17464,7 @@ function TreasuryTab({ accounts, setAccounts, investments, setInvestments, cashF
       {/* 2) 통장 관리 */}
       {subTab === "accounts" && (() => {
         // ── 통장 관리: 통장 카드 + 날짜별 거래 피드 (디자인 제안 2) ──
-        const focusAcc = acctFocus !== "all" ? accounts.find(a => a.id === acctFocus) : null;
+        const focusAcc = acctFocus !== "all" ? accOf(acctFocus) : null;
         const focusId = focusAcc ? focusAcc.id : "all";
         const now = new Date();
         const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
@@ -17352,7 +17622,7 @@ function TreasuryTab({ accounts, setAccounts, investments, setInvestments, cashF
               }
               const bg = hexOk(a.color);
               const fg = tmTextOn(bg);
-              const on = focusId === a.id;
+              const on = sameAcc(focusId, a.id);
               const net = monthNet([a.id]);
               const lt = lastTx(a.id);
               const idle = tracksAccounts && (!lt || lt < since90);
@@ -21790,7 +22060,7 @@ function StockTab({ stock, setStock, materials = [], darkMode, focusSearch = nul
       history.push({ updatedAt: stock.updatedAt || "", fileName: stock.fileName || "", qty: qtyMap });
       if (history.length > 8) history = history.slice(-8);
     }
-    setStock({ items: newItems, updatedAt: new Date().toISOString().slice(0, 16).replace("T", " "), fileName: preview.fileName, history });
+    setStock({ items: newItems, updatedAt: new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 16).replace("T", " ") /* 서버(이카운트 연동)와 같은 한국 시각 */, fileName: preview.fileName, history });
     setPreview(null);
   };
 
@@ -22304,7 +22574,7 @@ function PayablesView({ supplier, fabricIntakes, setFabricIntakes, payables, set
   const W = (n) => Math.round(n).toLocaleString();
   const opening = parseFloat(cfg.openingBalance) || 0;
   const openDate = cfg.openingDate || "";
-  const today = new Date().toISOString().slice(0, 10);
+  const today = kstTodayYmd();
   const [draft, setDraft] = useState({ type: "pay", date: today, amount: "", memo: "" });
   const [showOpening, setShowOpening] = useState(false); // 기초 설정 접기/펼치기
 
@@ -22384,7 +22654,7 @@ function PayablesView({ supplier, fabricIntakes, setFabricIntakes, payables, set
   // 매입 당시 단가를 함께 실어, 나중에 단가표가 바뀌어도 그때 값이 남게 한다.
   const exportPayablesExcel = () => {
     if (!ledger.length && !opening) { showToast("내보낼 내역이 없습니다."); return; }
-    const today = new Date().toISOString().slice(0, 10);
+    const today = kstTodayYmd();
     const border = { top:{style:"thin",color:{rgb:"E5E7EB"}}, bottom:{style:"thin",color:{rgb:"E5E7EB"}}, left:{style:"thin",color:{rgb:"E5E7EB"}}, right:{style:"thin",color:{rgb:"E5E7EB"}} };
     const titleStyle = { font:{bold:true,sz:16}, alignment:{horizontal:"center",vertical:"center"} };
     const headerStyle = { font:{bold:true,color:{rgb:"FFFFFF"},sz:12}, fill:{fgColor:{rgb:"1E293B"}}, alignment:{horizontal:"center",vertical:"center"}, border };
@@ -22624,7 +22894,7 @@ function PayablesView({ supplier, fabricIntakes, setFabricIntakes, payables, set
   );
 }
 
-function InventoryTab({ fabricIntakes, setFabricIntakes, materials, laborItems = [], purchaseSubTabs = [], setPurchaseSubTabs, purchaseDateMemos = {}, setPurchaseDateMemos, focusSupplier = null, clearFocusSupplier, darkMode, apiKey = "", payables = {}, setPayables, cashFlows = [] }) {
+function InventoryTab({ fabricIntakes, setFabricIntakes, purchaseOrders = [], setPurchaseOrders, materials, laborItems = [], purchaseSubTabs = [], setPurchaseSubTabs, purchaseDateMemos = {}, setPurchaseDateMemos, focusSupplier = null, clearFocusSupplier, darkMode, apiKey = "", payables = {}, setPayables, cashFlows = [] }) {
   // 매입 서브탭: "dashboard" (종합 대시보드) | "all" (전체) | supplier name | "summary" (총합계)
   // 다른 메인 탭 갔다 와도(컴포넌트 unmount) 보던 거래처 탭 유지 — localStorage에 저장.
   // 저장된 거래처 탭이 삭제된 경우엔 dashboard로 폴백.
@@ -22957,7 +23227,7 @@ function InventoryTab({ fabricIntakes, setFabricIntakes, materials, laborItems =
         : activeSubTab === "summary"
           ? <PurchaseSummaryView fabricIntakes={fabricIntakes} totalSumRef={totalSumRef} monthlyTrendRef={monthlyTrendRef} matPieRef={matPieRef} darkMode={darkMode} setActiveSubTab={setActiveSubTab} />
           : activeSubTab === "all"
-            ? <PurchaseListView fabricIntakes={fabricIntakes} setFabricIntakes={setFabricIntakes} materials={materials} laborItems={laborItems} purchaseDateMemos={purchaseDateMemos} setPurchaseDateMemos={setPurchaseDateMemos} darkMode={darkMode} filterSupplier="" apiKey={apiKey} purchaseSubTabs={purchaseSubTabs} setPurchaseSubTabs={setPurchaseSubTabs} />
+            ? <PurchaseListView fabricIntakes={fabricIntakes} setFabricIntakes={setFabricIntakes} purchaseOrders={purchaseOrders} setPurchaseOrders={setPurchaseOrders} materials={materials} laborItems={laborItems} purchaseDateMemos={purchaseDateMemos} setPurchaseDateMemos={setPurchaseDateMemos} darkMode={darkMode} filterSupplier="" apiKey={apiKey} purchaseSubTabs={purchaseSubTabs} setPurchaseSubTabs={setPurchaseSubTabs} />
             : (
               <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 {/* 거래처 탭 내부 뷰 전환: 입고 내역 ↔ 미지급 정산(결제원장) */}
@@ -22973,7 +23243,7 @@ function InventoryTab({ fabricIntakes, setFabricIntakes, materials, laborItems =
                 </div>
                 {supplierView === "payables"
                   ? <PayablesView supplier={activeSubTab} fabricIntakes={fabricIntakes} setFabricIntakes={setFabricIntakes} payables={payables} setPayables={setPayables} darkMode={darkMode} />
-                  : <PurchaseListView fabricIntakes={fabricIntakes} setFabricIntakes={setFabricIntakes} materials={materials} laborItems={laborItems} purchaseDateMemos={purchaseDateMemos} setPurchaseDateMemos={setPurchaseDateMemos} darkMode={darkMode} filterSupplier={activeSubTab} apiKey={apiKey} purchaseSubTabs={purchaseSubTabs} setPurchaseSubTabs={setPurchaseSubTabs} />}
+                  : <PurchaseListView fabricIntakes={fabricIntakes} setFabricIntakes={setFabricIntakes} purchaseOrders={purchaseOrders} setPurchaseOrders={setPurchaseOrders} materials={materials} laborItems={laborItems} purchaseDateMemos={purchaseDateMemos} setPurchaseDateMemos={setPurchaseDateMemos} darkMode={darkMode} filterSupplier={activeSubTab} apiKey={apiKey} purchaseSubTabs={purchaseSubTabs} setPurchaseSubTabs={setPurchaseSubTabs} />}
               </div>
             )
       }
@@ -23586,7 +23856,37 @@ function InvoiceIntakeModal({ onClose, fabricIntakes = [], setFabricIntakes, sup
   );
 }
 
-function PurchaseListView({ fabricIntakes, setFabricIntakes, materials, laborItems = [], purchaseDateMemos = {}, setPurchaseDateMemos, darkMode, filterSupplier, apiKey = "", purchaseSubTabs = [], setPurchaseSubTabs }) {
+// 매입 행 중 발주 관리의 입고 기록과 묶인 것 — 입고 건 링크(sourceRcptId)가 있거나 발주 입고로 자동 생성된 행.
+// 이런 행만 지우면 발주 품목의 입고 건(rcv)이 남아, 다음에 입고를 저장할 때 지운 행이 되살아난다.
+const intakePoLinked = (r, pos) => !!(r && r.sourcePoId && (r.sourceRcptId || r.autoFromPO)
+  && (pos || []).some(p => String(p.id) === String(r.sourcePoId)));
+// 지운 매입 행(rows)에 맞춰 발주 품목의 입고 건을 같이 뺀다. 입고 누계(receivedQty)도 다시 맞춘다.
+function poDropLinkedReceipts(pos, rows) {
+  return (pos || []).map(po => {
+    const mine = (rows || []).filter(r => String(r.sourcePoId) === String(po.id));
+    if (!mine.length) return po;
+    let touched = false;
+    const items = (po.items || []).map((it, i) => {
+      const key = it.id != null ? String(it.id) : po.id + "#" + i;
+      const hit = mine.filter(r => String(r.sourcePoItemId || "") === key);
+      if (!hit.length) return it;
+      if ((it.rcv || []).length) {
+        const gone = new Set(hit.filter(r => r.sourceRcptId).map(r => String(r.sourceRcptId)));
+        const rcv = it.rcv.filter(x => !gone.has(String(x.id)));
+        if (rcv.length === it.rcv.length) return it;
+        touched = true;
+        const total = rcv.reduce((s2, x) => s2 + (parseFloat(x.qty) || 0), 0);
+        return { ...it, rcv, receivedQty: rcv.length ? String(total) : "" };
+      }
+      // 예전 누계 방식(입고 건 없이 receivedQty 만) 품목의 자동 행 → 누계를 비운다
+      if (hit.some(r => r.autoFromPO && !r.sourceRcptId) && it.receivedQty) { touched = true; return { ...it, receivedQty: "" }; }
+      return it;
+    });
+    return touched ? { ...po, items, updatedAt: Date.now() } : po;
+  });
+}
+
+function PurchaseListView({ fabricIntakes, setFabricIntakes, purchaseOrders = [], setPurchaseOrders, materials, laborItems = [], purchaseDateMemos = {}, setPurchaseDateMemos, darkMode, filterSupplier, apiKey = "", purchaseSubTabs = [], setPurchaseSubTabs }) {
   const [moveTarget, setMoveTarget] = useState(""); // 선택 항목 거래처 이동 대상
   // 날짜 그룹 메모 인라인 편집 상태
   const [editingMemoKey, setEditingMemoKey] = React.useState(null);
@@ -23637,26 +23937,26 @@ function PurchaseListView({ fabricIntakes, setFabricIntakes, materials, laborIte
   const [filterFrom, setFilterFrom] = useState("");
   const [filterTo, setFilterTo] = useState("");
   // 빠른 기간 선택 헬퍼
+  // 날짜는 한국 날짜 글자(YYYY-MM-DD)로만 계산한다 — 예전엔 한국 자정을 toISOString()(UTC)으로 바꿔 「이번 달」이 전달 말일부터 잡혔다
   const setRangePreset = (preset) => {
-    const today = new Date();
-    const fmt = (d) => d.toISOString().slice(0,10);
-    const todayStr = fmt(today);
+    const todayStr = kstTodayYmd();
+    const ym = todayStr.slice(0, 7), yr = Number(todayStr.slice(0, 4));
     let from = "", to = "";
     if (preset === "thisMonth") {
-      from = fmt(new Date(today.getFullYear(), today.getMonth(), 1));
+      from = `${ym}-01`;
       to = todayStr;
     } else if (preset === "lastMonth") {
-      from = fmt(new Date(today.getFullYear(), today.getMonth()-1, 1));
-      to = fmt(new Date(today.getFullYear(), today.getMonth(), 0)); // 지난달 마지막 일
+      from = `${ymShift(ym, -1)}-01`;
+      to = ymMonthEnd(ymShift(ym, -1)); // 지난달 마지막 일
     } else if (preset === "last3") {
-      from = fmt(new Date(today.getFullYear(), today.getMonth()-2, 1));
+      from = `${ymShift(ym, -2)}-01`;
       to = todayStr;
     } else if (preset === "thisYear") {
-      from = `${today.getFullYear()}-01-01`;
+      from = `${yr}-01-01`;
       to = todayStr;
     } else if (preset === "lastYear") {
-      from = `${today.getFullYear()-1}-01-01`;
-      to = `${today.getFullYear()-1}-12-31`;
+      from = `${yr-1}-01-01`;
+      to = `${yr-1}-12-31`;
     }
     setFilterFrom(from); setFilterTo(to);
   };
@@ -23676,7 +23976,7 @@ function PurchaseListView({ fabricIntakes, setFabricIntakes, materials, laborIte
   // 스키마는 그대로 (각 fabricIntakes row = 1품목). UI만 매입일을 그룹 키로 사용.
   const blankItem = () => ({ id: uid(), materialName:"", customMaterial:"", qty:"", unit:"yard", unitPrice:"", status:"주문완료", note:"" });
   const [newBatch, setNewBatch] = useState(() => ({
-    date: new Date().toISOString().slice(0,10),
+    date: kstTodayYmd(),
     supplier: filterSupplier || "",
     inspector: "",
     items: [blankItem()],
@@ -23689,7 +23989,7 @@ function PurchaseListView({ fabricIntakes, setFabricIntakes, materials, laborIte
   }));
   const addItemRow = () => setNewBatch(p => ({ ...p, items: [...p.items, blankItem()] }));
   const removeItemRow = (id) => setNewBatch(p => p.items.length <= 1 ? p : ({ ...p, items: p.items.filter(it => it.id !== id) }));
-  const resetBatch = () => setNewBatch({ date: new Date().toISOString().slice(0,10), supplier: filterSupplier || "", inspector: "", items: [blankItem()] });
+  const resetBatch = () => setNewBatch({ date: kstTodayYmd(), supplier: filterSupplier || "", inspector: "", items: [blankItem()] });
   const batchTotal = newBatch.items.reduce((s,it) => s + (parseFloat(it.unitPrice||0) * parseFloat(it.qty||0)), 0);
   // 입력 중인 품목들의 총 수량 — 단위가 섞이면 단위별로 (예: 717벌 + 40yard)
   const batchQtyText = (() => {
@@ -23880,21 +24180,32 @@ function PurchaseListView({ fabricIntakes, setFabricIntakes, materials, laborIte
 
   const toggleSelect = (id) => setSelectedIds(prev => { const n = new Set(prev); if (n.has(id)) n.delete(id); else n.add(id); return n; });
   const clearSelection = () => setSelectedIds(new Set());
+  // 매입 행 지우기 — 발주 입고와 묶인 행이 있으면 발주서의 입고 건도 같이 지울지 묻는다.
+  // [취소]면 아무것도 지우지 않는다 (매입 행만 지우면 다음 입고 저장 때 되살아나 둘이 어긋난다).
+  const removeIntakeRows = (ids, msg, again) => {
+    const linked = fabricIntakes.filter(r => ids.has(r.id) && intakePoLinked(r, purchaseOrders));
+    const note = linked.length && setPurchaseOrders
+      ? `\n\n이 중 ${linked.length}건은 발주 관리의 입고 기록에서 만들어진 행입니다.\n발주서의 입고 건도 함께 지웁니다 (발주 입고 수량이 그만큼 줄어듭니다).\n둘 다 그대로 두려면 [취소]를 누르세요.`
+      : "";
+    if (!window.confirm(msg + note)) return false;
+    if (again && !window.confirm(again)) return false;
+    if (linked.length && setPurchaseOrders) setPurchaseOrders(prev => poDropLinkedReceipts(prev, linked));
+    setFabricIntakes(prev => prev.filter(r => !ids.has(r.id)));
+    return true;
+  };
   const deleteSelected = () => {
     if (selectedIds.size === 0) return;
-    if (!window.confirm(`선택한 ${selectedIds.size}건의 입고 기록을 삭제할까요?\n이 작업은 되돌릴 수 없습니다.`)) return;
-    setFabricIntakes(prev => prev.filter(r => !selectedIds.has(r.id)));
+    if (!removeIntakeRows(new Set(selectedIds), `선택한 ${selectedIds.size}건의 입고 기록을 삭제할까요?\n이 작업은 되돌릴 수 없습니다.`)) return;
     clearSelection();
   };
   const deleteAll = () => {
     if (fabricIntakes.length === 0) return;
-    if (!window.confirm(`전체 입고 기록 ${fabricIntakes.length}건을 삭제할까요?\n이 작업은 되돌릴 수 없습니다.`)) return;
-    if (!window.confirm(`⚠️ 한 번 더 확인합니다.\n전체 입고 기록 ${fabricIntakes.length}건 삭제 후 복구 불가능합니다.`)) return;
-    setFabricIntakes([]);
+    if (!removeIntakeRows(new Set(fabricIntakes.map(r => r.id)), `전체 입고 기록 ${fabricIntakes.length}건을 삭제할까요?\n이 작업은 되돌릴 수 없습니다.`,
+      `⚠️ 한 번 더 확인합니다.\n전체 입고 기록 ${fabricIntakes.length}건 삭제 후 복구 불가능합니다.`)) return;
     clearSelection();
   };
 
-  const thisMonth = new Date().toISOString().slice(0,7);
+  const thisMonth = kstTodayYmd().slice(0,7);
   const thisMoComp = supplierFiltered.filter(r=>r.date?.startsWith(thisMonth)&&["입고완료","검수완료"].includes(r.status)).length;
 
   // 상태를 뺀 나머지 필터 결과 — 파이프라인은 이걸 세야 모든 단계가 다 보인다
@@ -24874,7 +25185,7 @@ function PurchaseListView({ fabricIntakes, setFabricIntakes, materials, laborIte
                   <td style={{padding:"11px 12px",textAlign:"center"}}><span style={{display:"inline-block",padding:"3px 9px",borderRadius:100,fontSize:11,fontWeight:800,background:sc+"22",color:sc,whiteSpace:"nowrap"}}>{r.status}</span></td>
                   <td style={{padding:"11px 12px",textAlign:"center",whiteSpace:"nowrap"}}>
                     <button onClick={()=>startEdit(r)} title="수정" style={{background:"none",border:"none",cursor:"pointer",color:"var(--accent)",marginRight:6,fontFamily:"inherit"}}><Icon name="edit" size={14}/></button>
-                    <button onClick={()=>{ if(window.confirm(`이 입고 기록을 삭제할까요?\n${r.date} · ${r.materialName}`)) setFabricIntakes(prev=>prev.filter(x=>x.id!==r.id)); }} title="삭제" style={{background:"none",border:"none",cursor:"pointer",color:"var(--negative-text)",fontFamily:"inherit"}}><Icon name="close" size={14} style={{verticalAlign:"middle"}}/></button>
+                    <button onClick={()=>removeIntakeRows(new Set([r.id]), `이 입고 기록을 삭제할까요?\n${r.date} · ${r.materialName}`)} title="삭제" style={{background:"none",border:"none",cursor:"pointer",color:"var(--negative-text)",fontFamily:"inherit"}}><Icon name="close" size={14} style={{verticalAlign:"middle"}}/></button>
                   </td>
                 </tr>);
               })}
@@ -26142,6 +26453,10 @@ function App() {
   const [quoteQty, setQuoteQty] = useState(() => load("frw_quote_qty", {}));
   useEffect(() => { save("frw_quote_qty", quoteQty); }, [quoteQty]);
   const qtyOf = (id) => { const n = parseFloat(quoteQty[id]); return (!isNaN(n) && n > 0) ? n : 1; };
+  // 견적 단가는 원 단위로 먼저 반올림하고, 금액·합계는 그 반올림한 단가로 계산한다
+  // (반올림 전 단가로 곱하면 「단가 × 수량」과 금액·합계가 1원씩 어긋났다 — 화면 표·견적서 문서·저장 기록이 같은 값이 되게)
+  const quoteUnit = (c) => Math.round(c.finalPrice || 0);
+  const quoteAmt = (c, q) => Math.round(quoteUnit(c) * q);
   const setQty = (id, v) => setQuoteQty(m => ({ ...m, [id]: v }));
 
   const [historyView, setHistoryView] = useState(() => load("frw_quote_history_view", "list")); // board | list
@@ -26838,20 +27153,38 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
     clearTimeout(poRcvTimers.current[tkey]);
     poRcvTimers.current[tkey] = setTimeout(() => syncReceiptsToIntake(poId, itemIdx), 0);
   };
-  // 발주 품목에 대응하는 기존 매입 행 찾기 (인덱스 반환, 없으면 -1).
-  // 링크가 정확한 행 → '매입 전송'으로 만든 행(품목 링크 없음) → 수기 입력 행 순서로 넓혀 가며 찾는다.
-  // 이 폴백이 없으면 이미 적어둔 매입(예: 6월)을 못 찾아 날짜가 오늘로 바뀌고 행이 중복 생성된다.
-  const findIntakeIdxForItem = (arr, po, it, itemKey) => {
-    const rows = arr || [];
+  // 발주와 연결 안 된 수기 매입 행 중 「이번 입고 건」이 확실한 것 하나 찾기 (없거나 애매하면 -1).
+  // 같은 공급처·같은 원단이라도 옛 매입(예: 3월분)을 이번 발주분으로 잡아 수량·날짜·단가를 덮어쓰던 일이 있었다.
+  // 그래서 수량이 딱 맞고(날짜가 있으면 날짜도), 발주일보다 앞서지 않고, 후보가 하나뿐일 때만 잇는다.
+  const findManualIntakeIdx = (rows, po, it, qty, date) => {
     const nm = (it.name || "").trim();
     const sup = (po.supplier?.name || "").trim();
+    const q = parseFloat(qty);
+    if (!nm || !(q > 0)) return -1;
+    const od = (po.orderDate || String(po.dateStr || "").replaceAll(".", "-")).slice(0, 10);
+    const hits = [];
+    (rows || []).forEach((r, i) => {
+      if (r.sourcePoId || r.sourceRcptId || r.autoFromPO) return;
+      if ((r.materialName || "").trim() !== nm || (r.supplier || "").trim() !== sup) return;
+      if (parseFloat(r.qty) !== q) return;
+      if (date && r.date !== date) return;
+      if (od && r.date && r.date < od) return;
+      hits.push(i);
+    });
+    return hits.length === 1 ? hits[0] : -1;
+  };
+  // 발주 품목에 대응하는 기존 매입 행 찾기 (인덱스 반환, 없으면 -1).
+  // 링크가 정확한 행 → '매입 전송'으로 만든 행(품목 링크 없음) 순서로 찾는다.
+  // want({qty,date})를 주면 마지막으로 수기 입력 행도 보되, 위 findManualIntakeIdx 의 엄격한 조건으로만 본다.
+  const findIntakeIdxForItem = (arr, po, it, itemKey, want) => {
+    const rows = arr || [];
+    const nm = (it.name || "").trim();
     let i = rows.findIndex(r => r.sourcePoId === po.id && String(r.sourcePoItemId || "") === itemKey && !r.sourceRcptId);
     if (i >= 0) return i;
     i = rows.findIndex(r => r.sourcePoId === po.id && !r.sourcePoItemId && !r.sourceRcptId && (r.materialName || "").trim() === nm);
     if (i >= 0) return i;
-    if (!nm) return -1;
-    i = rows.findIndex(r => !r.sourcePoId && !r.sourceRcptId && (r.materialName || "").trim() === nm && (r.supplier || "").trim() === sup);
-    return i;
+    if (!nm || !want) return -1;
+    return findManualIntakeIdx(rows, po, it, want.qty, want.date);
   };
 
   // 한 품목의 입고 건들을 매입 배열(arr)에 반영한다. arr 를 그 자리에서 고치고 바뀌었는지만 알려준다.
@@ -26883,7 +27216,12 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
       const q = parseFloat(rc.qty);
       if (isNaN(q) || q <= 0) return;
       const ix = arr.findIndex(r => r.sourcePoId === po.id && String(r.sourcePoItemId || "") === itemKey && String(r.sourceRcptId || "") === String(rc.id));
-      if (ix >= 0) {
+      // 손으로 먼저 적어 둔 같은 입고(수량·날짜가 딱 맞는 행이 하나뿐)면 새로 만들지 않고 연결만 한다 — 값은 그대로 둔다
+      const mx = ix >= 0 ? -1 : findManualIntakeIdx(arr, po, it, q, rc.date || "");
+      if (mx >= 0) {
+        arr[mx] = { ...arr[mx], sourcePoId: po.id, sourcePoItemId: itemKey, sourceRcptId: rc.id };
+        changed = true;
+      } else if (ix >= 0) {
         const cur = arr[ix];
         if (parseFloat(cur.qty) === q && (!rc.date || cur.date === rc.date)) return;
         arr[ix] = { ...cur, qty: String(q), date: rc.date || cur.date, status: "입고완료",
@@ -26891,7 +27229,7 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
         changed = true;
       } else {
         arr.push({
-          id: uid(), date: rc.date || new Date().toISOString().slice(0, 10), supplier: supName, inspector: "",
+          id: uid(), date: rc.date || kstTodayYmd(), supplier: supName, inspector: "",
           materialName: (it.name || "").trim(), qty: String(q), unit: it.unit || "",
           unitPrice: it.unitPrice || "", status: "입고완료",
           note: po.title ? `발주 입고: ${po.title}` : "발주 입고",
@@ -26937,7 +27275,7 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
   const legacyRcvDate = (po, it, idx) => {
     const rows = fabricIntakesRef.current || [];
     const key = it.id != null ? String(it.id) : po.id + "#" + idx;
-    const xi = findIntakeIdxForItem(rows, po, it, key);
+    const xi = findIntakeIdxForItem(rows, po, it, key, { qty: poRemainOf(it).got, date: "" });
     return xi >= 0 ? (rows[xi].date || "") : "";
   };
   const receiveAllRemaining = (po, dateStr) => {
@@ -27012,7 +27350,7 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
     }
     const supName = (po.supplier?.name || "").trim();
     arr.push({
-      id: uid(), date: new Date().toISOString().slice(0, 10), supplier: supName, inspector: "",
+      id: uid(), date: kstTodayYmd(), supplier: supName, inspector: "",
       materialName: (it.name || "").trim(), qty: String(qty), unit: it.unit || "",
       unitPrice: it.unitPrice || "", status: "입고완료",
       note: po.title ? `발주 입고: ${po.title}` : "발주 입고",
@@ -27026,6 +27364,37 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
   // 같은 곳인데 표기가 달라(lg프린트 / LG 프린트) 탭이 갈라지는 일이 있다.
   // 이름을 이미 있는 거래처로 바꾸면 자연스럽게 합쳐진다.
   // 거래처명은 발주서·매입 현황·미지급 원장 세 곳에 따로 저장돼 있어 함께 바꿔야 한다.
+  // 미지급 원장 두 거래처 합치기 — 지급·수기 매입(manualBuys)·옛 형식 entries 는 모두 이어 붙이고,
+  // 기초잔액·기초일은 합쳐지는 쪽(dst)에 있으면 그것을, 없으면 옮겨 오는 쪽(src) 것을 쓴다.
+  // lost: 버려지는 옮겨 오는 쪽 기초잔액 설명 (있으면 사용자에게 먼저 묻는다)
+  const mergePayablesEntry = (dst, src) => {
+    if (!dst) return { merged: src, lost: [] };
+    if (!src) return { merged: dst, lost: [] };
+    const hasOpen = (c) => (parseFloat(c.openingBalance) || 0) !== 0 || !!(c.openingDate || "");
+    const cat = (k) => [...(Array.isArray(dst[k]) ? dst[k] : []), ...(Array.isArray(src[k]) ? src[k] : [])];
+    const merged = { ...src, ...dst, payments: cat("payments"), manualBuys: cat("manualBuys") };
+    if (Array.isArray(dst.entries) || Array.isArray(src.entries)) merged.entries = cat("entries");
+    const lost = [];
+    if (!hasOpen(dst) && hasOpen(src)) { merged.openingBalance = src.openingBalance ?? ""; merged.openingDate = src.openingDate ?? ""; }
+    else if (hasOpen(dst) && hasOpen(src) && ((parseFloat(dst.openingBalance) || 0) !== (parseFloat(src.openingBalance) || 0) || (dst.openingDate || "") !== (src.openingDate || "")))
+      lost.push(`기초잔액 ${(parseFloat(src.openingBalance) || 0).toLocaleString()}원${src.openingDate ? ` (기초일 ${src.openingDate})` : ""}`);
+    return { merged, lost };
+  };
+  // 이름 바꾸기 전에 — 합치면 버려지는 기초잔액이 있는지 미리 본다 (표기 변형 여러 개를 차례로 합치는 것까지 흉내)
+  const confirmPayablesMerge = (froms, to) => {
+    const t = (to || "").trim();
+    let dst = (payables || {})[t];
+    const lines = [];
+    (froms || []).forEach(v => {
+      const f = (v || "").trim();
+      if (!f || f === t || !(payables || {})[f]) return;
+      const r = mergePayablesEntry(dst, payables[f]);
+      r.lost.forEach(x => lines.push(`· '${f}' ${x}`));
+      dst = r.merged;
+    });
+    if (!lines.length) return true;
+    return window.confirm(`미지급 정산을 '${t}'로 합치면 아래 기초잔액은 버려지고 '${t}'의 기초잔액만 남습니다.\n지급·수기 매입 내역은 모두 옮겨집니다.\n\n${lines.join("\n")}\n\n계속할까요?`);
+  };
   const renameSupplier = (from, to) => {
     const f = (from || "").trim(), t = (to || "").trim();
     if (!f || !t || f === t) return;
@@ -27039,12 +27408,8 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
       const next = { ...cur };
       const src = next[f];
       delete next[f];
-      if (next[t]) {
-        // 이미 있는 거래처로 합치는 경우 — 기초잔액은 앞선 것을 두고 지급 내역만 이어 붙인다
-        next[t] = { ...next[t], payments: [ ...((next[t].payments) || []), ...((src.payments) || []) ] };
-      } else {
-        next[t] = src;
-      }
+      // 이미 있는 거래처로 합치는 경우 — 지급·수기 매입을 모두 이어 붙인다 (기초잔액은 confirmPayablesMerge 에서 먼저 물었다)
+      next[t] = mergePayablesEntry(next[t], src).merged;
       return next;
     });
     if (setPurchaseSubTabs) setPurchaseSubTabs(prev => {
@@ -27126,6 +27491,15 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
   const mergeBase = useRef({});        // 충돌 자동 병합 기준 — 입금내역·미수금 원장을 이 기기가 마지막으로 서버와 맞춘 값
   const savingRef = useRef(false);     // 클라우드 저장 in-flight 여부 (동시 저장 경합 방지)
   const resaveRef = useRef(false);     // 저장 중에 또 바뀜 → 저장 끝나면 한 번 더 돌린다
+  // 합치지 못해 멈춘 섹션 — 자동 재시도와 「서버 값 다시 받기」에서 뺀다. 이 기기에서 그 섹션을 다시 고치거나 새로고침하면 풀린다.
+  // (예전엔 충돌 하나가 남으면 8초마다 저장을 끝없이 다시 시도했고, 그동안 다른 기기 변경도 받지 못했다)
+  const conflictSecs = useRef(new Set());
+  const activeDirty = () => [...dirtySections.current].filter(s => !conflictSecs.current.has(s));
+  // 받은 서버 값을 화면에 넣어도 되는지 — 저장 대기·저장 중·아직 안 올린 변경이 있으면 넣지 않는다 (받는 동안 한 입력·처리가 덮이지 않게)
+  const localBusy = () => !!syncTimer.current || savingRef.current || resaveRef.current || activeDirty().length > 0 || (conflictSecs.current.size === 0 && load("frw_dirty", false));
+  const receivableSecs = () => CLOUD_SECTIONS.filter(s => !conflictSecs.current.has(s));
+  const idleStatus = () => (conflictSecs.current.size ? "conflict" : "saved");
+  const busyStatus = () => (syncTimer.current || savingRef.current || activeDirty().length ? "syncing" : idleStatus());
   // dirty 플래그와 dirty 섹션 목록을 localStorage에 함께 보존 → 오프라인 작업 후 앱을 껐다 켜도
   // (특히 오프라인 상태로 재시작해 cloudLoad가 실패해도) 복원돼 재연결 시 정상 푸시됨.
   // dirty 표시와 함께 "그때 내가 알던 서버 rev" 도 남긴다. 재시작 후 서버 rev 가 이보다 앞서
@@ -27253,19 +27627,20 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
     if (d.leaves !== undefined && Array.isArray(d.leaves)) setLeaves(d.leaves.filter(Boolean));
     if (d.hrSettings !== undefined && d.hrSettings && typeof d.hrSettings === "object" && !Array.isArray(d.hrSettings)) setHrSettings(d.hrSettings);
     if (d.finance !== undefined && d.finance && typeof d.finance === "object" && !Array.isArray(d.finance)) setFinance(d.finance);
-    if (d.taxes !== undefined) setTaxes(d.taxes);
+    // 아래 배열 묶음은 배열일 때만 받는다 — 서버에 null 같은 값이 와 있으면 무시하고 이 기기 값을 지킨다 (화면이 .map 에서 깨지던 문제)
+    if (Array.isArray(d.taxes)) setTaxes(d.taxes);
     if (d.meetings !== undefined && Array.isArray(d.meetings)) setMeetings(d.meetings);
-    if (d.recurringSchedules !== undefined) setRecurringSchedules(d.recurringSchedules);
+    if (Array.isArray(d.recurringSchedules)) setRecurringSchedules(d.recurringSchedules);
     if (d.ledgers !== undefined) setLedgers(d.ledgers);
     if (d.clientAR !== undefined) { setClientAR(d.clientAR); mergeBase.current.clientAR = JSON.parse(JSON.stringify(d.clientAR || {})); }
-    if (d.accounts !== undefined) setAccounts(d.accounts);
-    if (d.investments !== undefined) setInvestments(d.investments);
-    if (d.cashFlows !== undefined) setCashFlows(d.cashFlows);
-    if (d.scheduledExpenses !== undefined) setScheduledExpenses(d.scheduledExpenses);
-    if (d.purchaseSubTabs !== undefined) setPurchaseSubTabs(d.purchaseSubTabs);
-    if (d.suppliers !== undefined) setSuppliers(d.suppliers);
-    if (d.purchaseOrders !== undefined) { setPurchaseOrders(d.purchaseOrders); save("frw_purchase_orders", d.purchaseOrders); }
-    if (d.fabricIntakes !== undefined) setFabricIntakes(d.fabricIntakes);
+    if (Array.isArray(d.accounts)) setAccounts(d.accounts);
+    if (Array.isArray(d.investments)) setInvestments(d.investments);
+    if (Array.isArray(d.cashFlows)) setCashFlows(d.cashFlows);
+    if (Array.isArray(d.scheduledExpenses)) setScheduledExpenses(d.scheduledExpenses);
+    if (Array.isArray(d.purchaseSubTabs)) setPurchaseSubTabs(d.purchaseSubTabs);
+    if (Array.isArray(d.suppliers)) setSuppliers(d.suppliers);
+    if (Array.isArray(d.purchaseOrders)) { setPurchaseOrders(d.purchaseOrders); save("frw_purchase_orders", d.purchaseOrders); }
+    if (Array.isArray(d.fabricIntakes)) setFabricIntakes(d.fabricIntakes);
     if (d.payables !== undefined && d.payables && typeof d.payables === "object") setPayables(d.payables);
     if (d.bankDeposits !== undefined && d.bankDeposits && typeof d.bankDeposits === "object") {
       const bd = { ...d.bankDeposits, items: d.bankDeposits.items || [], nameMap: d.bankDeposits.nameMap || {} };
@@ -27274,14 +27649,26 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
     if (d.prodTrash !== undefined && Array.isArray(d.prodTrash)) setProdTrash(d.prodTrash);
     if (d.companySeal !== undefined && typeof d.companySeal === "string") setCompanySeal(d.companySeal);
     if (d.monthlySales !== undefined) setMonthlySales(d.monthlySales);
-    if (d.yearlyRevenue !== undefined && Array.isArray(d.yearlyRevenue)) setYearlyRevenue(d.yearlyRevenue);
+    if (d.yearlyRevenue !== undefined && Array.isArray(d.yearlyRevenue) && d.yearlyRevenue.length > 0) setYearlyRevenue(d.yearlyRevenue);
     if (d.purchaseDateMemos !== undefined && d.purchaseDateMemos && typeof d.purchaseDateMemos === "object") setPurchaseDateMemos(d.purchaseDateMemos);
     if (d.stock !== undefined && d.stock && typeof d.stock === "object" && Array.isArray(d.stock.items)) setStock(d.stock);
     // 멀티기기 충돌 감지용 — 서버가 들고 있는 현재 리비전 번호 기억 (state엔 안 들어감)
     if (typeof d._rev === "number") lastKnownRev.current = d._rev;
-    // 섹션별 rev 동기화: 방금 받아온 데이터가 서버 최신본이므로, 내가 아는 섹션 rev를 서버 값으로 맞춤.
-    if (d._revs && typeof d._revs === "object") knownRevs.current = { ...d._revs };
+    // 섹션별 rev 동기화: 이번에 실제로 받아 넣은 섹션만 서버 번호로 맞춘다.
+    // (예전엔 일부 섹션만 넣어도 모든 섹션을 「최신」으로 표시해, 안 넣은 섹션의 옛 값이 나중에 서버를 덮었다)
+    if (d._revs && typeof d._revs === "object") {
+      const nk = { ...knownRevs.current };
+      for (const k of CLOUD_SECTIONS) if (d[k] !== undefined && d._revs[k] != null) nk[k] = d._revs[k];
+      knownRevs.current = nk;
+    }
   };
+  // 섹션 이름 → 화면 값 바꾸는 함수 (저장이 끝난 뒤 최신 값에 합쳐 넣을 때 쓴다)
+  const sectionSetter = (s) => ({ materials: setMaterials, laborItems: setLaborItems, apiKey: setApiKey, orders: setOrders, clients: setClients, suppliers: setSuppliers,
+    purchaseOrders: setPurchaseOrders, fabricIntakes: setFabricIntakes, monthlySales: setMonthlySales, bids: setBids, ledgers: setLedgers, clientAR: setClientAR,
+    accounts: setAccounts, investments: setInvestments, cashFlows: setCashFlows, scheduledExpenses: setScheduledExpenses, purchaseSubTabs: setPurchaseSubTabs,
+    todos: setTodos, notes: setNotes, recurringSchedules: setRecurringSchedules, yearlyRevenue: setYearlyRevenue, purchaseDateMemos: setPurchaseDateMemos,
+    stock: setStock, payables: setPayables, bankDeposits: setBankDeposits, taxes: setTaxes, meetings: setMeetings, dailyNotes: setDailyNotes,
+    weeklyGoals: setWeeklyGoals, planner: setPlanner, employees: setEmployees, payrolls: setPayrolls, leaves: setLeaves, hrSettings: setHrSettings, finance: setFinance })[s] || null;
 
   useEffect(() => {
     // 미동기화 로컬 변경(frw_dirty)이 있으면 클라우드 데이터를 적용하지 않는다 —
@@ -27299,9 +27686,15 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
       // 클라우드에 계획이 이미 있으면 절대 넣지 않는다 (이 기기에 미동기화 변경이 있어 클라우드 값을 안 받는 경우에도)
       plannerLoadOk = !!d && !plannerHasPlans(plannerNormalize(d.planner));
       if (hasUnsynced) {
-        // 충돌 감지용 서버 리비전만 기억하고 데이터는 로컬 유지
         if (d && typeof d._rev === "number") lastKnownRev.current = d._rev;
-        if (d && d._revs && typeof d._revs === "object") knownRevs.current = { ...d._revs };
+        // 아직 안 올린 섹션은 「고치기 시작할 때 알던 서버 번호」를 기준으로 둔다. 서버 최신 번호로 올리면 안 된다 — 내 값은 그 판이 아니다.
+        // (예전엔 여기서 모든 섹션 번호를 서버 최신으로 맞춰, 받지도 않은 섹션의 옛 값이 「최신」으로 표시됐다)
+        const dirtyRevs0 = load("frw_dirty_revs", null);
+        if (dirtyRevs0 && typeof dirtyRevs0 === "object") for (const sec of dirtySections.current) if (dirtyRevs0[sec] != null) knownRevs.current[sec] = dirtyRevs0[sec];
+        // 이 기기에서 고치지 않은 섹션은 서버 값을 그대로 받는다 (번호와 값이 함께 최신이 되게).
+        // 예전엔 고치지 않은 장부·입금내역이 기기의 옛 값인 채 「최신」으로 표시돼, 은행 자동수집 합치기 등으로 바뀌면 옛 값이 서버를 덮었다.
+        const partial = d ? cloudPick(d, CLOUD_SECTIONS.filter(sec => !dirtySections.current.has(sec))) : null;
+        const srvVal = (sec) => (d[sec] !== undefined && d[sec] !== null) ? d[sec] : emptySectionValue(sec);
         // ── 2026-09 요척서 유실 사고 재발 방지 ──
         // 예전엔 frw_dirty 가 켜진 채 다시 열면 dirty 섹션 전부를 "내 로컬이 최신"으로 보고
         // 통째로 밀어올렸다. 그 사이 다른 기기가 같은 섹션을 바꿨어도 방금 받은 rev 를
@@ -27313,8 +27706,8 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
           load("frw_dirty_revs", null),
           (d && d._revs && typeof d._revs === "object") ? d._revs : {}
         );
+        const mergedSecs = [];
         if (stale.length && d) {
-          const partial = {}, mergedSecs = [];
           const mine0 = latestSnapshot.current || {};
           const sigs = (d._sigs && typeof d._sigs === "object") ? d._sigs : {};
           stale.forEach(sec => {
@@ -27330,21 +27723,19 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
               } catch { g = null; }
             }
             if (g && g.ok) { partial[sec] = g.value; mergedSecs.push(sec); setSyncBase(sec, d[sec] === undefined ? null : d[sec]); }
-            else if (d[sec] !== undefined) partial[sec] = d[sec];
+            else partial[sec] = srvVal(sec);   // 서버에서 그 섹션을 다 지웠으면 빈 값으로 (stale = 서버에 번호가 있다)
           });
           const moneyLost = stale.filter(sec => MONEY_SECTIONS.includes(sec) && !mergedSecs.includes(sec));
           const moneyAlso = [];
           if (moneyLost.length) {
             MONEY_SECTIONS.forEach(sec => {
               if (!dirtySections.current.has(sec) || moneyLost.includes(sec)) return;
-              if (d[sec] !== undefined) partial[sec] = d[sec];
+              if (d[sec] !== undefined || (d._revs && d._revs[sec] != null)) partial[sec] = srvVal(sec);
               const i = mergedSecs.indexOf(sec); if (i >= 0) mergedSecs.splice(i, 1);
               moneyAlso.push(sec);
             });
             setTimeout(() => window.alert("⚠️ 장부·입금 처리 일부가 저장되지 못했습니다\n\n이 기기에서 한 장부·입금내역·미수금 변경이 다른 기기의 저장과 겹쳤는데, 안전하게 합칠 수 없었습니다.\n한쪽만 저장되면 장부와 입금내역이 어긋나므로, 이 기기의 해당 변경을 모두 취소하고 서버 자료로 맞췄습니다.\n\n마지막으로 처리한 입금·청구가 그대로인지 확인하고, 빠진 것은 다시 처리해 주세요."), 1500);
           }
-          partial._revs = d._revs;
-          applyCloudData(partial);
           const dropped = [...stale.filter(sec => !mergedSecs.includes(sec)), ...moneyAlso.filter(sec => !stale.includes(sec))];
           dropped.forEach(sec => { dirtySections.current.delete(sec); clearSyncBase(sec); });   // 합친 섹션은 「아직 안 올린 것」으로 남겨 곧 올린다
           if (dirtySections.current.size === 0) clearDirtyPersist(); else markDirtyPersist();
@@ -27352,9 +27743,14 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
           if (mergedSecs.length) setTimeout(() => showToast(`끊긴 동안 이 기기에서 고친 ${mergedSecs.length}개 항목(${nm(mergedSecs)})을 다른 기기에서 바뀐 내용과 합쳤습니다`, "success"), 800);
           if (dropped.length) setTimeout(() => showToast(`다른 기기에서 먼저 바뀐 ${dropped.length}개 항목(${nm(dropped)})은 서버 데이터를 따랐습니다 — 이 기기의 옛 복사본으로 덮어쓰지 않았습니다`, "info"), mergedSecs.length ? 4200 : 800);
         }
+        if (partial) {
+          applyCloudData(partial);
+          // 합친 입금내역·미수금·플래너의 합치기 기준은 「서버에 있는 값」이다 (합친 값을 기준으로 두면, 올리기 전에 또 겹칠 때 이 기기에서 넣은 줄이 빠진다)
+          mergedSecs.forEach(sec => { if (MERGE_SECTIONS.includes(sec)) mergeBase.current[sec] = JSON.parse(JSON.stringify(sec === "planner" ? plannerNormalize(d.planner) : srvVal(sec))); });
+        }
         setSyncStatus("syncing");
       } else {
-        applyCloudData(d);
+        applyCloudData(cloudPick(d, CLOUD_SECTIONS));
         setSyncStatus("saved");
         // 로드 직후 데이터 그대로 일일 백업 (하루 한 번). 오늘 작업하다 실수로 덮어쓰면 어제 백업으로 복구.
         cloudBackupDaily(d);
@@ -27377,13 +27773,21 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
   // ── 은행 자동수집 수집함 → 입금내역 병합 ──
   // 첫 클라우드 로드가 끝난 뒤에만 합친다 (옛 로컬 상태에 합쳐 올리면 서버 것과 부딪힌다).
   // 시작할 때 · 화면으로 돌아올 때 · 10분마다 · 「지금 수집」이 끝났을 때. 연동 전에는 404 → 조용히 넘어감.
+  // 그리고 화면을 보고 있는 동안 15초마다 「새 은행 문자가 왔나」만 가볍게 묻고(ping), 바뀌었으면 바로 가져온다.
+  //  - 표시(stamp)는 수집함을 받기 「전에」 읽어 둔다 → 그 사이 온 문자도 다음 ping 에서 표시가 달라 다시 가져온다(두 번 합쳐도 같다).
+  //  - 가져오는 중에 또 오면 끝난 뒤 한 번 더 돈다(놓치지 않게).
+  //  - 「문자 누락」 점검은 뒤 문자가 온 지 3분 뒤에 하므로, 새 문자 뒤 3분 20초에 한 번 더 본다.
   useEffect(() => {
-    let stop = false, busy = false, waitT = null;
+    let stop = false, busy = false, again = false, waitT = null, gapT = null, seen = null;
+    const stampNow = () => fetch("/api/bank/smskey/ping", { cache: "no-store" })
+      .then(r => r.ok ? r.json() : null).then(j => j ? `${j.lastAt || ""}|${j.seenAt || ""}` : null).catch(() => null);
     const run = async () => {
-      if (stop || busy) return;
+      if (stop) return;
+      if (busy) { again = true; return; }
       if (!initialized.current) { clearTimeout(waitT); waitT = setTimeout(run, 3000); return; }
       if (document.visibilityState !== "visible") return;
       busy = true;
+      const stampP = stampNow();
       try {
         const r = await fetch("/api/bank/inbox", { cache: "no-store" });
         if (!r.ok) return;
@@ -27414,15 +27818,27 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
             showToast(`⚠️ 은행 문자가 ${gr.added.length}통 빠졌어요 — 입금 ${sum.toLocaleString()}원을 잔액으로 찾아 입금내역에 「문자 누락」으로 넣었습니다. 입금자를 확인하세요`, "info");
           }, 0);
         }
-      } catch { /* 연동 전·오프라인 */ } finally { busy = false; }
+      } catch { /* 연동 전·오프라인 */ } finally {
+        const st = await stampP; if (st) seen = st;
+        busy = false;
+        if (again && !stop) { again = false; setTimeout(run, 0); }
+      }
+    };
+    const ping = async () => {
+      if (stop || busy || !initialized.current || document.visibilityState !== "visible") return;
+      const st = await stampNow();
+      if (!st || stop || st === seen) return;
+      run();
+      clearTimeout(gapT); gapT = setTimeout(run, 200 * 1000);
     };
     run();
     const iv = setInterval(run, 10 * 60 * 1000);
+    const pv = setInterval(ping, 15 * 1000);
     const onVis = () => { if (document.visibilityState === "visible") run(); };
     const onRefresh = () => run();
     document.addEventListener("visibilitychange", onVis);
     window.addEventListener("frw-bank-inbox-refresh", onRefresh);
-    return () => { stop = true; clearTimeout(waitT); clearInterval(iv); document.removeEventListener("visibilitychange", onVis); window.removeEventListener("frw-bank-inbox-refresh", onRefresh); };
+    return () => { stop = true; clearTimeout(waitT); clearTimeout(gapT); clearInterval(iv); clearInterval(pv); document.removeEventListener("visibilitychange", onVis); window.removeEventListener("frw-bank-inbox-refresh", onRefresh); };
   }, []);
 
   // visibility 핸들러: 백그라운드 → 포그라운드 복귀 시 cloud 재로드
@@ -27433,9 +27849,10 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
       if (!initialized.current) return;
       // syncTimer 활성 = 로컬 변경분이 cloud 로 저장 대기 중 → reload 하면 덮어씀 → 스킵
       // frw_dirty = 동기화 실패(오프라인 등)로 클라우드 미반영 변경 있음 → 마찬가지로 스킵
-      if (syncTimer.current || load("frw_dirty", false)) return;
+      if (localBusy()) return;
       setSyncStatus("syncing");
-      cloudLoad().then(d => { applyCloudData(d); setSyncStatus("saved"); }).catch(() => setSyncStatus("error"));
+      // 받는 동안 입력·저장이 시작됐으면 받은 값을 넣지 않는다 (폴링과 같은 방식 — 받는 사이 한 입력이 덮이지 않게)
+      cloudLoad().then(d => { if (localBusy()) { setSyncStatus(busyStatus()); return; } applyCloudData(cloudPick(d, receivableSecs())); setSyncStatus(idleStatus()); }).catch(() => setSyncStatus("error"));
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => document.removeEventListener("visibilitychange", onVisible);
@@ -27452,38 +27869,39 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
       // 스턱 error 자동 복구: 저장이 실패해 error로 박혔는데 온라인이면 스스로 재시도.
       // (순간적 서버 hiccup은 online 이벤트가 안 떠서 onlineRetryTick 경로로는 안 풀림 → 여기서 주기적으로 복구)
       if (syncStatusRef.current === "error" && navigator.onLine && !syncTimer.current) {
-        if (dirtySections.current.size > 0) {
+        if (activeDirty().length > 0) {
           setOnlineRetryTick(t => t + 1); // 미저장 변경 재전송 트리거
         } else {
-          setSyncStatus("saved"); // 재전송할 것 없음 → 배지만 정상화
+          setSyncStatus(idleStatus()); // 재전송할 것 없음 → 배지만 정상화
         }
         return;
       }
       // 안전망: 저장할 게 남아 있는데 예약된 타이머도, 진행 중인 저장도 없으면 여기서 다시 민다.
       // (타이머가 어떤 경로로든 유실돼 변경분이 영영 안 올라가는 상황을 8초 안에 스스로 복구)
-      if (dirtySections.current.size > 0 && !syncTimer.current && !savingRef.current) {
+      // (합치지 못해 멈춘 섹션은 빼고 — 그건 다시 해도 같은 충돌이라 8초마다 끝없이 되풀이됐다)
+      if (activeDirty().length > 0 && !syncTimer.current && !savingRef.current) {
         setSyncStatus("syncing");
         runSave(0);
         return;
       }
-      if (syncTimer.current || load("frw_dirty", false) || dirtySections.current.size > 0) return;
+      if (localBusy()) return;
       try {
         const rr = await fetch(`${FB_URL}/revs`);
         if (!rr.ok) return;
         const serverRevs = await rr.json();
         if (!serverRevs || typeof serverRevs !== "object") return;
         // 내가 아는 것보다 더 최신인 섹션이 하나라도 있으면 받아오기 (없으면 네트워크/리렌더 없음)
-        const newer = CLOUD_SECTIONS.some(k => {
+        const newer = receivableSecs().some(k => {
           const srv = serverRevs[k], kn = knownRevs.current[k];
           return srv != null && (kn == null || srv > kn);
         });
         if (!newer) return;
         // 받아오는 사이 사용자가 입력을 시작했으면 중단 (로컬 우선)
-        if (syncTimer.current || load("frw_dirty", false) || dirtySections.current.size > 0) return;
+        if (localBusy()) return;
         const d = await cloudLoad();
-        if (syncTimer.current || load("frw_dirty", false) || dirtySections.current.size > 0) return;
-        applyCloudData(d); // skipPush·knownRevs 내부에서 갱신
-        setSyncStatus("saved");
+        if (localBusy()) return;
+        applyCloudData(cloudPick(d, receivableSecs())); // skipPush·knownRevs 내부에서 갱신 (멈춘 섹션은 받지 않는다)
+        setSyncStatus(idleStatus());
       } catch { /* 폴링 실패는 조용히 무시 — 다음 주기에 재시도 */ }
     };
     const id = setInterval(tick, POLL_MS);
@@ -27529,9 +27947,10 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
   //  3) 저장은 한 번에 하나만. 겹쳐 돌면 늦게 시작한 저장이 먼저 끝나며 옛 값이 최종본이 된다.
   const runSave = useCallback(async (attempt) => {
     if (savingRef.current) { resaveRef.current = true; return; }  // 진행 중 → 끝나고 다시
-    const sections = Array.from(dirtySections.current);
+    // 합치지 못해 멈춘 섹션은 빼고 올린다 (그 섹션을 다시 고치면 다시 시도한다)
+    const sections = activeDirty();
     // 바뀐 섹션이 없으면 그냥 정상. (예전엔 이 경우까지 "충돌"로 처리해 사용자를 놀라게 했다)
-    if (sections.length === 0) { clearDirtyPersist(); setSyncStatus("saved"); return; }
+    if (sections.length === 0) { if (dirtySections.current.size === 0) clearDirtyPersist(); setSyncStatus(idleStatus()); return; }
     const cur = latestSnapshot.current || {};
     // 서버의 섹션별 rev(_revs)와 내용 지문(_sig)을 읽어, 이 저장이 안전한지 판정한다.
     let serverRevs = null, serverSigs = null, revsOk = false;
@@ -27592,6 +28011,7 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
         pushable.push(s);
       } catch { /* 못 받으면 예전처럼 충돌로 둔다 */ }
     }
+    const takeServer = [];
     for (const s of plan.shrink) {
       const my = mySigs[s] || { n: 0, m: 0 }, srv = (serverSigs && serverSigs[s]) || { n: 0, m: 0 };
       const label = SECTION_LABELS[s] || s;
@@ -27603,7 +28023,27 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
         `[취소] = 서버 데이터를 받습니다 (권장)\n` +
         `[확인] = 그래도 이 기기 것으로 덮어씁니다`
       );
-      if (ok) pushable.push(s); else conflicts.push(s);
+      if (ok) pushable.push(s); else takeServer.push(s);
+    }
+    // [취소] = 서버 것을 받는다 — 그 섹션을 서버 값으로 넣고 「아직 안 올린 것」·합치기 기준을 지운다.
+    // (예전엔 받지 않고 충돌로만 남겨, 같은 확인창이 저장 때마다 되풀이해 떴다)
+    // 돈 묶음이면 세 묶음을 함께 서버 값으로 맞춘다 — 한쪽만 서버로 돌리면 장부와 입금내역이 어긋난다.
+    if (takeServer.length) {
+      const secsT = takeServer.some(s => MONEY_SECTIONS.includes(s)) ? [...new Set([...takeServer, ...MONEY_SECTIONS])] : takeServer;
+      let srvD = null;
+      try { srvD = await cloudLoad(); } catch { srvD = null; }
+      if (srvD && typeof srvD === "object") {
+        for (const s of secsT) {
+          let i = pushable.indexOf(s); if (i >= 0) pushable.splice(i, 1);
+          i = conflicts.indexOf(s); if (i >= 0) conflicts.splice(i, 1);
+          i = mergedGeneric.indexOf(s); if (i >= 0) mergedGeneric.splice(i, 1);
+          delete mergedVals[s];
+          dirtySections.current.delete(s); conflictSecs.current.delete(s); clearSyncBase(s);
+        }
+        applyCloudData(cloudPick(srvD, secsT));
+        if (dirtySections.current.size === 0) clearDirtyPersist(); else markDirtyPersist();
+        showToast(`${secsT.map(s => SECTION_LABELS[s] || s).join("·")} — 서버 자료로 맞췄습니다 (이 기기의 줄어든 자료는 올리지 않았습니다)`, "info");
+      } else conflicts.push(...takeServer);   // 서버를 못 읽었다 → 이번엔 올리지 않고 충돌로 둔다
     }
 
     // 돈 묶음 중 하나라도 못 합쳐 막혔으면, 같은 묶음의 나머지도 이번엔 올리지 않는다 (한쪽만 저장되는 것 방지)
@@ -27620,17 +28060,26 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
     const holdMoney = () => {
       markDirtyPersist();
       const st = moneyHold.current; const now = Date.now();
-      if (now - st.at > 120000) { st.n = 0; st.told = false; }
+      if (now - st.at > 120000) { st.n = 0; st.told = false; st.gaveUp = false; }
       st.at = now; st.n++;
       if (!st.told) { st.told = true; showToast("장부·입금 처리 저장이 다른 기기의 저장과 겹쳐 잠시 보류됐습니다 — 한쪽만 저장되지 않게 함께 다시 시도합니다", "info"); }
       if (st.n <= 6) { if (syncTimer.current) clearTimeout(syncTimer.current); syncTimer.current = setTimeout(() => { syncTimer.current = null; runSave(0); }, Math.min(60000, 3000 * Math.pow(2, st.n - 1))); }
+      else {
+        // 끝 — 더는 자동으로 다시 시도하지 않는다(예전엔 8초마다 끝없이 되풀이). 멈춘 섹션으로 두고 다른 기기 변경은 계속 받는다.
+        // 이 기기의 변경은 기기에 남겨 두어(frw_dirty), 새로고침하거나 다음에 열 때 서버 값과 다시 합친다. 그 섹션을 다시 고쳐도 한 번 더 시도한다.
+        MONEY_SECTIONS.forEach(k => { if (dirtySections.current.has(k)) conflictSecs.current.add(k); });
+        if (!st.gaveUp) { st.gaveUp = true; showToast("장부·입금 처리 저장이 계속 겹쳐 자동 재시도를 멈췄습니다 — 위의 「충돌」을 눌러 새로고침하면 서버 자료와 다시 합칩니다", "error"); }
+      }
     };
+    // 남은 저장 표시 정리 — 멈춘 돈 묶음이 있으면 기기에 남겨 둔다(다음에 열 때 합치게). 그 밖의 충돌은 새로고침 때 서버 것을 받게 지운다.
+    const settlePersist = () => { if ([...conflictSecs.current].some(k => MONEY_SECTIONS.includes(k) && dirtySections.current.has(k))) markDirtyPersist(); else clearDirtyPersist(); };
     if (pushable.length === 0) {
       // 올릴 게 없음 → 푸시 보류, 충돌 표시 (사용자가 새로고침으로 서버 것을 받게).
       // frw_dirty=false 로 두어 새로고침 시 서버 최신본을 정상 적용(=상대 버전 채택)하게 함.
       if (moneyStuck.length) { holdMoney(); setSyncStatus("conflict"); return; }
-      clearDirtyPersist();
-      setSyncStatus("conflict");
+      conflicts.forEach(k => conflictSecs.current.add(k));
+      if (activeDirty().length === 0) settlePersist();
+      setSyncStatus(conflicts.length ? "conflict" : idleStatus());
       return;
     }
     // 부분 PATCH 페이로드: 바꿀 섹션 데이터 + 그 섹션 rev만 deep-path("_revs/<섹션>")로 +1.
@@ -27656,19 +28105,32 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
         else setSyncBase(s, pushed[s]);   // 저장하는 사이 또 고쳤다 — 이제 서버에 있는 값(방금 올린 값)이 새 기준
       }
       save("frw_known_revs", knownRevs.current);
-      // 합친 값을 화면에도 반영 (저장한 값과 같아질 때까지 한 번 더 저장될 수 있다 — rev 가 맞아 그대로 통과)
-      if (mergedVals.bankDeposits !== undefined) setBankDeposits(mergedVals.bankDeposits);
-      if (mergedVals.clientAR !== undefined) setClientAR(mergedVals.clientAR);
-      if (mergedVals.planner !== undefined) setPlanner(mergedVals.planner);
-      // 그 밖의 합친 섹션 — 서버 자료를 반영할 때와 같은 길로 화면에 넣되, 「이 기기 변경」으로 남겨 한 번 더 맞춰 올린다
-      for (const s of mergedGeneric) { const keep = skipPush.current; applyCloudData({ [s]: mergedVals[s] }); skipPush.current = keep; }
+      // 합친 값을 화면에도 반영 (저장한 값과 같아질 때까지 한 번 더 저장될 수 있다 — rev 가 맞아 그대로 통과).
+      // 저장하는 사이 이 기기에서 그 섹션을 또 고쳤으면(은행 자동수집 합치기·입력) 그 변경을 합친 값 위에 다시 얹는다.
+      // (예전엔 합친 값을 통째로 넣어, 저장하는 사이의 변경이 지워졌다)
+      const lostDuringSave = [];
+      for (const s of Object.keys(mergedVals)) {
+        const setSec = sectionSetter(s); if (!setSec) continue;
+        const startV = cur[s], merged = mergedVals[s];
+        setSec(prev => {
+          if (prev === startV) return merged;
+          if (MERGE_SECTIONS.includes(s)) return mergeSection3(s, startV, prev, merged);
+          const g = syncMergeSafe(startV, prev, merged, null);
+          if (g.ok) return g.value;
+          if (!lostDuringSave.includes(s)) lostDuringSave.push(s);
+          return merged;   // 못 합침 → 서버에 올린 값(다른 기기 변경 포함)을 지키고, 사람에게 알린다
+        });
+      }
+      setTimeout(() => { if (lostDuringSave.length) showToast(`${lostDuringSave.map(s => SECTION_LABELS[s] || s).join("·")} — 저장하는 사이 고친 내용을 다른 기기 변경과 합치지 못했습니다. 방금 고친 것을 다시 확인해 주세요`, "error"); }, 800);
       if (Object.keys(mergedVals).length) showToast(`${Object.keys(mergedVals).map(s => SECTION_LABELS[s] || s).join("·")} — 다른 기기에서 바뀐 내용과 이 기기 변경을 합쳐 저장했습니다`, "success");
       cloudBackupDaily(cur); // 백업은 항상 전체 로컬 스냅샷으로 (부분 페이로드 아님)
-      if (!moneyStuck.length) { moneyHold.current.n = 0; moneyHold.current.told = false; }
+      if (!moneyStuck.length) { moneyHold.current.n = 0; moneyHold.current.told = false; moneyHold.current.gaveUp = false; }
       // 돈 묶음이 보류 중이면 300ms 마다 되풀이하지 않고, 정해 둔 간격으로 다시 시도한다
-      if (moneyStuck.length && !resaveRef.current && [...dirtySections.current].every(k => conflicts.includes(k))) { holdMoney(); setSyncStatus("conflict"); return; }
+      // 합치지 못한 충돌(돈 묶음 밖)은 멈춘 섹션으로 — 자동으로 되풀이하지 않는다 (그 섹션을 다시 고치면 다시 시도)
+      conflicts.filter(k => !MONEY_SECTIONS.includes(k)).forEach(k => conflictSecs.current.add(k));
+      if (moneyStuck.length && !resaveRef.current && activeDirty().every(k => conflicts.includes(k))) { holdMoney(); setSyncStatus("conflict"); return; }
       // 저장하는 사이 또 입력이 들어왔으면 바로 한 번 더 (짧게 묶어서).
-      if (dirtySections.current.size > 0 || resaveRef.current) {
+      if (activeDirty().length > 0 || resaveRef.current) {
         resaveRef.current = false;
         markDirtyPersist();
         setSyncStatus("syncing");
@@ -27676,16 +28138,21 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
         syncTimer.current = setTimeout(() => { syncTimer.current = null; runSave(0); }, 300);
         return;
       }
-      if (conflicts.length > 0) {
-        // 일부 섹션은 자동 병합 저장됐고, 같은-섹션 충돌만 남음 → 충돌 표시.
-        clearDirtyPersist();
-        setSyncStatus("conflict");
-      } else {
-        clearDirtyPersist();
-        setSyncStatus("saved");
-      }
-    } catch {
+      // 일부 섹션은 자동 병합 저장됐고, 같은-섹션 충돌만 남았으면 → 충돌 표시.
+      settlePersist();
+      setSyncStatus(idleStatus());
+    } catch (e) {
       savingRef.current = false;
+      // 서버가 판 번호가 어긋났다고 거절(409) — 확인과 저장 사이에 다른 기기가 저장했다. 아무것도 쓰이지 않았다.
+      // 곧 다시 읽어 지금의 충돌 처리(합치기·충돌 표시)로 간다. (예전 서버는 조건 없이 써서 한쪽 변경이 사라졌다)
+      if (e && e.status === 409) {
+        if (attempt < 6) {
+          if (syncTimer.current) clearTimeout(syncTimer.current);
+          syncTimer.current = setTimeout(() => { syncTimer.current = null; runSave(attempt + 1); }, 400 * (attempt + 1));
+          setSyncStatus("syncing");
+        } else setSyncStatus("error");
+        return;
+      }
       // 실패해도 frw_dirty는 true로 남는다 → 새로고침·재접속 시 자동 복구.
       if (attempt < 4) {
         if (syncTimer.current) clearTimeout(syncTimer.current);
@@ -27736,12 +28203,13 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
     if (!initialized.current) { prevSnapshot.current = cur; return; }
     // 폴링/포그라운드 복귀로 받아온 클라우드 데이터를 state에 반영하면 이 effect가 실행되는데,
     // 그건 사용자 입력이 아니므로 다시 푸시하면 안 됨(무한 왕복·불필요 쓰기 방지). baseline만 갱신하고 1회 억제.
-    if (skipPush.current) { skipPush.current = false; prevSnapshot.current = cur; setSyncStatus("saved"); return; }
+    if (skipPush.current) { skipPush.current = false; prevSnapshot.current = cur; setSyncStatus(busyStatus()); return; }
     // 직전 스냅샷과 참조 비교로 "바뀐 섹션"만 골라낸다 (setX는 항상 새 참조를 만들므로 신뢰 가능).
     if (prevSnapshot.current) {
       for (const k of CLOUD_SECTIONS) if (cur[k] !== prevSnapshot.current[k]) {
         if (!dirtySections.current.has(k)) setSyncBase(k, prevSnapshot.current[k]);   // 처음 고치는 순간의 직전 값 = 합치기 기준
         dirtySections.current.add(k);
+        conflictSecs.current.delete(k);   // 멈춘 섹션을 다시 고쳤다 → 한 번 더 저장해 본다
       }
     }
     prevSnapshot.current = cur;
@@ -28139,8 +28607,8 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
   const generateTemplate = () => {
     const items = getQuotedProducts();
     const today = new Date().toLocaleDateString("ko-KR", { year: "numeric", month: "long", day: "numeric" });
-    const quoteId = `NJ-${new Date().toISOString().slice(0,10).replace(/-/g,"")}-${String(new Date().getHours()).padStart(2,"0")}${String(new Date().getMinutes()).padStart(2,"0")}`;
-    const totalSum = items.reduce((s, x) => s + x.c.finalPrice * qtyOf(x.p.id), 0);
+    const kNow = new Date(Date.now() + 9 * 3600e3).toISOString(); // 날짜·시각 모두 한국 시각으로 (예전엔 날짜만 UTC 라 새벽에 하루 밀렸다)
+    const quoteId = `NJ-${kNow.slice(0,10).replace(/-/g,"")}-${kNow.slice(11,13)}${kNow.slice(14,16)}`;
     // 수량이 하나라도 1이 아니면 금액 열을 함께 보여준다 (전부 1이면 예전 모양 그대로)
     const anyQty = items.some(x => qtyOf(x.p.id) !== 1);
 
@@ -28151,17 +28619,18 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
     // 제품 단가 표 (제품명 / 수량 / 단가 / 시장 소비자가)
     const hasMarketPrice = items.some(({ p }) => parseFloat(getMarketPrice(p)) > 0);
     const showMarketPrice = includeMarketPrice && hasMarketPrice;
-    const amtCol = (c, q) => anyQty ? ` ${Math.round(c.finalPrice * q).toLocaleString()}원 |` : "";
+    const amtCol = (c, q) => anyQty ? ` ${quoteAmt(c, q).toLocaleString()}원 |` : "";
+    const quoteSum = items.reduce((s, x) => s + quoteAmt(x.c, qtyOf(x.p.id)), 0); // 표의 금액 열을 더한 값과 같다
     const priceTable = showMarketPrice
       ? items.map(({ p, c }) => {
           const q = qtyOf(p.id);
           const mp = parseFloat(getMarketPrice(p));
           const mpStr = (!isNaN(mp) && mp > 0) ? `${Math.round(mp).toLocaleString()}원` : `—`;
-          return `| ${p.name} | ${q.toLocaleString()} | ${Math.round(c.finalPrice).toLocaleString()}원 |${amtCol(c, q)} ${mpStr} |`;
+          return `| ${p.name} | ${q.toLocaleString()} | ${quoteUnit(c).toLocaleString()}원 |${amtCol(c, q)} ${mpStr} |`;
         }).join("\n")
       : items.map(({ p, c }) => {
           const q = qtyOf(p.id);
-          return `| ${p.name} | ${q.toLocaleString()} | ${Math.round(c.finalPrice).toLocaleString()}원 |${amtCol(c, q)}`;
+          return `| ${p.name} | ${q.toLocaleString()} | ${quoteUnit(c).toLocaleString()}원 |${amtCol(c, q)}`;
         }).join("\n");
 
     const amtHead = anyQty ? " 금액 |" : "";
@@ -28194,7 +28663,7 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
 ${tableHeader}
 ${priceTable}
 
-**합계** ${Math.round(totalSum).toLocaleString()}원 *(부가세 별도)*${gallerySection}
+**합계** ${quoteSum.toLocaleString()}원 *(부가세 별도)*${gallerySection}
 
 ---
 
@@ -28221,7 +28690,7 @@ ${priceTable}
       setQuote(generateTemplate()); setQuoteStamp(stampFromItems(items)); setQuoteTitle(""); setTab("quote"); setQuoteSubTab("current"); setGenerating(false); return;
     }
     const today = new Date().toLocaleDateString("ko-KR", { year: "numeric", month: "long", day: "numeric" });
-    const totalSum = items.reduce((s, x) => s + x.c.finalPrice, 0);
+    const totalSum = items.reduce((s, x) => s + quoteUnit(x.c), 0); // 아래 줄마다 적는 반올림 단가의 합
 
     // 거래처용: 제품명·단가만 전달 (등급/원가 디테일은 절대 포함 금지)
     const hasMarketPriceAI = items.some(({ p }) => parseFloat(getMarketPrice(p)) > 0);
@@ -28229,7 +28698,7 @@ ${priceTable}
     const productList = items.map(({ p, c }) => {
       const mp = parseFloat(getMarketPrice(p));
       const mpStr = (!isNaN(mp) && mp > 0) ? ` / 시장가 ${Math.round(mp).toLocaleString()}원` : "";
-      return `- ${p.name}: ${Math.round(c.finalPrice).toLocaleString()}원${showMarketPriceAI ? mpStr : ""}`;
+      return `- ${p.name}: ${quoteUnit(c).toLocaleString()}원${showMarketPriceAI ? mpStr : ""}`;
     }).join("\n");
 
     const prompt = `당신은 방염복(FR 워크웨어) 전문 업체의 견적 담당자입니다.
@@ -28378,14 +28847,24 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
     // 수정 모드: poDraft.editId 가 있고 기존 발주서 ID와 일치하면 교체
     const editId = poDraft.editId;
     const existing = editId ? purchaseOrders.find(p => p.id === editId) : null;
+    // 수정 저장: 입고 기록(rcv·receivedQty)은 발주 이력 쪽이 원본이다 — 작성 화면을 연 뒤 입고가 더 들어왔을 수 있으니
+    // 같은 id 품목은 지금 이력에 있는 입고 기록을 이어받는다.
+    const keptItems = existing ? items.map(it => {
+      const old = it.id != null ? (existing.items || []).find(o => o.id != null && String(o.id) === String(it.id)) : null;
+      if (!old) return it;
+      const { rcv, receivedQty, ...rest } = it;
+      return { ...rest, ...(old.rcv !== undefined ? { rcv: old.rcv } : {}), ...(old.receivedQty !== undefined ? { receivedQty: old.receivedQty } : {}) };
+    }) : items;
     const entry = {
+      // 수정이면 기존 칸(매입 전송 표시 transferredToInventory 등)을 모두 이어받고, 작성 화면에서 바뀌는 칸만 덮는다
+      ...(existing || {}),
       id: existing ? existing.id : uid(),
       title,
       dateStr: existing ? existing.dateStr : dateStr,
       timeStr: existing ? existing.timeStr : timeStr,
       savedAt: existing ? existing.savedAt : now.getTime(),
       updatedAt: existing ? now.getTime() : undefined,
-      supplier: sup, items, photos: poDraft.photos || [], orderDate: poDraft.orderDate || "", deliveryDate: poDraft.deliveryDate || "",
+      supplier: sup, items: keptItems, photos: poDraft.photos || [], orderDate: poDraft.orderDate || "", deliveryDate: poDraft.deliveryDate || "",
       paymentTerms: poDraft.paymentTerms || "", deliveryPlace: poDraft.deliveryPlace || "",
       memo: poDraft.memo || "", body: poDraft.body, poStyle, officialTerms: poDraft.officialTerms || {}, totalAmount: subtotal + tax,
     };
@@ -28477,7 +28956,7 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
     if (po.transferredToInventory) {
       if (!window.confirm("이미 매입 현황으로 전송한 발주서입니다.\n또 전송하면 매입에 중복 등록됩니다. 계속할까요?")) return;
     }
-    const date = po.orderDate || (po.dateStr || "").replaceAll(".", "-") || new Date().toISOString().slice(0, 10);
+    const date = po.orderDate || (po.dateStr || "").replaceAll(".", "-") || kstTodayYmd();
     const rows = items.map(it => ({
       id: uid(), date, supplier: po.supplier?.name || "", inspector: "",
       materialName: (it.name || "").trim(), qty: it.qty, unit: it.unit || "",
@@ -28503,7 +28982,8 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
     setPoDraft({
       title: ((po.title || "") + " (복사)").trim(),
       supplier: { ...(po.supplier || {}) },
-      items: (po.items || []).map(it => ({ ...it, id: uid() })),
+      // 입고 진행 칸(입고 건 rcv·입고 누계 receivedQty)은 원본 발주의 기록이라 새 발주로 옮기지 않는다
+      items: (po.items || []).map(({ rcv, receivedQty, ...it }) => ({ ...it, id: uid() })),
       photos: (po.photos || []).map(ph => ({ ...ph })),
       orderDate: "", deliveryDate: po.deliveryDate || "",
       paymentTerms: po.paymentTerms || "", deliveryPlace: po.deliveryPlace || "",
@@ -28543,7 +29023,7 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
       supplier: { name: "", contact: "", phone: "", email: "", address: "", paymentTerms: "" },
       items: [{ id: uid(), kind: "custom", name: "", unit: "yard", qty: "", unitPrice: "", note: "" }],
       photos: [],
-      orderDate: new Date().toISOString().slice(0,10),
+      orderDate: kstTodayYmd(),
       deliveryDate: "", paymentTerms: "", deliveryPlace: "", memo: "", body: "",
     });
     save("frw_po_draft", null);
@@ -28838,11 +29318,11 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
     // "동기화됨"도 눌러서 즉시 확인할 수 있게 — 저장 대기분이 있으면 바로 밀어올리고,
     // 없으면 클라우드 최신본을 다시 받아온다. (정말 저장됐는지 불안할 때 쓰는 수단)
     if (syncStatus === "saved") return withSafety(<div onClick={() => {
-      if (dirtySections.current.size > 0) { if (syncTimer.current) { clearTimeout(syncTimer.current); syncTimer.current = null; } setSyncStatus("syncing"); runSave(0); }
-      else { setSyncStatus("syncing"); cloudLoad().then(d => { applyCloudData(d); setSyncStatus("saved"); showToast("클라우드 최신본으로 맞췄습니다 ✓"); }).catch(() => setSyncStatus("error")); }
+      if (activeDirty().length > 0) { if (syncTimer.current) { clearTimeout(syncTimer.current); syncTimer.current = null; } setSyncStatus("syncing"); runSave(0); }
+      else if (!localBusy()) { setSyncStatus("syncing"); cloudLoad().then(d => { if (localBusy()) { setSyncStatus(busyStatus()); return; } applyCloudData(cloudPick(d, receivableSecs())); setSyncStatus(idleStatus()); showToast("클라우드 최신본으로 맞췄습니다 ✓"); }).catch(() => setSyncStatus("error")); }
     }} className="sync-badge" style={{ ...styles.wrap, cursor: "pointer" }} title="클릭하면 지금 바로 동기화합니다 (저장 대기분이 있으면 즉시 저장, 없으면 클라우드 최신본 확인)"><Icon name="check" size={13}/><span className="sb-label" style={styles.text}>동기화됨</span></div>);
     if (syncStatus === "conflict") return withSafety(<div onClick={() => window.location.reload()} className="sync-badge" style={{ ...styles.wrap, cursor: "pointer", borderColor: "#F04452", color: "#F04452" }} title="같은 항목을 다른 기기에서도 동시에 수정했어요. 다른 항목들은 자동으로 합쳐 저장됐습니다. 클릭하면 이 항목을 최신본으로 새로고침합니다 (지금 화면의 이 항목 수정은 사라질 수 있어요)."><Icon name="alert" size={13}/><span style={styles.text}><span className="sb-full">충돌 · 새로고침</span><span className="sb-short">충돌</span></span></div>);
-    return withSafety(<div onClick={() => { if (dirtySections.current.size > 0) { setOnlineRetryTick(t => t + 1); } else { setSyncStatus("syncing"); cloudLoad().then(d => { applyCloudData(d); setSyncStatus("saved"); }).catch(() => setSyncStatus("error")); } }} className="sync-badge" style={{ ...styles.wrap, cursor: "pointer", borderColor: "#F04452", color: "#F04452" }} title="클라우드 저장에 실패했어요. 클릭하면 즉시 재시도합니다. (자동으로도 8초마다 재시도돼요)"><Icon name="alert" size={13}/><span style={styles.text}><span className="sb-full">연결 오류 · 재시도</span><span className="sb-short">재시도</span></span></div>);
+    return withSafety(<div onClick={() => { if (activeDirty().length > 0) { setOnlineRetryTick(t => t + 1); } else if (!localBusy()) { setSyncStatus("syncing"); cloudLoad().then(d => { if (localBusy()) { setSyncStatus(busyStatus()); return; } applyCloudData(cloudPick(d, receivableSecs())); setSyncStatus(idleStatus()); }).catch(() => setSyncStatus("error")); } }} className="sync-badge" style={{ ...styles.wrap, cursor: "pointer", borderColor: "#F04452", color: "#F04452" }} title="클라우드 저장에 실패했어요. 클릭하면 즉시 재시도합니다. (자동으로도 8초마다 재시도돼요)"><Icon name="alert" size={13}/><span style={styles.text}><span className="sb-full">연결 오류 · 재시도</span><span className="sb-short">재시도</span></span></div>);
   };
 
   // 인라인 스타일용 테마 토큰
@@ -28983,6 +29463,8 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
         <InventoryTab
           fabricIntakes={fabricIntakes}
           setFabricIntakes={setFabricIntakes}
+          purchaseOrders={purchaseOrders}
+          setPurchaseOrders={setPurchaseOrders}
           payables={payables}
           setPayables={setPayables}
           cashFlows={cashFlows}
@@ -30320,6 +30802,12 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
                         {cost > 0 && <span style={{ fontSize: 13, fontWeight: 700, color: NAVY, minWidth: 90, textAlign: "right", whiteSpace: "nowrap" }}>{cost.toLocaleString()}원</span>}
                         <button onClick={() => removeFabric(f.id)} style={{ background: "none", border: "none", color: "#CDD2D7", cursor: "pointer", fontSize: 18, padding: "0 2px", lineHeight: 1 }}>×</button>
                       </div>
+                      {fabricMissing(f, materials) && (
+                        <div role="alert" data-testid="fabric-missing" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", margin: "-4px 0 8px", padding: "7px 12px", borderRadius: 10, background: "var(--negative-tonal, rgba(240,68,82,0.08))", color: "var(--negative-text)", fontSize: 12, fontWeight: 600 }}>
+                          <span style={{ flex: 1, minWidth: 0 }}>⚠ 단가표에 없는 원단 (지워졌거나 찾을 수 없음) — {fInfo ? "이 줄에 적은 단가로 계산 중입니다" : "원가에 0원으로 들어갑니다"}. 원단을 다시 고르거나 직접 입력해 주세요.</span>
+                          <button type="button" onClick={() => updFabric(f.id, "matId", "")} style={{ height: 28, padding: "0 10px", borderRadius: 8, border: "1px solid currentColor", background: "transparent", color: "inherit", fontSize: 11.5, fontWeight: 700, cursor: "pointer", fontFamily: "inherit" }}>직접 입력으로 바꾸기</button>
+                        </div>
+                      )}
                       {isDropBot && <InsertLine />}
                     </div>
                   );
@@ -30334,7 +30822,9 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
                 </div>
                 {activeProd.extras.map((e, idx) => {
                   const selLabor = e.laborId !== "" && e.laborId != null ? laborItems.find(l => l.id == e.laborId) : null;
-                  const unitPrice = selLabor ? selLabor.price : parseFloat(e.price || 0);
+                  const labMissing = laborMissing(e, laborItems);
+                  // 단가표에서 지워진 공임은 원가 계산(computeProduct)에서 0원 — 줄 금액도 같게 보여 준다
+                  const unitPrice = selLabor ? selLabor.price : labMissing ? 0 : parseFloat(e.price || 0);
                   const qty = parseFloat(e.qty || 1);
                   const total = unitPrice * qty;
                   const labIdx = e.laborId !== "" && e.laborId != null ? laborItems.findIndex(l => l.id == e.laborId) : -1;
@@ -30344,7 +30834,8 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
                     {groupedOptions(laborItems, l => `${l.name} (${l.price.toLocaleString()}원)`)}
                   </>;
                   return (
-                    <div key={e.id} className="fabric-row">
+                    <React.Fragment key={e.id}>
+                    <div className="fabric-row">
                       <span style={{ fontSize: 11, color: T.empty, fontWeight: 700, minWidth: 38, whiteSpace: "nowrap" }}>항목{idx + 1}</span>
                       {e.laborId
                         ? <>
@@ -30372,6 +30863,13 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
                       }
                       <button onClick={() => removeExtra(e.id)} style={{ background: "none", border: "none", color: "#CDD2D7", cursor: "pointer", fontSize: 18, padding: "0 2px", lineHeight: 1 }}>×</button>
                     </div>
+                    {labMissing && (
+                      <div role="alert" data-testid="labor-missing" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", margin: "-4px 0 8px", padding: "7px 12px", borderRadius: 10, background: "var(--negative-tonal, rgba(240,68,82,0.08))", color: "var(--negative-text)", fontSize: 12, fontWeight: 600 }}>
+                        <span style={{ flex: 1, minWidth: 0 }}>⚠ 단가표에 없는 공임 (지워졌거나 찾을 수 없음){e.customName ? ` 「${e.customName}」` : ""} — 원가에 0원으로 들어갑니다. 공임을 다시 고르거나 직접 입력해 주세요.</span>
+                        <button type="button" title={parseFloat(e.price) > 0 ? `지우기 전 단가 ${parseFloat(e.price).toLocaleString()}원을 직접 입력 값으로 되살립니다` : "직접 입력 칸으로 바꿉니다"} onClick={() => updExtra(e.id, "laborId", "")} style={{ height: 28, padding: "0 10px", borderRadius: 8, border: "1px solid currentColor", background: "transparent", color: "inherit", fontSize: 11.5, fontWeight: 700, cursor: "pointer", fontFamily: "inherit" }}>직접 입력으로 바꾸기</button>
+                      </div>
+                    )}
+                    </React.Fragment>
                   );
                 })}
               </div>
@@ -30894,7 +31392,7 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
                 const included = products.filter(p => p.include !== false)
                   .map(p => ({ p, c: computeProduct(p, materials, laborItems) }))
                   .filter(x => x.c.base > 0);
-                const sum = included.reduce((s, { p, c }) => s + c.finalPrice * qtyOf(p.id), 0);
+                const sum = included.reduce((s, { p, c }) => s + quoteAmt(c, qtyOf(p.id)), 0);
                 const cost = included.reduce((s, { p, c }) => s + c.beforeMargin * qtyOf(p.id), 0);
                 return (
                   <div className="card" style={{ marginBottom: 14, padding: 16 }}>
@@ -31207,7 +31705,7 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
                     return sum + ((c.finalPrice - c.beforeMargin) / c.finalPrice * 100);
                   }, 0) / withData.length : 0;
                   // 수량이 생겼으므로 총액도 수량을 곱한 실제 금액이어야 한다
-                  const totalRev = hasData ? withData.reduce((s, { p, c }) => s + c.finalPrice * qtyOf(p.id), 0) : 0;
+                  const totalRev = hasData ? withData.reduce((s, { p, c }) => s + quoteAmt(c, qtyOf(p.id)), 0) : 0;
                   const totalCost = hasData ? withData.reduce((s, { p, c }) => s + c.beforeMargin * qtyOf(p.id), 0) : 0;
                   const mColor = !hasData ? "var(--text3)" : avgM >= 35 ? "var(--positive-text)" : avgM >= 25 ? "var(--warning-text)" : "var(--negative-text)";
                   const mColorSell = !hasData ? "var(--text3)" : avgMSell >= 26 ? "var(--positive-text)" : avgMSell >= 20 ? "var(--warning-text)" : "var(--negative-text)";
@@ -31457,7 +31955,7 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
               {(() => {
                 const items = getQuotedProducts();
                 if (items.length === 0) return null;
-                const total = items.reduce((s, { p, c }) => s + c.finalPrice * qtyOf(p.id), 0);
+                const total = items.reduce((s, { p, c }) => s + quoteAmt(c, qtyOf(p.id)), 0);
                 return (
                   <div className="card" style={{ flex: 1, display: "flex", flexDirection: "column", minHeight: 0 }}>
                     <div className="section-header" style={{ marginBottom: 10 }}>
@@ -31471,10 +31969,10 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
                           <div key={p.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 0", borderBottom: "1px solid var(--divider)", flexShrink: 0 }}>
                             <div title={p.name} style={{ flex: 1, minWidth: 0, fontSize: 12.5, fontWeight: 600, color: "var(--text1)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{p.name}</div>
                             <div style={{ fontSize: 11.5, color: "var(--text3)", flexShrink: 0, fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>
-                              {Math.round(c.finalPrice).toLocaleString()} × {q.toLocaleString()}
+                              {quoteUnit(c).toLocaleString()} × {q.toLocaleString()}
                             </div>
                             <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text1)", width: 86, textAlign: "right", flexShrink: 0, fontVariantNumeric: "tabular-nums" }}>
-                              {Math.round(c.finalPrice * q).toLocaleString()}원
+                              {quoteAmt(c, q).toLocaleString()}원
                             </div>
                           </div>
                         );
@@ -32806,7 +33304,7 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
                   };
                   // 납기 상태 — deliveryDate가 있고 아직 다 안 들어온 건만 따진다.
                   // 발주서에 이미 납기일을 적고 있는데 목록에서는 쓰이지 않고 있었다.
-                  const todayYMD = new Date().toISOString().slice(0, 10);
+                  const todayYMD = kstTodayYmd();
                   const dueInfo = (po, prog) => {
                     const d = (po.deliveryDate || "").slice(0, 10);
                     if (!d || prog.done) return null;
@@ -32923,6 +33421,7 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
                                     if (!to) return;
                                     const exists = supList.some(([n]) => n === to && n !== key);
                                     if (exists && !window.confirm(`'${key}'를 '${to}'로 합칠까요?\n두 거래처의 발주서·매입 내역·미지급 정산이 '${to}' 하나로 모입니다.`)) return;
+                                    if (!confirmPayablesMerge(variants, to)) return;   // 버려지는 기초잔액이 있으면 한 번 더 묻는다
                                     // 표기가 갈려 있던 이름들도 이 기회에 하나로 맞춘다
                                     variants.forEach(v => renameSupplier(v, to));
                                     showToast(exists ? `'${to}'로 합쳤습니다` : `'${to}'로 이름을 바꿨습니다`, "success");
@@ -33103,7 +33602,7 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
                               // 여는 것만으로는 아무것도 기록하지 않는다 — 패널이 값을 채워만 두고, [저장]을 눌러야 기록된다.
                               if (!(it.rcv || []).length && parseFloat(it.receivedQty) > 0) {
                                 const itemKey = it.id != null ? String(it.id) : po.id + "#" + idx;
-                                const exIdx = findIntakeIdxForItem(fabricIntakes, po, it, itemKey);
+                                const exIdx = findIntakeIdxForItem(fabricIntakes, po, it, itemKey, { qty: it.receivedQty });
                                 if (exIdx < 0) showToast(`${it.name}: 기존 매입 기록을 찾지 못했습니다 — 입고일을 확인하고 저장하세요`, "info");
                               }
                               setPoRcptOpen({ poId: po.id, idx });
@@ -33290,14 +33789,14 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
                                                       else if (nRcv === 0) {
                                                         savedQty = it.receivedQty != null && it.receivedQty !== "" ? String(it.receivedQty) : "";
                                                         if (parseFloat(savedQty) > 0) {
-                                                          const exIdx = findIntakeIdxForItem(fabricIntakes, po, it, itemKey);
+                                                          const exIdx = findIntakeIdxForItem(fabricIntakes, po, it, itemKey, { qty: it.receivedQty });
                                                           savedDate = exIdx >= 0 ? (fabricIntakes[exIdx].date || "") : "";
                                                         }
                                                       } else { savedQty = String(rcvArr.reduce((s, r) => s + (parseFloat(r.qty) || 0), 0)); }
                                                       const openRcpt = () => {
                                                         if (isRcptOpen) { setPoRcptOpen(null); return; }
                                                         // 여는 것만으로는 기록하지 않는다 — 패널이 채워만 두고 [저장]에서 확정
-                                                        if (!nRcv && parseFloat(it.receivedQty) > 0 && findIntakeIdxForItem(fabricIntakes, po, it, itemKey) < 0) {
+                                                        if (!nRcv && parseFloat(it.receivedQty) > 0 && findIntakeIdxForItem(fabricIntakes, po, it, itemKey, { qty: it.receivedQty }) < 0) {
                                                           showToast(`${it.name}: 기존 매입 기록을 찾지 못했습니다 — 입고일을 확인하고 저장하세요`, "info");
                                                         }
                                                         setPoRcptOpen({ poId: po.id, idx: ii });
@@ -33342,7 +33841,7 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
                                                         prefill={(() => {
                                                           if ((it.rcv || []).length || !(parseFloat(it.receivedQty) > 0)) return null;
                                                           const k = it.id != null ? String(it.id) : po.id + "#" + ii;
-                                                          const xi = findIntakeIdxForItem(fabricIntakes, po, it, k);
+                                                          const xi = findIntakeIdxForItem(fabricIntakes, po, it, k, { qty: it.receivedQty });
                                                           return { qty: it.receivedQty, date: xi >= 0 ? (fabricIntakes[xi].date || "") : "" };
                                                         })()}
                                                         onClose={() => setPoRcptOpen(null)}
@@ -33414,7 +33913,7 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
 // ─── 입고 내역 (발주 품목) ───
 // 입고는 항상 "날짜 + 수량" 한 건으로 기록한다(rcv 배열). 예전의 누계만 적는 방식과
 // 부분입고를 하나로 합쳤다. 편집은 화면 안에서만 하고, [저장]을 눌러야 발주서·매입 현황에 반영된다.
-const todayStr = () => new Date().toISOString().slice(0, 10);
+const todayStr = () => kstTodayYmd(); // 한국 날짜 — toISOString() 은 UTC 라 오전 9시 전엔 어제가 됐다
 
 // 표 안의 입고수량 칸 — 입고 건이 1건 이하일 때 날짜·수량을 바로 고칠 수 있다.
 function PORcvCell({ savedQty, savedDate, dateRange, unit, count, done, isPanelOpen, onSave, onOpenPanel }) {
@@ -34160,7 +34659,7 @@ function BidsTab({ bids, setBids, darkMode }) {
   const [filterStatus, setFilterStatus] = useViewState("bids.status", "");
   const [viewMode, setViewMode] = useState(() => load("frw_bids_viewmode", "list")); // list | calendar — 탭 이탈 후 복귀 시 유지
   useEffect(() => { save("frw_bids_viewmode", viewMode); }, [viewMode]);
-  const [calMonth, setCalMonth] = useViewState("bids.calMonth", new Date().toISOString().slice(0,7));
+  const [calMonth, setCalMonth] = useViewState("bids.calMonth", kstTodayYmd().slice(0,7));
 
   const reset = () => { setDraft({ title:"", agency:"", openDate:"", closeDate:"", awardDate:"", amount:"", status:"예정", url:"", note:"" }); setEditingId(null); setShowForm(false); };
   const saveBid = () => {
@@ -34175,13 +34674,13 @@ function BidsTab({ bids, setBids, darkMode }) {
   const editBid = (b) => { setDraft({ title:b.title||"", agency:b.agency||"", openDate:b.openDate||"", closeDate:b.closeDate||"", awardDate:b.awardDate||"", amount:b.amount||"", status:b.status||"예정", url:b.url||"", note:b.note||"" }); setEditingId(b.id); setShowForm(true); };
   const deleteBid = (id) => { if (confirm("이 입찰 정보를 삭제할까요?")) setBids(prev => prev.filter(b => b.id !== id)); };
 
-  const today = new Date().toISOString().slice(0,10);
+  const today = kstTodayYmd();
   const filtered = bids.filter(b => !filterStatus || b.status === filterStatus);
   const sortedBids = [...filtered].sort((a,b) => (a.closeDate||"9999").localeCompare(b.closeDate||"9999"));
 
   // KPI
   const upcoming = bids.filter(b => b.status === "예정" || b.status === "진행중");
-  const closingSoon = upcoming.filter(b => b.closeDate && b.closeDate >= today && b.closeDate <= new Date(Date.now()+7*86400000).toISOString().slice(0,10));
+  const closingSoon = upcoming.filter(b => b.closeDate && b.closeDate >= today && b.closeDate <= addDaysYmd(today, 7));
   const won = bids.filter(b => b.status === "낙찰");
   const totalWonAmt = won.reduce((s,b) => s + parseFloat(b.amount||0), 0);
 
@@ -34755,36 +35254,53 @@ function DataSafetyPanel({ onClose, darkMode }) {
 
   const restore = async (row) => {
     if (!snapshot) return;
-    const val = snapshot.backup[row.sec];
-    if (val === undefined) { showToast("이 백업엔 해당 항목이 없습니다"); return; }
+    if (snapshot.backup[row.sec] === undefined) { showToast("이 백업엔 해당 항목이 없습니다"); return; }
+    // 돈 묶음(장부·입금내역·미수금 원장)은 한 몸이라 함께 되돌린다 — 하나만 옛 시점으로 돌리면 장부와 입금내역이 어긋난다
+    const secs = MONEY_SECTIONS.includes(row.sec) ? MONEY_SECTIONS : [row.sec];
+    const lab = secs.map(x => `「${SECTION_LABELS[x] || x}」`).join("·");
+    // 함께 되돌릴 묶음 중 백업에 없는 것이 있으면 멈춘다 (없는 것을 빈 값으로 되돌리면 지금 자료가 통째로 지워진다)
+    const missing = secs.filter(x => snapshot.backup[x] === undefined || snapshot.backup[x] === null);
+    if (missing.length) { window.alert(`이 백업엔 ${missing.map(x => `「${SECTION_LABELS[x] || x}」`).join("·")}가 없어 ${lab}를 함께 되돌릴 수 없습니다.\n한쪽만 되돌리면 장부와 입금내역이 어긋나므로 되돌리지 않았습니다.`); return; }
     const b = row.backup, l = row.live;
     if (!window.confirm(
-      `「${row.label}」을 ${sel} 시점으로 되돌립니다.\n\n` +
+      `${lab}${secs.length > 1 ? "를 함께" : "을"} ${sel} 시점으로 되돌립니다.\n\n` +
       `  지금:   항목 ${l.n}개 / 하위 ${l.m}개\n` +
       `  되돌린 뒤: 항목 ${b.n}개 / 하위 ${b.m}개\n\n` +
+      (secs.length > 1 ? `장부·입금내역·미수금 원장은 한 몸이라 셋을 같은 시점으로 함께 되돌립니다.\n` : "") +
       `되돌리기 전에 지금 값을 따로 저장해 두므로, 잘못되면 다시 되돌릴 수 있습니다.\n` +
       `끝나면 화면을 새로 불러옵니다.\n\n계속할까요?`
     )) return;
     setBusy("되돌리는 중");
     try {
-      // 1) 지금 서버 값을 안전 슬롯에 남긴다 (분 단위라 겹치지 않는다)
+      // 0) 판 번호를 먼저 읽는다 — 못 읽으면 멈춘다 (예전엔 0 으로 보고 번호를 1 로 내려, 다른 기기가 새 값을 못 받았다)
+      const rr = await fetch(`${FB_URL}/revs`, { cache: "no-store" });
+      if (!rr.ok) throw new Error("서버 판 번호를 읽지 못했습니다 (" + rr.status + ")");
+      const revs = await rr.json();
+      if (revs != null && typeof revs !== "object") throw new Error("서버 판 번호가 이상합니다");
+      // 1) 지금 서버 값을 안전 슬롯에 남긴다 (분 단위라 겹치지 않는다). 못 남기면 되돌리지 않는다.
       const now = new Date();
       const safe = `${now.toISOString().slice(0, 10)}_${String(now.getUTCHours()).padStart(2, "0")}${String(now.getUTCMinutes()).padStart(2, "0")}`;
-      await fetch(`${FB_URL}/backup/${safe}`, {
-        method: "PUT", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ [row.sec]: snapshot.live[row.sec] ?? null, _note: `${row.sec} 되돌리기 직전 (${now.toISOString()})` }),
-      });
-      // 2) 되돌린다 — 그 섹션만. rev 를 올려 다른 기기가 새 값을 받게 하고, 지문도 함께 맞춘다.
-      const revs = await fetch(`${FB_URL}/revs`).then(r => r.ok ? r.json() : {}).catch(() => ({}));
-      const base = (revs && revs[row.sec] != null) ? revs[row.sec] : 0;
-      await cloudSave({ [row.sec]: val, [`_revs/${row.sec}`]: base + 1, [`_sigs/${row.sec}`]: sectionSignature(val) });
+      const keep = { _note: `${secs.join(",")} 되돌리기 직전 (${now.toISOString()})` };
+      for (const x of secs) keep[x] = snapshot.live[x] ?? null;
+      const sr = await fetch(`${FB_URL}/backup/${safe}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(keep) });
+      if (!sr.ok) throw new Error("되돌리기 직전 안전 사본을 남기지 못했습니다 (" + sr.status + ")");
+      // 2) 되돌린다 — 백업 원본은 서버에 저장된 모양(키가 ~2F 처럼 바뀐 모양)이라 먼저 풀고 cloudSave 에 넘긴다.
+      //    (예전엔 그대로 넘겨 한 번 더 바뀌어, 「/」「.」가 든 이름이 깨졌다) rev 를 올려 다른 기기가 새 값을 받게 하고, 지문도 맞춘다.
+      const payload = {};
+      for (const x of secs) {
+        const raw = snapshot.backup[x];
+        const val = fbUnescapeKeys(raw);
+        const base = (revs && revs[x] != null) ? revs[x] : 0;
+        payload[x] = val; payload[`_revs/${x}`] = base + 1; payload[`_sigs/${x}`] = sectionSignature(val);
+      }
+      await cloudSave(payload);   // 돈 묶음은 한 번에 — 함께 쓰이거나 함께 거절된다
       // 3) 이 기기의 미동기화 표시를 지운다 — 안 그러면 새로고침 때 옛 값을 도로 밀어올린다
       save("frw_dirty", false); save("frw_dirty_sections", []); save("frw_dirty_revs", {});
-      showToast(`「${row.label}」을 ${sel} 시점으로 되돌렸습니다 — 안전 복사본 ${safe}`, "success");
+      showToast(`${lab}${secs.length > 1 ? "를 함께" : "을"} ${sel} 시점으로 되돌렸습니다 — 안전 복사본 ${safe}`, "success");
       setTimeout(() => window.location.reload(), 1200);
     } catch (e) {
       setBusy("");
-      showToast("되돌리기에 실패했습니다 — " + (e.message || ""), "error");
+      showToast("되돌리기에 실패했습니다 — " + (e && e.status === 409 ? "그 사이 다른 기기가 저장했습니다. 다시 열어 비교한 뒤 해 주세요" : (e.message || "")), "error");
     }
   };
 
@@ -37753,6 +38269,9 @@ function ScheduleTab({ todos, setTodos, notes = [], setNotes, dailyNotes = {}, s
   // - 노션 동기화: 자동 생성 todo는 즉시 sync 안 함 (Notion 폭주 방지). 사용자가
   //   "↻ 노션 일괄 동기화" 버튼 누를 때 함께 동기화됨 (notionPageId 없는 모든 todo 대상).
   const RECURRING_HORIZON_MONTHS = 3;
+  // 자동 생성 todo 가 원래 만들어진 날짜 (사람이 날짜를 옮겨도 generatedKey 는 처음 날짜 그대로)
+  const recurGenDate = (t) => t && t.recurringId != null && t.generatedKey && String(t.generatedKey).startsWith(`${t.recurringId}-`)
+    ? String(t.generatedKey).slice(String(t.recurringId).length + 1) : null;
   const generateRecurringOccurrences = React.useCallback((rule, fromDate, toDate) => {
     const occs = [];
     const start = new Date(fromDate); start.setHours(0,0,0,0);
@@ -37793,15 +38312,25 @@ function ScheduleTab({ todos, setTodos, notes = [], setNotes, dailyNotes = {}, s
 
     setTodos(prevTodos => {
       const activeRuleIds = new Set(recurringSchedules.map(r => r.id));
+      const ruleById = new Map(recurringSchedules.map(r => [String(r.id), r]));
 
       // 1단계: 더 이상 존재하지 않는 규칙에서 생성된 미래·미완료 todo 제거
       // (과거/완료된 항목은 기록으로 보존)
+      // + 규칙을 고친 뒤(rev 가 바뀜) 옛 규칙으로 만든 미래·미완료 todo 도 지운다 → 아래 2단계가 새 규칙으로 다시 만든다 (두 벌 방지)
+      // + 사람이 하나만 지운 날짜(skipDates)는 다른 기기에서 넘어온 것도 지운다
       let next = prevTodos.filter(t => {
         if (!t.recurringId) return true;
         if (t.done) return true;
         const td = new Date(t.date || "1970-01-01"); td.setHours(0,0,0,0);
         if (td < now) return true;
-        return activeRuleIds.has(t.recurringId);
+        if (!activeRuleIds.has(t.recurringId)) return false;
+        const rule = ruleById.get(String(t.recurringId));
+        if (rule && t.generatedKey) {
+          if ((t.ruleRev ?? null) !== (rule.rev ?? null)) return false;
+          const gd = recurGenDate(t);
+          if (gd && Array.isArray(rule.skipDates) && rule.skipDates.includes(gd)) return false;
+        }
+        return true;
       });
 
       // 2단계: 활성 규칙별로 미래 발생일을 todos에 누락 없이 추가
@@ -37809,9 +38338,11 @@ function ScheduleTab({ todos, setTodos, notes = [], setNotes, dailyNotes = {}, s
       for (const rule of recurringSchedules) {
         const horizon = rule.pattern === "yearly" ? horizonYearly : horizonMonthly;
         const occs = generateRecurringOccurrences(rule, now, horizon);
+        const skip = new Set(Array.isArray(rule.skipDates) ? rule.skipDates : []);
         for (const date of occs) {
           const genKey = `${rule.id}-${date}`;
           if (existingKeys.has(genKey)) continue;
+          if (skip.has(date)) continue;   // 사람이 이 날짜 하나만 지웠다 → 다시 만들지 않는다
           next.push({
             id: uid(),
             text: rule.title,
@@ -37823,6 +38354,7 @@ function ScheduleTab({ todos, setTodos, notes = [], setNotes, dailyNotes = {}, s
             generatedKey: genKey,
             isAuto: true,
             category: rule.category || "",
+            ...(rule.rev != null ? { ruleRev: rule.rev } : {}),
           });
           existingKeys.add(genKey);
         }
@@ -37861,6 +38393,12 @@ function ScheduleTab({ todos, setTodos, notes = [], setNotes, dailyNotes = {}, s
     const target = todos.find(t => t.id === id);
     setTodos(prev => prev.filter(t => t.id !== id));
     if (target?.notionPageId) notionArchive(target.notionPageId);
+    // 정기 일정에서 자동으로 생긴 일정이면 그 날짜를 규칙의 skipDates 에 적는다 — 안 적으면 다음 실행 때 같은 날짜로 다시 생긴다
+    const gd = recurGenDate(target), today = ymd(new Date());
+    if (gd && gd >= today && setRecurringSchedules) {
+      setRecurringSchedules(prev => (prev || []).map(r => String(r.id) !== String(target.recurringId) ? r
+        : { ...r, skipDates: Array.from(new Set([...(Array.isArray(r.skipDates) ? r.skipDates : []), gd])).filter(d => d >= today).sort() }));
+    }
   };
   const updateTodo = (id, text) => {
     let target = null;
@@ -42504,8 +43042,20 @@ function HrPayroll({ emps, pays, setPayrolls, payDay, setPayDay, today, onChange
     if (prev.status === "closed" && Array.isArray(prev.snap)) {
       for (const s of prev.snap) rowsMap[s.empId] = { base: s.base, allow: s.allow, meal: s.meal, it: s.it };
     } else for (const [k, v] of Object.entries(prev.rows || {})) { const { adv, ...rest } = v || {}; rowsMap[k] = rest; } // 선지급은 그 달 한 번뿐이라 안 가져온다
+    // 기본급은 기본적으로 가져오지 않는다 — 이번 달부터 올린 기본급(변경 이력 hrBaseAt)을 지난달 금액이 「고친 값」으로 덮던 문제.
+    // 지난달 기본급이 이번 달 기본급과 다른 사람이 있으면 그 명단을 보여 주고, 「확인」을 눌렀을 때만 지난달 금액을 넣는다.
+    const baseDiff = Object.entries(rowsMap).filter(([k, v]) => hrHas(v.base)).map(([k, v]) => {
+      const emp = emps.find(e => String(e.id) === String(k));
+      return emp ? { k, name: emp.name || "직원", prevBase: hrNum(v.base), curBase: hrBaseAt(emp, ym) } : null;
+    }).filter(d => d && d.prevBase !== d.curBase);
+    const keepPrevBase = baseDiff.length > 0 && window.confirm(`지난달 기본급이 ${ymLabel} 기본급과 다른 사람이 ${baseDiff.length}명 있습니다.\n\n${baseDiff.slice(0, 10).map(d => `· ${d.name}: 지난달 ${d.prevBase.toLocaleString()}원 → ${ymLabel} ${d.curBase.toLocaleString()}원`).join("\n")}${baseDiff.length > 10 ? `\n… 외 ${baseDiff.length - 10}명` : ""}\n\n확인 = 지난달 기본급으로 덮어쓰기\n취소 = ${ymLabel} 기본급 그대로 두기 (권장 — 수당·식대·소득세만 가져옵니다)`);
+    for (const k of Object.keys(rowsMap)) {
+      const v = rowsMap[k];
+      if (keepPrevBase && baseDiff.some(d => d.k === k)) continue;
+      const { base, ...rest } = v; rowsMap[k] = rest;   // 같은 금액이거나 덮지 않기로 했으면 기본급은 이번 달 이력 값을 쓴다
+    }
     setPayrolls(p => ({ ...(p || {}), [ym]: { status: "draft", ...((p || {})[ym] || {}), rows: rowsMap } }));
-    showToast("지난달 기본급·수당·식대·소득세를 가져왔습니다", "success");
+    showToast(keepPrevBase ? "지난달 기본급·수당·식대·소득세를 가져왔습니다" : `지난달 수당·식대·소득세를 가져왔습니다 (기본급은 ${ymLabel} 기본급 그대로)`, "success");
   };
   const closeMonth = () => {
     if (!rows.length) { showToast("이 달에 재직한 직원이 없습니다"); return; }
@@ -43648,6 +44198,14 @@ function RecurringPanel({ recurringSchedules, setRecurringSchedules, darkMode })
     if (!editing) return;
     const title = (editing.title || "").trim();
     if (!title) { showToast("제목을 입력해주세요."); return; }
+    // 고치는 규칙이면 예전 값과 비교한다
+    //  · 날짜 규칙(주기·요일·일·월)이 바뀌었는데 다음 도래일을 손대지 않았다면 → 오늘 기준으로 다시 계산 (옛 날짜가 남던 문제)
+    //  · 날짜 규칙·제목·분류가 바뀌면 rev 를 새로 매긴다 → 캘린더가 옛 규칙으로 만든 오늘 이후·미완료 일정을 지우고 새로 만든다 (두 벌 방지)
+    const orig = editing._isNew ? null : recurringSchedules.find(p => String(p.id) === String(editing.id));
+    const SCHED_KEYS = ["pattern", "weekday", "day", "month", "yearlyDay"];
+    const schedChanged = !!orig && SCHED_KEYS.some(k => String(orig[k] ?? "") !== String(editing[k] ?? ""));
+    const genChanged = !!orig && (schedChanged || (orig.title || "").trim() !== title || (orig.category || "") !== (editing.category || ""));
+    const dueTouched = !!orig && (orig.nextDueDate || "") !== (editing.nextDueDate || "");
     const next = {
       id: editing.id || uid(),
       title,
@@ -43657,11 +44215,14 @@ function RecurringPanel({ recurringSchedules, setRecurringSchedules, darkMode })
       day: Number(editing.day) || 1,
       month: Number(editing.month) || 1,
       yearlyDay: Number(editing.yearlyDay) || 1,
-      nextDueDate: editing.nextDueDate || computeNextDue(editing, new Date()),
+      nextDueDate: schedChanged && !dueTouched ? computeNextDue(editing, new Date()) : (editing.nextDueDate || computeNextDue(editing, new Date())),
       leadDays: Math.max(0, Number(editing.leadDays) || 0),
       note: editing.note || "",
       history: editing.history || [],
       createdAt: editing.createdAt || Date.now(),
+      // 하나만 지운 날짜는 날짜 규칙이 그대로일 때만 이어 간다
+      ...(!schedChanged && Array.isArray(editing.skipDates) && editing.skipDates.length ? { skipDates: editing.skipDates } : {}),
+      ...(genChanged ? { rev: Date.now() } : (editing.rev != null ? { rev: editing.rev } : {})),
     };
     if (!next.nextDueDate) next.nextDueDate = computeNextDue(next, new Date());
     setRecurringSchedules(prev => {

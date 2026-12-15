@@ -28,6 +28,18 @@ const REQ_TTL = 6 * 3600e3;    // 6시간 넘게 아무도 안 가져간 요청�
 const fbUrl = (env, p) => `https://${FB_HOST}${p}.json?auth=${encodeURIComponent(env.FIREBASE_DB_SECRET)}`;
 async function fbGet(env, p) { const r = await fetch(fbUrl(env, p)); return r.ok ? r.json() : null; }
 async function fbPut(env, p, v) { const r = await fetch(fbUrl(env, p), { method: "PUT", body: JSON.stringify(v) }); if (!r.ok) throw new Error(`Firebase ${r.status}`); }
+// 조건부 읽기·쓰기 — 읽은 뒤 누가 바꿨으면(맥·GitHub 로봇이 동시에 가져가거나 앱이 새 요청을 건 경우) 쓰지 않는다
+async function fbGetTagged(env, p) { const r = await fetch(fbUrl(env, p), { headers: { "X-Firebase-ETag": "true" } }); if (!r.ok) throw new Error(`Firebase ${r.status}`); return { etag: r.headers.get("ETag"), value: await r.json() }; }
+async function fbPutIfMatch(env, p, v, etag) { const r = await fetch(fbUrl(env, p), { method: "PUT", headers: { "Content-Type": "application/json", "if-match": etag }, body: JSON.stringify(v) }); if (r.status === 412) return false; if (!r.ok) throw new Error(`Firebase ${r.status}`); return true; }
+// 그 요청(atMs 가 같은 것)이 아직 걸려 있을 때만 지운다 — 그 사이 새로 건 요청을 지우지 않게
+async function clearReqIf(env, same) {
+  for (let i = 0; i < 3; i++) {
+    const { etag, value } = await fbGetTagged(env, REQ);
+    if (!value || !same(value)) return false;
+    if (await fbPutIfMatch(env, REQ, null, etag)) return true;
+  }
+  return false;
+}
 const kstAt = () => new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 16).replace("T", " ");
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const clip = (s, n) => String(s == null ? "" : s).slice(0, n);
@@ -112,12 +124,14 @@ export async function websalesCancel(env) { await fbPut(env, REQ, null); return 
 export async function websalesPending(env, dev = "") {
   if (dev === "setup") return { pending: false, setup: true };   // 설치 때 인증키만 확인 — 요청을 가져가지 않는다
   if (dev !== "github") { try { await fbPut(env, SEEN, Date.now()); } catch {} }   // 「맥이 켜져 있나」는 맥이 물을 때만 갱신
-  const req = await fbGet(env, REQ).catch(() => null);
+  // 맥과 GitHub 로봇이 같은 때 물어도 한 쪽만 가져가게 — 읽은 그대로일 때만(ETag 조건) 「가져감」을 쓴다
+  let etag, req;
+  try { ({ etag, value: req } = await fbGetTagged(env, REQ)); } catch { return { pending: false }; }
   if (!req || !req.atMs) return { pending: false };
-  if (Date.now() - req.atMs > REQ_TTL) { await fbPut(env, REQ, null).catch(() => {}); return { pending: false, expired: true }; }
+  if (Date.now() - req.atMs > REQ_TTL) { await fbPutIfMatch(env, REQ, null, etag).catch(() => {}); return { pending: false, expired: true }; }
   if (req.claim && Date.now() - Number(req.claim.ts) < CLAIM_TTL) return { pending: false, busy: true };
   if (req.only && (req.only === "github") !== (dev === "github")) return { pending: false };
-  await fbPut(env, REQ, { ...req, claim: { dev: clip(dev, 20), ts: Date.now() } });
+  if (!(await fbPutIfMatch(env, REQ, { ...req, claim: { dev: clip(dev, 20), ts: Date.now() } }, etag))) return { pending: false, busy: true };
   return { pending: true, mode: req.mode, from: req.from, to: req.to, at: req.at, alsoStock: !!req.alsoStock };
 }
 
@@ -130,8 +144,7 @@ export async function websalesPush(env, b = {}, dev = "", hooks = {}) {
     const chk = { at, atMs: Date.now(), ok: !!b.ok, error: clip(b.error, 300), version: clip(b.version, 30), took: Number(b.took) || 0, dev: clip(dev, 20) };
     await fbPut(env, CHECK, chk).catch(() => {});
     try { const h = await fbGet(env, HIST).catch(() => null); await fbPut(env, HIST, (Array.isArray(h) ? h : []).concat({ at, dev: chk.dev, mode: "authcheck", ok: chk.ok, error: chk.error, took: chk.took, version: chk.version, rows: 0, last: "점검" }).slice(-30)); } catch {}
-    const cur = await fbGet(env, REQ).catch(() => null);
-    if (cur && cur.mode === "authcheck") await fbPut(env, REQ, null).catch(() => {});
+    await clearReqIf(env, (r) => r.mode === "authcheck").catch(() => {});
     return { ok: true, saved: true, check: chk };
   }
   const steps = (Array.isArray(b.steps) ? b.steps : []).slice(0, 32).map((s) => ({
@@ -167,7 +180,8 @@ export async function websalesPush(env, b = {}, dev = "", hooks = {}) {
   } catch {}
   const shots = (Array.isArray(b.shots) ? b.shots : []).slice(0, 10).filter((x) => x && typeof x.data === "string" && x.data.length < 900000).map((x) => ({ name: clip(x.name, 60), data: x.data }));
   await fbPut(env, SHOTS, shots.length ? shots : null).catch(() => {});
-  await fbPut(env, REQ, null).catch(() => {});
+  // 이 결과의 요청만 치운다 — 이 로봇(dev)이 가져간 그 요청일 때만. 결과를 보내는 사이 앱이 새 요청을 걸었거나 다른 로봇이 가져갔으면 그대로 둔다
+  if (cur && cur.atMs) await clearReqIf(env, (r) => Number(r.atMs) === Number(cur.atMs) && !!r.claim && String(r.claim.dev || "") === clip(dev, 20)).catch(() => {});
   return { ok: true, saved: true, result, stock };
 }
 
