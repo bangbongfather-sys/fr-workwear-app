@@ -8962,6 +8962,34 @@ function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, 
   const toggleKPI = (key) => setHiddenKPIs(prev => prev.includes(key) ? prev.filter(k => k !== key) : [...prev, key]);
   const expandIcon = <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M14 4h6v6M20 4l-7 7M10 20H4v-6M4 20l7-7"/></svg>;
   const marginTone = (mv) => mv >= 26 ? "var(--positive)" : mv >= 20 ? "var(--warning)" : "var(--negative)";
+  // ── 테마 D 홈(머큐리형) — 인사말·빠른 실행 알약 줄 · 큰 숫자+선그래프 · 통장 목록 · 할 일 카드. 화면에 그리기만 하고 값은 위에서 낸 그대로 쓴다 ──
+  const greetHour = nowD.getHours();
+  const greetText = greetHour < 12 ? "좋은 아침입니다" : greetHour < 18 ? "좋은 오후입니다" : "좋은 저녁입니다";
+  const greetDate = `${nowD.getMonth() + 1}월 ${nowD.getDate()}일 ${"일월화수목금토"[nowD.getDay()]}요일`;
+  const openDeposits = () => { save("frw_ledger_subtab", "deposits"); setTab && setTab("ledger"); };
+  const openMonthInput = () => { setShowMonthInput(true); setTimeout(() => goSec("dash-sec-chart"), 50); };
+  const quickActions = [
+    { key: "order", label: "판매 추가", icon: "plus", primary: true, onClick: openAddOrder },
+    { key: "dep", label: "입금 확인", icon: "coins", onClick: openDeposits },
+    { key: "ar", label: "받을 돈", icon: "inbox", onClick: openAR },
+    { key: "ledger", label: "월별 장부", icon: "ledger", onClick: openLedger },
+    { key: "month", label: "매출 직접 입력", icon: "edit", onClick: openMonthInput },
+    { key: "profit", label: "순이익·세금", icon: "trendingUp", onClick: () => setDetailView("profit") },
+  ];
+  // 선그래프 좌표 — 12칸 가운데에 점을 찍는다(아래 누르는 칸 12개와 같은 자리). 자료가 있는 마지막 달까지만 잇는다.
+  const LN_H = 160, LN_PAD = 14;
+  const lnLast = Math.max(curIdx, monthValues.reduce((a, v, i) => v > 0 ? i : a, -1));
+  const lnX = (i) => (i + 0.5) / 12 * 1000;
+  const lnY = (v) => LN_H - LN_PAD - (maxMonth > 0 ? Math.max(0, v) / maxMonth : 0) * (LN_H - LN_PAD * 2);
+  const lnPts = monthValues.slice(0, lnLast + 1).map((v, i) => `${lnX(i).toFixed(1)} ${lnY(v).toFixed(1)}`);
+  const lnLine = lnPts.length ? "M" + lnPts.join(" L") : "";
+  const lnArea = lnPts.length ? `${lnLine} L${lnX(lnLast).toFixed(1)} ${LN_H} L${lnX(0).toFixed(1)} ${LN_H}Z` : "";
+  const selVal = monthValues[selIdx] || 0;
+  // 최근 청구 카드 위 작은 숫자 세 칸 — 위 lastRows 를 더하기만 한다
+  const lastSum = lastRows.reduce((s, r) => s + (r.amt || 0), 0);
+  const lastUnpaidSum = lastRows.filter(r => r.status === "미입금").reduce((s, r) => s + (r.amt || 0), 0);
+  const lastPaidN = lastRows.filter(r => r.status === "입금완료").length;
+  const acctShown = (accounts || []).slice(0, 5);
 
   return (
     <div className="hm">
@@ -8977,7 +9005,7 @@ function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, 
         .hm-actions { flex-shrink: 0; display: flex; align-items: center; gap: 8px; }
         .hm-titlebtn { display: inline-flex; align-items: center; gap: 2px; border: 0; background: none; padding: 8px 0; margin: -8px 0; color: var(--text1); font-family: inherit; cursor: pointer; text-align: left; }
         .hm-titlebtn svg { color: var(--text3); }
-        .hm-btn { height: 40px; min-height: 40px; padding: 0 14px; border: 0; border-radius: 12px; background: var(--surface2); color: var(--text2); font-size: 13px; font-weight: 600; font-family: inherit; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap; }
+        .hm-btn { height: 40px; min-height: 40px; padding: 0 14px; border: 0; border-radius: 999px; background: var(--surface2); color: var(--text2); font-size: 13px; font-weight: 600; font-family: inherit; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap; }
         .hm-btn.on { background: var(--ink); color: var(--on-ink); }
         .hm-btn.tonal { background: var(--accent-tonal); color: var(--accent-strong); }
         .hm-btn.plain { background: none; }
@@ -9027,20 +9055,29 @@ function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, 
         .hm-spark-x { display: flex; justify-content: space-between; margin-top: 4px; font-size: 12px; line-height: 18px; color: var(--text3); }
 
         /* 월별 매출 + 오른쪽 목록 두 장 */
-        .hm-main { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 12px; align-items: stretch; }
+        .hm-main { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(300px, 1fr); gap: 16px; align-items: stretch; }
         .hm-flow { display: flex !important; flex-wrap: wrap; align-items: flex-start; }
         .hm-flow > * { flex: 1 1 320px; }
         .hm .hm-chart { position: relative; display: flex; flex-direction: column; gap: 12px; overflow: hidden; }
         .hm-readout { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; font-size: 13px; line-height: 20px; color: var(--text2); }
         .hm-readout b { font-weight: 700; color: var(--text1); }
         .hm-readout b small { font-size: 12px; font-weight: 500; color: var(--text2); margin-left: 1px; }
-        .hm-bars { flex: 1 1 auto; min-height: 168px; display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 10px; padding-top: 24px; border-bottom: 1px solid var(--divider); }
-        .hm-bar-btn { position: relative; min-width: 0; min-height: 0; border: 0; background: none; padding: 0; cursor: pointer; font-family: inherit; }
-        .hm-bar { position: absolute; left: 0; right: 0; bottom: 0; border-radius: 8px 8px 0 0; background: var(--accent-tonal); background: color-mix(in srgb, var(--accent) 28%, var(--surface)); }
-        .hm-bar-btn.on .hm-bar { background: var(--accent); }
-        .hm-bar-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
-        .hm-bar-val { position: absolute; left: 50%; bottom: 100%; transform: translateX(-50%); padding-bottom: 4px; font-size: 12px; line-height: 18px; font-weight: 700; color: var(--text1); white-space: nowrap; }
-        .hm-months { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 10px; margin-top: -4px; font-size: 12px; line-height: 18px; color: var(--text3); text-align: center; white-space: nowrap; }
+        /* 큰 숫자 + 선그래프(테마 D 홈) — 선 아래 12칸이 누르는 단추라 달 고르기는 예전 막대와 같다 */
+        .hm-lbl .hm-h2 { font-size: 13px; line-height: 20px; font-weight: 500; color: var(--text2); }
+        .hm-hero { font-size: 32px; line-height: 40px; font-weight: 700; letter-spacing: -0.02em; color: var(--text1); white-space: nowrap; }
+        .hm-hero small { font-size: 16px; font-weight: 500; color: var(--text2); margin-left: 2px; letter-spacing: 0; }
+        .hm-line { position: relative; flex: 1 1 auto; height: 168px; min-height: 140px; border-bottom: 1px solid var(--divider); }
+        .hm-line > svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; overflow: visible; }
+        .hm-line .grid { fill: none; stroke: var(--divider); stroke-width: 1; }
+        .hm-line .area { fill: var(--accent); fill-opacity: 0.08; stroke: none; }
+        .hm-line .ln { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+        .hm-line .guide { stroke: var(--border); stroke-width: 1; stroke-dasharray: 3 3; }
+        .hm-dot { position: absolute; width: 10px; height: 10px; margin: -5px 0 0 -5px; border-radius: 999px; background: var(--surface); box-shadow: inset 0 0 0 2px var(--accent); pointer-events: none; }
+        .hm-bars { position: absolute; inset: 0; display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); }
+        .hm-bar-btn { position: relative; min-width: 0; min-height: 0; border: 0; background: none; padding: 0; cursor: pointer; font-family: inherit; border-radius: 6px; }
+        @media (hover: hover) { .hm-bar-btn:hover { background: var(--accent); background: color-mix(in srgb, var(--accent) 6%, transparent); } }
+        .hm-bar-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+        .hm-months { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 0; margin-top: -4px; font-size: 12px; line-height: 18px; color: var(--text3); text-align: center; white-space: nowrap; }
         .hm-months .on { color: var(--text1); font-weight: 700; }
         .hm-monthin { display: flex; flex-direction: column; gap: 12px; padding-top: 16px; border-top: 1px solid var(--divider); }
         .hm-monthgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(128px, 1fr)); gap: 8px; }
@@ -9064,11 +9101,39 @@ function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, 
         .hm-row > .st.todo { color: var(--accent-strong); font-weight: 700; }
         .hm-row > svg { color: var(--text3); }
 
+        /* 인사말 + 빠른 실행 알약 줄 */
+        .hm-greet { display: flex; flex-direction: column; gap: 14px; padding: 4px 0 6px; }
+        .hm-greet-t { display: flex; align-items: baseline; flex-wrap: wrap; column-gap: 10px; row-gap: 2px; min-width: 0; }
+        .hm-greet-t h2 { margin: 0; font-size: 22px; line-height: 30px; font-weight: 600; letter-spacing: -0.02em; color: var(--text1); }
+        .hm-pills { display: flex; flex-wrap: wrap; gap: 8px; }
+        .hm-pill { height: 36px; display: inline-flex; align-items: center; gap: 6px; padding: 0 14px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text1); font-family: inherit; font-size: 13px; font-weight: 500; cursor: pointer; white-space: nowrap; }
+        .hm-pill svg { color: var(--text2); }
+        .hm-pill.pri { border-color: transparent; background: var(--accent-fill); color: #fff; font-weight: 600; }
+        .hm-pill.pri svg { color: currentColor; }
+        @media (hover: hover) { .hm-pill:hover { background: var(--surface2); } .hm-pill.pri:hover { background: var(--accent-fill-hover); } }
+        .hm-pill:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+        /* 통장 · 받을 돈 목록 */
+        .hm-acct-sum { display: flex; flex-direction: column; gap: 2px; padding: 4px 0 12px; }
+        .hm-acct-sum b { font-size: 22px; line-height: 30px; font-weight: 700; color: var(--text1); letter-spacing: -0.01em; }
+        .hm-acct-sum b small { font-size: 13px; font-weight: 500; color: var(--text2); margin-left: 2px; }
+        .hm-ava { flex-shrink: 0; width: 28px; height: 28px; border-radius: 999px; background: var(--surface2); color: var(--text2); display: inline-flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 600; }
+        .hm-row.hm-ar { margin-top: auto; }
+        .hm-row.hm-ar > .t { display: flex; min-width: 0; white-space: nowrap; }
+        .hm-row.hm-ar > .t > b { flex: none; font-weight: 500; }
+        .hm-row.hm-ar > .t > .hm-cap { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+        /* 아래 할 일 카드 두 장 */
+        .hm-duo2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; }
+        .hm-mini { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; padding: 4px 0 12px; }
+        .hm-mini > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+        .hm-mini span { font-size: 12px; line-height: 18px; color: var(--text3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .hm-mini b { font-size: 16px; line-height: 22px; font-weight: 600; color: var(--text1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .hm-mini b small { font-size: 12px; font-weight: 500; color: var(--text2); margin-left: 1px; }
+
         /* 바로가기 줄 · 화면 설정 */
         .hm-tools { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
-        .hm-seg { display: inline-flex; gap: 4px; padding: 4px; border-radius: 16px; background: var(--surface); }
+        .hm-seg { display: inline-flex; gap: 4px; padding: 4px; border-radius: 999px; background: var(--surface2); }
         .hm-seg .hm-btn { background: none; font-weight: 500; }
-        .hm-seg .hm-btn.on { background: var(--surface2); color: var(--text1); font-weight: 700; }
+        .hm-seg .hm-btn.on { background: var(--surface); color: var(--text1); font-weight: 600; box-shadow: 0 0 0 1px var(--border); }
         .hm .hm-setup { display: flex; flex-direction: column; gap: 16px; }
         .hm-setup-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
         .hm-setup p { margin: 0; font-size: 13px; line-height: 20px; color: var(--text2); }
@@ -9107,7 +9172,7 @@ function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, 
         .hm-insert { height: 4px; border-radius: 4px; margin: 2px 0; background: var(--accent); }
 
         /* 판매 기록 */
-        .hm-form { display: flex; flex-direction: column; gap: 8px; padding: 16px; border-radius: 16px; background: var(--surface2); margin-top: 16px; }
+        .hm-form { display: flex; flex-direction: column; gap: 8px; padding: 16px; border-radius: 12px; background: var(--surface2); margin-top: 16px; }
         .hm-form .f4 { display: grid; grid-template-columns: 150px minmax(0, 1fr) 80px 130px; gap: 8px; }
         .hm-form .f2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
         .hm-form .f3 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr) auto; gap: 8px; align-items: end; }
@@ -9122,26 +9187,35 @@ function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, 
         .hm-orders tr.sel { background: var(--accent-tonal); }
         .hm-orders tr.edit { background: var(--surface2); }
         .hm-orders td input:not([type=checkbox]), .hm-orders td select { height: 40px; font-size: 13px; padding: 0 8px; min-width: 72px; }
-        .hm-ico { width: 40px; height: 40px; min-height: 40px; border: 0; border-radius: 12px; background: none; color: var(--text2); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; padding: 0; }
+        .hm-ico { width: 40px; height: 40px; min-height: 40px; border: 0; border-radius: 999px; background: none; color: var(--text2); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; padding: 0; }
         .hm-ico.neg { color: var(--negative-text); }
         @media (hover: hover) { .hm-ico:hover, .hm-btn.plain:hover { background: var(--surface2); } }
 
         /* ── 휴대폰: 큰 숫자 하나가 먼저, 나머지는 아래로 쌓는다 ── */
         @media (max-width: 768px) {
           .hm, .hm-stats, .hm-main, .hm-side, .hm-duo, .hm-pair { gap: 8px; }
-          .hm .hm-stat { flex: 1 1 calc(50% - 4px); min-width: calc(50% - 4px); width: auto !important; height: auto !important; padding: 14px !important; border-radius: 16px; overflow: hidden; }
+          .hm .hm-stat { flex: 1 1 calc(50% - 4px); min-width: calc(50% - 4px); width: auto !important; height: auto !important; padding: 14px !important; overflow: hidden; }
           .hm .hm-stat.wide { flex-basis: 100%; }
           .hm-hide { display: none; }
           .hm-head { flex-wrap: wrap; }
           .hm-actions { margin-left: auto; }
-          .hm .hm-stat.hero { padding: 16px !important; border-radius: 20px; }
+          .hm .hm-stat.hero { padding: 16px !important; }
           .hm-stat.hero .hm-stat-val { font-size: 26px; line-height: 34px; }
           .hm-stat.hero .hm-stat-val small { font-size: 14px; }
           .hm-stat.hero .hm-spark { display: block; margin-top: 6px; }
           .hm-main { display: flex; flex-direction: column; }
-          .hm .hm-chart { order: 2; }
-          .hm-bars, .hm-months { gap: 6px; }
-          .hm-bars { min-height: 148px; }
+          .hm-line { height: 140px; }
+          .hm .hm-chart > .hm-head { flex-wrap: nowrap; }
+          .hm-chart .hm-mi-t { display: none; }
+          .hm-hero { font-size: 26px; line-height: 34px; }
+          .hm-hero small { font-size: 14px; }
+          .hm-greet { gap: 12px; }
+          .hm-greet-t h2 { font-size: 18px; line-height: 26px; }
+          .hm-pills { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; margin: 0 -16px; padding: 0 16px; }
+          .hm-pills::-webkit-scrollbar { display: none; }
+          .hm-pill { height: 40px; flex: none; }
+          .hm-duo2 { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+          .hm-mini { gap: 6px; }
           .hm .hm-list { padding: 14px 16px 6px !important; }
           .hm-btn, .hm .btn-primary.hm-fill { height: 44px; min-height: 44px; }
           .hm-btn.sq { width: 44px; }
@@ -9175,71 +9249,65 @@ function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, 
         </div>
       )}
 
-      {/* ① 주요 숫자 네 장 — 이번 달 매출 · 받을 돈 · 현금 잔고 · 순이익 예상 */}
-      <div id="dash-sec-kpi" className="hm-stats" aria-label="주요 숫자" style={{scrollMarginTop:90}}>
-        {kpi("kpi_this_month", "이번 달 매출", thisMonthSales>0?Math.round(thisMonthSales).toLocaleString()+"원":"—", subM, null, {
-          hero: true, note: monthNote,
-          spark: hasAnyData ? (
-            <div className="hm-spark" aria-hidden="true">
-              <div className="hm-spark-bars">{monthValues.map((v, i) => <i key={i} className={i === curIdx ? "on" : ""} style={{height: barPct(v) + "%"}}/>)}</div>
-              <div className="hm-spark-x"><span>1월</span><span>12월</span></div>
-            </div>
-          ) : null,
-          action: { label: "판매 추가", onClick: openAddOrder } })}
-        {kpi("kpi_unpaid", "받을 돈", Math.round(totalUnpaidAmt).toLocaleString()+"원", unpaidCount+"곳 · 장부 자동연동", totalUnpaidAmt>0?"var(--accent-strong)":null,
-          { action: { label: "거래처별 미수금 보기", onClick: openAR } })}
-        {kpi("kpi_cash", "현금 잔고", Math.round(cashTotal).toLocaleString()+"원", cashCount>0?cashCount+"개 계좌 합계":"등록된 계좌 없음", null)}
-        {(() => {
-          // 재무제표가 들어 있으면 그 구조로 낸 「세후 실 순이익 예상」을, 없으면 예전 「추정 매출이익」(제품 마진 평균)을 보여 준다
-          const pf = finContext(finance, thisYear, monthValues, yearlyRevenue);
-          const open = { label: pf.stmt ? "계산 내역 · 세금 보기" : "재무제표로 실 순이익 · 종소세 예상", onClick: () => setDetailView("profit") };
-          if (pf.stmt && pf.fc) {
-            const corp = pf.stmt.bizType === "법인", v = corp ? pf.fc.base.pre : pf.fc.tax.after;
-            const coK = pf.fc.co.on && !corp;
-            return kpi("kpi_profit", corp ? "예상 순이익 (세전)" : coK ? "내 몫 세후 실 순이익 예상" : "세후 실 순이익 예상", Math.round(v).toLocaleString() + "원",
-              corp ? `${pf.baseYear}년 재무제표 기준 · 매출 ${finEok(pf.fc.base.revenue)}원 예상`
-                : coK ? `${pf.baseYear}년 재무제표 기준 · 사업장 세전 ${finEok(pf.fc.base.pre)}원 × 내 몫 ${finPct(pf.fc.co.me)} − 내 종소세·지방세 ${finEok(pf.fc.tax.totalTax)}원`
-                : `${pf.baseYear}년 재무제표 기준 · 세전 ${finEok(pf.fc.base.pre)}원 − 종소세·지방세 ${finEok(pf.fc.tax.totalTax)}원`,
-              v > 0 ? null : "var(--negative-text)", { wideMobile: true, action: open });
-          }
-          return kpi("kpi_profit", "추정 매출이익", (yearSupply>0 && avgMarginMix>0)?Math.round(estimatedProfit).toLocaleString()+"원":"—", (yearSupply>0 && avgMarginMix>0)?`${thisYear}년 공급가 ${Math.round(yearSupply/10000).toLocaleString()}만원 × 마진 ${avgMarginMix.toFixed(1)}% (등급 비중 A50·B20·C20·D10 · 원가=원단+공임+관리비 · 운영비 미반영)`:"연매출 또는 제품 마진 입력 필요", (yearSupply>0 && avgMarginMix>0 && estimatedProfit<=0)?"var(--negative-text)":null, { wideMobile: true, action: open });
-        })()}
+      {/* ⓪ 인사말 + 빠른 실행 알약 줄 — 이 화면에 있던 이동·추가 단추를 한 줄로 모았다(하는 일은 같은 함수) */}
+      <div className="hm-greet">
+        <div className="hm-greet-t">
+          <h2>{greetText}</h2>
+          <span className="hm-cap">{greetDate}</span>
+        </div>
+        <div className="hm-pills no-print" role="group" aria-label="빠른 실행">
+          {quickActions.map(a => (
+            <button key={a.key} type="button" className={"hm-pill" + (a.primary ? " pri" : "")} onClick={a.onClick}>
+              <Icon name={a.icon} size={14} strokeWidth={a.primary ? 2.2 : 1.8}/>{a.label}
+            </button>
+          ))}
+        </div>
       </div>
 
-      {/* ② 월별 매출 막대 그래프 + ③ 확인할 일 + ④ 최근 청구 */}
+      {/* ① 큰 숫자 + 월별 매출 선그래프 / 오른쪽 통장·받을 돈 목록 */}
       <div className={"hm-main" + (cardLayouts["sales"] ? " hm-flow" : "")}>
         <section id="dash-sec-chart" className="card rcard hm-chart" data-card-key="sales" aria-label="월별 매출" style={{ ...cardLayoutStyle("sales"), scrollMarginTop: 90 }}>
           <div className="hm-head">
-            <div>
-              <button type="button" className="hm-titlebtn" onClick={()=>setDetailView("sales")} title="매출 상세 화면 열기">
-                <h2 className="hm-h2">월별 매출</h2><Icon name="chevronRight" size={16}/>
+            <div style={{display: "flex", flexDirection: "column", gap: 4}}>
+              <button type="button" className="hm-titlebtn hm-lbl" onClick={()=>setDetailView("sales")} title="매출 상세 화면 열기">
+                <h2 className="hm-h2">월별 매출</h2><Icon name="chevronRight" size={14}/>
               </button>
+              {hasAnyData ? (<>
+                <div className="hm-hero" aria-live="polite">{Math.round(selVal).toLocaleString()}<small>원</small></div>
+                <div className="hm-readout">
+                  <span className="hm-chip mute">{thisYear}년 {selIdx + 1}월</span>
+                  <span className="hm-cap">{srcLabelOf(monthSource[selIdx])}</span>
+                  {selIdx === curIdx && monthNote}
+                </div>
+              </>) : null}
             </div>
             <div className="hm-actions no-print">
-              <button type="button" className={"hm-btn" + (showMonthInput ? " on" : "")} onClick={()=>setShowMonthInput(v=>!v)}>
-                {showMonthInput ? "닫기" : <><Icon name="edit" size={14}/>직접 입력</>}
+              <button type="button" className={"hm-btn" + (showMonthInput ? " on" : "")} onClick={()=>setShowMonthInput(v=>!v)} title="월별 매출 직접 입력">
+                {showMonthInput ? "닫기" : <><Icon name="edit" size={14}/><span className="hm-mi-t">직접 입력</span></>}
               </button>
               {hasAnyData && <button type="button" className="hm-btn sq" onClick={()=>setExpandedChart("sales")} title="크게 보기" aria-label="월별 매출 그래프 크게 보기">{expandIcon}</button>}
             </div>
           </div>
-          <div className="hm-cap" style={{marginTop: -8}}>{thisYear}년 누적 {totalYearRevenue>0?Math.round(totalYearRevenue).toLocaleString()+"원":"—"} · {yearSrcNote}</div>
           {hasAnyData ? (<>
-            <div className="hm-readout" aria-live="polite">
-              <span>{selIdx + 1}월</span>
-              <b>{Math.round(monthValues[selIdx] || 0).toLocaleString()}<small>원</small></b>
-              <span className="hm-cap">{srcLabelOf(monthSource[selIdx])}</span>
-            </div>
-            <div className="hm-bars" role="group" aria-label={`${thisYear}년 1월부터 12월까지 월별 매출 막대 그래프. 막대를 누르면 그 달 금액이 나옵니다`}>
-              {monthValues.map((v, i) => (
-                <button key={i} type="button" className={"hm-bar-btn" + (i === selIdx ? " on" : "")} onClick={() => setSelMonth(i)} aria-pressed={i === selIdx}
-                  aria-label={`${i + 1}월 ${Math.round(v).toLocaleString()}원 · ${srcLabelOf(monthSource[i])}`} title={`${i + 1}월 ${Math.round(v).toLocaleString()}원 · ${srcLabelOf(monthSource[i])}`}>
-                  <span className="hm-bar" style={{height: barPct(v) + "%"}}>{i === selIdx && v > 0 && <span className="hm-bar-val">{fmtShort(v)}</span>}</span>
-                </button>
-              ))}
+            <div className="hm-line">
+              <svg viewBox={`0 0 1000 ${LN_H}`} preserveAspectRatio="none" aria-hidden="true">
+                <path d={`M0 ${(LN_H / 3).toFixed(1)}H1000M0 ${(LN_H * 2 / 3).toFixed(1)}H1000`} className="grid" vectorEffect="non-scaling-stroke"/>
+                {lnArea && <path d={lnArea} className="area"/>}
+                {lnLine && <path d={lnLine} className="ln" vectorEffect="non-scaling-stroke"/>}
+                <path d={`M${lnX(selIdx).toFixed(1)} 0V${LN_H}`} className="guide" vectorEffect="non-scaling-stroke"/>
+              </svg>
+              {selIdx <= lnLast && <i className="hm-dot" style={{ left: (selIdx + 0.5) / 12 * 100 + "%", top: lnY(selVal) / LN_H * 100 + "%" }}/>}
+              <div className="hm-bars" role="group" aria-label={`${thisYear}년 1월부터 12월까지 월별 매출 선그래프. 달을 누르면 그 달 금액이 위 큰 숫자에 나옵니다`}>
+                {monthValues.map((v, i) => (
+                  <button key={i} type="button" className={"hm-bar-btn" + (i === selIdx ? " on" : "")} onClick={() => setSelMonth(i)} aria-pressed={i === selIdx}
+                    aria-label={`${i + 1}월 ${Math.round(v).toLocaleString()}원 · ${srcLabelOf(monthSource[i])}`} title={`${i + 1}월 ${Math.round(v).toLocaleString()}원 · ${srcLabelOf(monthSource[i])}`}/>
+                ))}
+              </div>
             </div>
             <div className="hm-months" aria-hidden="true">
               {monthValues.map((_, i) => <span key={i} className={i === selIdx ? "on" : ""}>{i === selIdx ? `${i + 1}월` : i + 1}</span>)}
             </div>
+            <div className="hm-cap">{thisYear}년 누적 {totalYearRevenue>0?Math.round(totalYearRevenue).toLocaleString()+"원":"—"} · {yearSrcNote}</div>
           </>) : (
             <div className="hm-empty" style={{flex: "1 1 auto", minHeight: 168}}>직접 입력하거나 주문 기록을 넣으면<br/>그래프가 나와요</div>
           )}
@@ -9270,42 +9338,84 @@ function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, 
           <ResizeHandles keyName="sales" />
         </section>
 
-        <div className="hm-side">
-          <section className="card hm-list" aria-label="확인할 일">
-            <h2 className="hm-h2" style={{marginBottom: 8}}>확인할 일</h2>
-            {todoRows.length === 0
-              ? <div className="hm-empty sm">지금 확인할 일이 없어요</div>
-              : todoRows.map(r => (
-                <button key={r.key} type="button" className="hm-row" onClick={r.onClick}>
-                  <span className="t">{r.text}</span>
-                  <span className={"hm-chip" + (r.mute ? " mute" : "")}>{r.chip}</span>
-                  <Icon name="chevronRight" size={16}/>
-                </button>
-              ))}
-          </section>
-
-          <section className="card hm-list grow" aria-label="최근 청구">
-            <div className="hm-listhead">
-              <div>
-                <h2 className="hm-h2">{lastYM ? `${+lastYM.slice(5)}월 청구` : "최근 청구"}</h2>
-                {lastYM && <div className="hm-cap">{lastYM.slice(0, 4)}년 장부 · 거래처 {lastRows.length}곳{lastUnpaidN > 0 ? ` · 미입금 ${lastUnpaidN}곳` : ""}</div>}
-              </div>
-              <button type="button" className="hm-link no-print" onClick={openLedger}>모두 보기</button>
+        <section className="card hm-list hm-acct" aria-label="통장과 받을 돈">
+          <div className="hm-listhead">
+            <div>
+              <h2 className="hm-h2">통장 · 받을 돈</h2>
+              <div className="hm-cap">{(accounts || []).length > 0 ? `통장 ${(accounts || []).length}개 · 잔액이 있는 통장 ${cashCount}개` : "등록된 통장 없음"}</div>
             </div>
-            {lastRows.length === 0
-              ? <div className="hm-empty sm">장부에 청구를 넣으면 여기에 보여요</div>
-              : lastShown.map(r => (
-                <div key={r.key} className="hm-row">
-                  <span className="t one">{r.name}</span>
-                  <span className="amt">{Math.round(r.amt).toLocaleString()}<small>원</small></span>
-                  <span className={"st" + (r.status === "입금완료" ? " done" : r.status === "미입금" ? " todo" : "")}>{r.status || "—"}</span>
-                </div>
-              ))}
-            {lastRows.length > lastShown.length && <div className="hm-cap" style={{padding: "8px 0", borderTop: "1px solid var(--divider)"}}>외 {lastRows.length - lastShown.length}곳은 장부에서</div>}
-          </section>
-        </div>
+            <button type="button" className="hm-link no-print" onClick={() => setTab && setTab("treasury")}>자금 운용</button>
+          </div>
+          <div className="hm-acct-sum">
+            <span className="hm-cap">현금 잔고</span>
+            <b>{Math.round(cashTotal).toLocaleString()}<small>원</small></b>
+          </div>
+          {acctShown.length === 0
+            ? <div className="hm-empty sm">자금 운용에서 통장을 넣으면 여기에 보여요</div>
+            : acctShown.map((a, i) => (
+              <div key={a.id != null ? a.id : i} className="hm-row">
+                <span className="hm-ava" aria-hidden="true">{String(a.bank || a.name || "통").trim().slice(0, 1)}</span>
+                <span className="t one">{a.name || "(이름 없음)"}{a.bank ? <span className="hm-cap"> · {a.bank}</span> : null}</span>
+                <span className="amt">{Math.round(parseFloat(a.balance) || 0).toLocaleString()}<small>원</small></span>
+              </div>
+            ))}
+          {(accounts || []).length > acctShown.length && <div className="hm-cap" style={{padding: "8px 0", borderTop: "1px solid var(--divider)"}}>외 {(accounts || []).length - acctShown.length}개는 자금 운용에서</div>}
+          <button type="button" className="hm-row hm-ar" onClick={openAR} title="거래처별 미수금 보기">
+            <span className="hm-ava" aria-hidden="true"><Icon name="inbox" size={14}/></span>
+            <span className="t"><b>받을 돈</b><span className="hm-cap"> · {unpaidCount}곳 · 장부 자동연동</span></span>
+            <span className="amt" style={totalUnpaidAmt > 0 ? {color: "var(--accent-strong)"} : undefined}>{Math.round(totalUnpaidAmt).toLocaleString()}<small>원</small></span>
+            <Icon name="chevronRight" size={16}/>
+          </button>
+        </section>
       </div>
 
+      {/* ② 아래 할 일 카드 두 장 — 확인할 일 · 최근 달 청구 */}
+      <div className="hm-duo2">
+        <section className="card hm-list" aria-label="확인할 일">
+          <div className="hm-listhead">
+            <div>
+              <h2 className="hm-h2">확인할 일</h2>
+              <div className="hm-cap">{todoRows.length > 0 ? `${todoRows.length}가지` : "손볼 것 없음"}</div>
+            </div>
+          </div>
+          {todoRows.length === 0
+            ? <div className="hm-empty sm">지금 확인할 일이 없어요</div>
+            : todoRows.map(r => (
+              <button key={r.key} type="button" className="hm-row" onClick={r.onClick}>
+                <span className="t">{r.text}</span>
+                <span className={"hm-chip" + (r.mute ? " mute" : "")}>{r.chip}</span>
+                <Icon name="chevronRight" size={16}/>
+              </button>
+            ))}
+        </section>
+
+        <section className="card hm-list" aria-label="최근 청구">
+          <div className="hm-listhead">
+            <div>
+              <h2 className="hm-h2">{lastYM ? `${+lastYM.slice(5)}월 청구` : "최근 청구"}</h2>
+              {lastYM && <div className="hm-cap">{lastYM.slice(0, 4)}년 장부 · 거래처 {lastRows.length}곳{lastUnpaidN > 0 ? ` · 미입금 ${lastUnpaidN}곳` : ""}</div>}
+            </div>
+            <button type="button" className="hm-link no-print" onClick={openLedger}>모두 보기</button>
+          </div>
+          {lastRows.length > 0 && (
+            <div className="hm-mini">
+              <div><span>청구 합계</span><b>{Math.round(lastSum).toLocaleString()}<small>원</small></b></div>
+              <div><span>미입금 {lastUnpaidN}곳</span><b style={lastUnpaidSum > 0 ? {color: "var(--accent-strong)"} : undefined}>{Math.round(lastUnpaidSum).toLocaleString()}<small>원</small></b></div>
+              <div><span>입금완료</span><b>{lastPaidN}<small>곳</small></b></div>
+            </div>
+          )}
+          {lastRows.length === 0
+            ? <div className="hm-empty sm">장부에 청구를 넣으면 여기에 보여요</div>
+            : lastShown.map(r => (
+              <div key={r.key} className="hm-row">
+                <span className="t one">{r.name}</span>
+                <span className="amt">{Math.round(r.amt).toLocaleString()}<small>원</small></span>
+                <span className="st"><span className={"hm-chip" + (r.status === "입금완료" ? " pos" : r.status === "미입금" ? "" : " mute")}>{r.status || "—"}</span></span>
+              </div>
+            ))}
+          {lastRows.length > lastShown.length && <div className="hm-cap" style={{padding: "8px 0", borderTop: "1px solid var(--divider)"}}>외 {lastRows.length - lastShown.length}곳은 장부에서</div>}
+        </section>
+      </div>
       {/* 아래 내용 바로가기 + 화면 설정(카드 크기·숨김) */}
       <div className="hm-tools no-print">
         <div className="hm-seg" role="tablist" aria-label="대시보드 구역으로 이동">
@@ -9360,6 +9470,37 @@ function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, 
           </div>
         </div>
       )}
+
+      {/* ③ 주요 숫자 네 장 — 이번 달 매출 · 받을 돈 · 현금 잔고 · 순이익 예상 */}
+      <div id="dash-sec-kpi" className="hm-stats" aria-label="주요 숫자" style={{scrollMarginTop:90}}>
+        {kpi("kpi_this_month", "이번 달 매출", thisMonthSales>0?Math.round(thisMonthSales).toLocaleString()+"원":"—", subM, null, {
+          hero: true, note: monthNote,
+          spark: hasAnyData ? (
+            <div className="hm-spark" aria-hidden="true">
+              <div className="hm-spark-bars">{monthValues.map((v, i) => <i key={i} className={i === curIdx ? "on" : ""} style={{height: barPct(v) + "%"}}/>)}</div>
+              <div className="hm-spark-x"><span>1월</span><span>12월</span></div>
+            </div>
+          ) : null,
+          action: { label: "판매 추가", onClick: openAddOrder } })}
+        {kpi("kpi_unpaid", "받을 돈", Math.round(totalUnpaidAmt).toLocaleString()+"원", unpaidCount+"곳 · 장부 자동연동", totalUnpaidAmt>0?"var(--accent-strong)":null,
+          { action: { label: "거래처별 미수금 보기", onClick: openAR } })}
+        {kpi("kpi_cash", "현금 잔고", Math.round(cashTotal).toLocaleString()+"원", cashCount>0?cashCount+"개 계좌 합계":"등록된 계좌 없음", null)}
+        {(() => {
+          // 재무제표가 들어 있으면 그 구조로 낸 「세후 실 순이익 예상」을, 없으면 예전 「추정 매출이익」(제품 마진 평균)을 보여 준다
+          const pf = finContext(finance, thisYear, monthValues, yearlyRevenue);
+          const open = { label: pf.stmt ? "계산 내역 · 세금 보기" : "재무제표로 실 순이익 · 종소세 예상", onClick: () => setDetailView("profit") };
+          if (pf.stmt && pf.fc) {
+            const corp = pf.stmt.bizType === "법인", v = corp ? pf.fc.base.pre : pf.fc.tax.after;
+            const coK = pf.fc.co.on && !corp;
+            return kpi("kpi_profit", corp ? "예상 순이익 (세전)" : coK ? "내 몫 세후 실 순이익 예상" : "세후 실 순이익 예상", Math.round(v).toLocaleString() + "원",
+              corp ? `${pf.baseYear}년 재무제표 기준 · 매출 ${finEok(pf.fc.base.revenue)}원 예상`
+                : coK ? `${pf.baseYear}년 재무제표 기준 · 사업장 세전 ${finEok(pf.fc.base.pre)}원 × 내 몫 ${finPct(pf.fc.co.me)} − 내 종소세·지방세 ${finEok(pf.fc.tax.totalTax)}원`
+                : `${pf.baseYear}년 재무제표 기준 · 세전 ${finEok(pf.fc.base.pre)}원 − 종소세·지방세 ${finEok(pf.fc.tax.totalTax)}원`,
+              v > 0 ? null : "var(--negative-text)", { wideMobile: true, action: open });
+          }
+          return kpi("kpi_profit", "추정 매출이익", (yearSupply>0 && avgMarginMix>0)?Math.round(estimatedProfit).toLocaleString()+"원":"—", (yearSupply>0 && avgMarginMix>0)?`${thisYear}년 공급가 ${Math.round(yearSupply/10000).toLocaleString()}만원 × 마진 ${avgMarginMix.toFixed(1)}% (등급 비중 A50·B20·C20·D10 · 원가=원단+공임+관리비 · 운영비 미반영)`:"연매출 또는 제품 마진 입력 필요", (yearSupply>0 && avgMarginMix>0 && estimatedProfit<=0)?"var(--negative-text)":null, { wideMobile: true, action: open });
+        })()}
+      </div>
 
       {/* 더 보는 숫자 — 올해 총 매출 · 최다 매출 제품 · 납품가 마진율 · 환율 */}
       <div className="hm-stats" aria-label="더 보는 숫자">
@@ -15373,29 +15514,27 @@ function LedgerTab({ ledgers, setLedgers, clientAR = {}, setClientAR, yearlyReve
         .lg-root { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
         .lg-root .lg-num { font-variant-numeric: tabular-nums; }
         .lg-bar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-        .lg-seg { display: flex; background: var(--surface2); border-radius: 12px; padding: 3px; max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+        .lg-seg { display: flex; background: var(--surface2); border-radius: 999px; padding: 3px; max-width: 100%; overflow-x: auto; scrollbar-width: none; }
         .lg-seg::-webkit-scrollbar { display: none; }
-        .lg-seg > button { height: 40px; flex: none; border: 0; border-radius: 8px; background: transparent; color: var(--text2); font-family: inherit; font-size: 13px; font-weight: 500; padding: 0 14px; cursor: pointer; white-space: nowrap; }
-        .lg-seg > button[aria-selected="true"] { background: var(--surface); color: var(--text1); font-weight: 700; }
+        .lg-seg > button { height: 40px; flex: none; border: 0; border-radius: 999px; background: transparent; color: var(--text2); font-family: inherit; font-size: 13px; font-weight: 500; padding: 0 14px; cursor: pointer; white-space: nowrap; }
+        .lg-seg > button[aria-selected="true"] { background: var(--surface); color: var(--text1); font-weight: 600; box-shadow: 0 0 0 1px var(--border); }
         .lg-seg .lg-short { display: none; }
         .lg-alert { margin-left: auto; min-height: 40px; display: inline-flex; align-items: center; gap: 8px; border: 0; border-radius: 999px; background: var(--accent-tonal); color: var(--accent-strong); font-family: inherit; font-size: 13px; font-weight: 500; line-height: 1.4; padding: 4px 16px; cursor: pointer; text-align: left; }
         .lg-alert b { font-weight: 700; white-space: nowrap; }
         .lg-quiet { margin-left: auto; min-height: 40px; border: 0; background: none; padding: 0 4px; color: var(--text3); font-family: inherit; font-size: 13px; font-weight: 500; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; text-align: left; }
-        .lg-stepper { display: inline-flex; align-items: center; gap: 2px; background: var(--surface); box-shadow: inset 0 0 0 1px var(--border); border-radius: 12px; padding: 0 2px; height: 44px; box-sizing: border-box; }
-        .lg-stepper .lg-step { width: 40px; height: 40px; border: 0; border-radius: 8px; background: transparent; color: var(--text2); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+        .lg-stepper { display: inline-flex; align-items: center; gap: 2px; background: var(--surface); box-shadow: inset 0 0 0 1px var(--border); border-radius: 999px; padding: 0 2px; height: 44px; box-sizing: border-box; }
+        .lg-stepper .lg-step { width: 40px; height: 40px; border: 0; border-radius: 999px; background: transparent; color: var(--text2); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
         .lg-stepper .lg-step:hover, .lg-stepper .lg-ym:hover { background: var(--surface2); color: var(--text1); }
         .lg-stepper .lg-ym { position: relative; z-index: 1; height: 40px; border: 0; border-radius: 8px; background: transparent; color: var(--text1); font-family: inherit; font-size: 16px; font-weight: 700; padding: 0 8px; cursor: pointer; white-space: nowrap; font-variant-numeric: tabular-nums; }
-        .lg-btn { height: 44px; min-height: 0; display: inline-flex; align-items: center; justify-content: center; gap: 6px; border: 0; box-shadow: inset 0 0 0 1px var(--border); border-radius: 12px; background: var(--surface); color: var(--text1); font-family: inherit; font-size: 13px; font-weight: 500; padding: 0 14px; cursor: pointer; white-space: nowrap; }
+        .lg-btn { height: 44px; min-height: 0; display: inline-flex; align-items: center; justify-content: center; gap: 6px; border: 0; box-shadow: inset 0 0 0 1px var(--border); border-radius: 999px; background: var(--surface); color: var(--text1); font-family: inherit; font-size: 13px; font-weight: 500; padding: 0 14px; cursor: pointer; white-space: nowrap; }
         .lg-btn:disabled { color: var(--text3); cursor: not-allowed; }
         .lg-btn.btn-primary { background: var(--accent-fill); color: #fff; font-weight: 700; box-shadow: none; padding: 0 16px; }
         .lg-btn.btn-primary:hover { background: var(--accent-fill-hover); }
         .lg-btn.btn-primary:disabled { background: var(--surface2); color: var(--text3); }
-        .lg-btn.lg-sm { height: 40px; border-radius: 8px; padding: 0 12px; }
+        .lg-btn.lg-sm { height: 40px; border-radius: 999px; padding: 0 14px; }
         .lg-btn.lg-danger { color: var(--negative-text); }
         .lg-btn.lg-danger-fill { background: var(--negative); color: #fff; box-shadow: none; font-weight: 600; }
-        .lg-card { background: var(--surface); border-radius: 20px; }
-        body.dark:not(.glass) .lg-card { box-shadow: inset 0 0 0 1px var(--border); }
-        body.glass .lg-card { box-shadow: inset 0 0 0 1px var(--border); }
+        .lg-card { background: var(--surface); border-radius: 14px; box-shadow: inset 0 0 0 1px var(--border); }
         .lg-kpi { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
         .lg-kpi > * { padding: 16px 20px; display: flex; flex-direction: column; gap: 4px; text-align: left; font-family: inherit; color: var(--text1); border: 0; min-width: 0; }
         .lg-kpi button.lg-card { cursor: pointer; }
@@ -15409,7 +15548,7 @@ function LedgerTab({ ledgers, setLedgers, clientAR = {}, setClientAR, yearlyReve
         .lg-track > .lg-prev { position: absolute; top: -3px; bottom: -3px; width: 2px; border-radius: 4px; background: var(--text3); }
         .lg-kpi-two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 2px; }
         .lg-kpi-two > button { border: 0; background: none; padding: 6px 8px; margin: 0 -8px; border-radius: 12px; text-align: left; font-family: inherit; color: var(--text1); cursor: pointer; min-height: 44px; min-width: 0; }
-        .lg-note { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 10px 16px; border-radius: 16px; font-size: 13px; color: var(--text2); line-height: 1.6; }
+        .lg-note { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 10px 16px; border-radius: 14px; font-size: 13px; color: var(--text2); line-height: 1.6; }
         .lg-list { padding: 14px 8px 8px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
         .lg-list-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 0 12px; }
         .lg-list-head h2 { margin: 0 auto 0 0; font-size: 16px; line-height: 22px; font-weight: 700; color: var(--text1); white-space: nowrap; }
@@ -15420,6 +15559,20 @@ function LedgerTab({ ledgers, setLedgers, clientAR = {}, setClientAR, yearlyReve
         .lg-search > button { position: absolute; right: 4px; width: 32px; height: 32px; min-height: 0; padding: 0; border: 0; border-radius: 999px; background: transparent; color: var(--text3); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
         .lg-root .lg-list-head select { height: 40px; font-size: 13px; width: auto; padding: 0 30px 0 12px; border-radius: 8px; background-color: var(--surface); }
         .lg-panel { margin: 0 12px; padding: 12px 16px; border-radius: 12px; background: var(--row-bg); }
+        .lg-find { padding: 0 12px; }
+        .lg-root .lg-find .lg-search { width: 100%; }
+        .lg-root .lg-find .lg-search > input { height: 44px; border-radius: 10px; }
+        .lg-filters { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 0 12px 4px; }
+        .lg-root .lg-filters select { height: 40px; font-size: 13px; width: auto; padding: 0 30px 0 12px; background-color: var(--surface); }
+        .lg-root .lg-filters > select:first-child { height: 40px !important; width: auto !important; flex: none !important; }
+        .lg-stchips { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+        .lg-stchip { height: 40px; display: inline-flex; align-items: center; gap: 6px; padding: 0 14px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text2); font-family: inherit; font-size: 13px; font-weight: 500; cursor: pointer; white-space: nowrap; }
+        .lg-stchip > i { font-style: normal; font-size: 12px; color: var(--text3); font-variant-numeric: tabular-nums; }
+        .lg-stchip[aria-pressed="true"] { border-color: transparent; background: var(--ink); color: var(--on-ink); }
+        .lg-stchip[aria-pressed="true"] > i { color: inherit; opacity: 0.8; }
+        .lg-stchip .lg-dot { width: 6px; height: 6px; border-radius: 999px; background: var(--text3); }
+        .lg-stchip .lg-dot.un { background: var(--accent); }
+        .lg-stchip .lg-dot.pd { background: var(--positive); }
         .lg-root table.lg-table { display: table; width: 100%; min-width: 0; table-layout: auto; border-collapse: separate; border-spacing: 0; }
         .lg-root table.lg-table > thead > tr > th { background: transparent; text-transform: none; letter-spacing: 0; font-size: 12px; font-weight: 500; color: var(--text3); padding: 8px 12px; border-bottom: 1px solid var(--divider); text-align: left; white-space: nowrap; }
         .lg-root table.lg-table > tbody > tr > td { padding: 4px 12px; font-size: 13px; border-bottom: 1px solid var(--divider); color: var(--text1); background: transparent; vertical-align: middle; font-variant-numeric: tabular-nums; }
@@ -15488,6 +15641,12 @@ function LedgerTab({ ledgers, setLedgers, clientAR = {}, setClientAR, yearlyReve
           .lg-list-head { padding: 8px 0 0; }
           .lg-search { width: 100%; }
           .lg-root .lg-list-head select { flex: 1 1 0; min-width: 0; }
+          .lg-find, .lg-filters { padding-left: 0; padding-right: 0; }
+          .lg-stchips { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); width: 100%; }
+          .lg-stchip { height: 44px; padding: 0 6px; justify-content: center; }
+          .lg-stchip .lg-dot { display: none; }
+          .lg-fsp { display: none; }
+          .lg-root .lg-filters > select { flex: 1 1 100%; width: 100%; min-width: 0; height: 44px; }
           .lg-panel { margin: 0; }
           .lg-tools { padding: 4px 0 0; }
           .lg-btn { height: 44px; }
@@ -15581,7 +15740,6 @@ function LedgerTab({ ledgers, setLedgers, clientAR = {}, setClientAR, yearlyReve
               </div>
               <button type="button" className="lg-step" onClick={() => shiftMonth(1)} title="다음 달" aria-label="다음 달"><Icon name="chevronRight" size={16} strokeWidth={2.2}/></button>
             </div>
-            {!lgNarrow && lgMonthJump}
             {!lgNarrow && <div style={{flex:1}}/>}
             {!lgNarrow && lgOutBtns}
             <button onClick={()=>setShowForm(v=>!v)} className="btn-primary lg-btn" aria-label={showForm?"거래처 추가 닫기":"거래처 추가"} aria-expanded={showForm}
@@ -15685,18 +15843,26 @@ function LedgerTab({ ledgers, setLedgers, clientAR = {}, setClientAR, yearlyReve
       {/* 거래처 목록 — 찾기·상태·정렬 + 표(휴대폰은 줄 카드) + 엑셀 가져오기 */}
       <section aria-label={`${lgMonthNo}월 거래처별 장부`} className="lg-card lg-list">
         <div className="lg-list-head no-print">
-          <h2>거래처 {monthClients.length}곳{filtered.length !== monthClients.length && <span>{filtered.length}곳 보는 중</span>}</h2>
+          <h2>{lgMonthNo}월 거래처 {monthClients.length}곳{filtered.length !== monthClients.length && <span>{filtered.length}곳 보는 중</span>}</h2>
+        </div>
+        <div className="lg-find no-print">
           <span className="lg-search">
             <Icon name="search" size={15} strokeWidth={2}/>
-            <input placeholder="거래처 찾기" aria-label="거래처 이름으로 찾기" value={search} onChange={e=>setSearch(e.target.value)} onKeyDown={e=>{ if (e.key === "Escape") setSearch(""); }}/>
+            <input placeholder="거래처 이름으로 찾기" aria-label="거래처 이름으로 찾기" value={search} onChange={e=>setSearch(e.target.value)} onKeyDown={e=>{ if (e.key === "Escape") setSearch(""); }}/>
             {search && <button type="button" onClick={()=>setSearch("")} aria-label="검색어 지우기" title="검색어 지우기"><Icon name="close" size={14}/></button>}
           </span>
-          <select value={statusFilter} onChange={e=>setStatusFilter(e.target.value)} aria-label="상태로 걸러 보기">
-            <option value="">전체 상태</option>
-            <option value="미입금">미입금</option>
-            <option value="입금완료">입금완료</option>
-            <option value="법인 거래">법인 거래</option>
-          </select>
+        </div>
+        {/* 검색창 아래 한 줄 — 달 바로 가기 · 입금 상태 · 정렬 (하는 일은 예전 고르기 칸과 같다) */}
+        <div className="lg-filters no-print">
+          {!lgNarrow && lgMonthJump}
+          <div className="lg-stchips" role="group" aria-label="입금 상태로 걸러 보기">
+            {[["", "전체", monthClients.length, ""], ["미입금", "미입금", monthClients.filter(c => c.status === "미입금").length, "un"], ["입금완료", "입금완료", monthClients.filter(c => c.status === "입금완료").length, "pd"], ["법인 거래", lgNarrow ? "법인" : "법인 거래", monthClients.filter(c => c.status === "법인 거래").length, "etc"]].map(([v, l, n, k]) => (
+              <button key={k || "all"} type="button" className="lg-stchip" aria-pressed={statusFilter === v} onClick={() => setStatusFilter(v)} title={v ? `${v}만 보기` : "모든 상태 보기"}>
+                {k && <span className={"lg-dot " + k}/>}{l}<i>{n}</i>
+              </button>
+            ))}
+          </div>
+          <div className="lg-fsp" style={{flex:"1 1 0"}}/>
           <select value={ledgerSort} onChange={e=>pickLedgerSort(e.target.value)} aria-label="정렬" title="정렬 — 엑셀·PDF 도 이 순서로 나가요">
             <option value="totalDesc">청구합계 큰 순</option>
             <option value="totalAsc">청구합계 작은 순</option>
@@ -15788,7 +15954,7 @@ function LedgerTab({ ledgers, setLedgers, clientAR = {}, setClientAR, yearlyReve
                     </button>
                     <button type="button" className="lg-item-right" onClick={()=>togglePaid(c.id)} disabled={isCorp} title={isCorp ? undefined : isPaid ? "미입금으로 되돌리기" : "입금완료로 바꾸기"}>
                       <div className="lg-num" style={{fontSize:14,fontWeight:700}}>{isCorp ? "—" : lgWon(c.total)+"원"}</div>
-                      <div style={{fontSize:12,fontWeight:isPaid?500:700,color:isCorp?"var(--text3)":isPaid?"var(--positive-text)":"var(--accent-strong)"}}>{isCorp ? "법인" : isPaid ? "입금완료" : "미입금"}</div>
+                      <div style={{marginTop:4}}>{lgStatusChip(c)}</div>
                     </button>
                   </div>
                   {isExpanded && (
@@ -16721,51 +16887,128 @@ function ARDetailView({ ledgers, setLedgers, clientAR, setClientAR, darkMode, fo
   };
 
   const arRate = totalCharge > 0 ? Math.round(totalPaid / totalCharge * 100) : 0;
+  // ── 위 요약(제로 매출 개요 배치) — 4칸 합계 띠 · 경과별 들어올 돈 막대 · 많이 밀린 거래처 순위. 보여 주기만 한다 ──
+  //   경과 구간은 수금 패턴 화면과 같은 computeClientAging(청구월 15일 기준, 입금은 오래된 청구부터 차감)을 그대로 쓴다.
+  const arNow = new Date();
+  const arAging = summary.filter(c => c.balance > 0).map(c => ({ name: c.name, balance: c.balance, ag: computeClientAging(c.name, ledgers, clientAR, arNow) }));
+  const arBuckets = [["d30", "30일 안"], ["d60", "31~60일"], ["d90", "61~90일"], ["d90p", "90일 넘음"]].map(([k, l]) => ({ k, l, v: arAging.reduce((s, r) => s + (r.ag[k] || 0), 0) }));
+  const arBucketMax = Math.max(0, ...arBuckets.map(b => b.v));
+  const ar90 = arBuckets[3].v, ar90N = arAging.filter(r => r.ag.d90p > 0).length;
+  const arTop = [...arAging].sort((a, b) => b.balance - a.balance).slice(0, 5);
+  const arShort = (v) => v >= 1e8 ? (v / 1e8).toFixed(1).replace(/\.0$/, "") + "억" : v >= 1e4 ? Math.round(v / 1e4).toLocaleString() + "만" : Math.round(v).toLocaleString();
+  const arPickClient = (name) => {
+    setExpandedName(name);
+    setTimeout(() => { const el = document.querySelector(".ar-workbench"); if (el && el.scrollIntoView) el.scrollIntoView({ behavior: "smooth", block: "start" }); }, 60);
+  };
   return (
     <div ref={arBoxRef} style={{display:"flex",flexDirection:"column",gap:12,minWidth:0}}>
       {payToggle.modal}
 
-      {/* 요약 — 회수율 큰 숫자 + 미수금 합계 + 미수금 거래처 (다섯 숫자는 그대로, 세 칸으로 묶음) */}
-      {(() => {
-        const rateCard = (<>
-          <div style={{display:"flex",alignItems:"baseline",gap:8}}>
-            <div className="lg-kpi-label" style={{marginRight:"auto",whiteSpace:"nowrap"}}>전 기간 회수율</div>
-            <div className="lg-kpi-num" style={{flex:"none"}}>{arRate}<span>%</span></div>
+      <style>{`
+        .arx-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+        .arx-strip > div { padding: 16px 20px; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+        .arx-strip > div + div { box-shadow: inset 1px 0 0 var(--divider); }
+        .arx-lbl { font-size: 12px; line-height: 18px; font-weight: 500; color: var(--text3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .arx-val { font-size: 22px; line-height: 30px; font-weight: 700; color: var(--text1); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; letter-spacing: -0.01em; }
+        .arx-val > span { font-size: 13px; font-weight: 500; color: var(--text2); margin-left: 2px; letter-spacing: 0; }
+        .arx-sub { font-size: 12px; line-height: 18px; color: var(--text3); font-variant-numeric: tabular-nums; }
+        .arx-duo { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr); gap: 12px; align-items: stretch; }
+        .arx-card { padding: 18px 20px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+        .arx-card h2 { margin: 0; font-size: 16px; line-height: 22px; font-weight: 700; color: var(--text1); }
+        .arx-bars { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; align-items: end; height: 150px; padding-top: 22px; border-bottom: 1px solid var(--divider); }
+        .arx-bar { position: relative; height: 100%; display: flex; align-items: flex-end; }
+        .arx-bar > i { display: block; width: 100%; border-radius: 6px 6px 0 0; background: var(--accent); background: color-mix(in srgb, var(--accent) 30%, var(--surface)); }
+        .arx-bar.old > i { background: var(--negative); }
+        .arx-bar > b { position: absolute; left: 0; right: 0; text-align: center; font-size: 12px; line-height: 18px; font-weight: 600; color: var(--text1); white-space: nowrap; font-variant-numeric: tabular-nums; }
+        .arx-bar.old > b { color: var(--negative-text); }
+        .arx-xl { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin-top: -6px; font-size: 12px; line-height: 18px; color: var(--text3); text-align: center; white-space: nowrap; }
+        .arx-tbl { display: table; width: 100%; min-width: 0; border-collapse: collapse; }
+        .arx-tbl th { font-size: 12px; font-weight: 500; color: var(--text3); text-align: right; padding: 0 0 8px 12px; border-bottom: 1px solid var(--divider); white-space: nowrap; background: transparent; text-transform: none; letter-spacing: 0; }
+        .arx-tbl th:first-child, .arx-tbl td:first-child { text-align: left; padding-left: 0; }
+        .arx-tbl td { font-size: 13px; text-align: right; padding: 0 0 0 12px; height: 44px; border-bottom: 1px solid var(--divider); color: var(--text1); font-variant-numeric: tabular-nums; white-space: nowrap; background: transparent; }
+        .arx-tbl tr:last-child td { border-bottom: 0; }
+        .arx-tbl tbody tr { cursor: pointer; }
+        @media (hover: hover) { .arx-tbl tbody tr:hover td { background: var(--row-bg); } }
+        .arx-nm { display: flex; align-items: center; gap: 10px; min-width: 0; max-width: 260px; }
+        .arx-nm > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+        .arx-ava { flex-shrink: 0; width: 26px; height: 26px; border-radius: 999px; background: var(--surface2); color: var(--text2); display: inline-flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 600; }
+        .arx-empty { flex: 1; display: flex; align-items: center; justify-content: center; min-height: 120px; color: var(--text3); font-size: 13px; text-align: center; }
+        @media (max-width: 900px) { .arx-duo { grid-template-columns: minmax(0, 1fr); } }
+        .arx-strip.nar > div { padding: 12px 14px; }
+        .arx-strip.nar .arx-lbl { white-space: normal; }
+        .arx-strip.nar .arx-val { font-size: 16px; line-height: 22px; overflow: visible; }
+        .arx-strip.nar .arx-val > span { font-size: 12px; }
+        .arx-card.nar { padding: 16px; }
+      `}</style>
+      {/* 요약 — 위 4칸 합계 띠(전 기간 청구·입금·미수·90일 넘은 미수). 예전 다섯 숫자(회수율·청구·입금·미수 합계·미수 거래처)는 그대로 들어 있다 */}
+      <section aria-label="미수금 요약" className={"lg-card arx-strip" + (arNarrow ? " nar" : "")} style={arNarrow ? { gridTemplateColumns: "repeat(2, minmax(0, 1fr))" } : undefined}>
+        <div>
+          <div className="arx-lbl">총 청구 누적</div>
+          <div className="arx-val">{Math.round(totalCharge).toLocaleString()}<span>원</span></div>
+          <div className="arx-sub">거래처 {summary.length}곳</div>
+        </div>
+        <div>
+          <div className="arx-lbl">총 입금 누적 · 회수율 {arRate}%</div>
+          <div className="arx-val">{Math.round(totalPaid).toLocaleString()}<span>원</span></div>
+          <div className="lg-track" role="img" aria-label={`전 기간 회수율 ${arRate}퍼센트`} style={{ marginTop: 4 }}><div style={{width:`${Math.max(0, Math.min(100, arRate))}%`}}/></div>
+        </div>
+        <div style={arNarrow ? { boxShadow: "inset 0 1px 0 var(--divider)" } : undefined}>
+          <div className="arx-lbl">미수금 합계 ({overdueCount}곳)</div>
+          <div className="arx-val" style={{color: totalBalance > 0 ? "var(--accent-strong)" : "var(--text1)"}}>{Math.round(totalBalance).toLocaleString()}<span>원</span></div>
+          <div className="arx-sub">아직 못 받은 돈 · 잔액이 남은 거래처 {overdueCount}곳</div>
+        </div>
+        <div style={arNarrow ? { boxShadow: "inset 1px 0 0 var(--divider), inset 0 1px 0 var(--divider)" } : undefined}>
+          <div className="arx-lbl" style={ar90 > 0 ? { color: "var(--negative-text)" } : undefined}>90일 넘은 미수 ({ar90N}곳)</div>
+          <div className="arx-val" style={ar90 > 0 ? { color: "var(--negative-text)" } : undefined}>{Math.round(ar90).toLocaleString()}<span>원</span></div>
+          <div className="arx-sub">청구월 15일 기준 · 수금 패턴과 같은 셈</div>
+        </div>
+      </section>
+
+      {/* 들어올 돈(경과별 막대) · 가장 많이 밀린 거래처 순위 */}
+      <div className="arx-duo">
+        <section className={"lg-card arx-card" + (arNarrow ? " nar" : "")} aria-label="경과별 받을 돈">
+          <div>
+            <h2>받을 돈 · 경과별</h2>
+            <div className="arx-sub">청구한 지 며칠 지났는지로 나눈 미수금</div>
           </div>
-          <div className="lg-track" role="img" aria-label={`회수율 ${arRate}퍼센트`}><div style={{width:`${Math.max(0, Math.min(100, arRate))}%`}}/></div>
-          <div className="lg-kpi-sub lg-num">총 청구 누적 {Math.round(totalCharge).toLocaleString()}원 가운데 총 입금 누적 {Math.round(totalPaid).toLocaleString()}원</div>
-        </>);
-        if (arNarrow) return (
-          <section aria-label="미수금 요약" className="lg-card" style={{padding:16,display:"flex",flexDirection:"column",gap:10}}>
-            {rateCard}
-            <div className="lg-kpi-two">
-              <div>
-                <div className="lg-kpi-sub">미수금 합계</div>
-                <div className="lg-num" style={{fontSize:16,lineHeight:"22px",fontWeight:700,color:totalBalance>0?"var(--accent-strong)":"var(--text1)"}}>{Math.round(totalBalance).toLocaleString()}원</div>
-              </div>
-              <div>
-                <div className="lg-kpi-sub">미수금 거래처</div>
-                <div className="lg-num" style={{fontSize:16,lineHeight:"22px",fontWeight:700}}>{overdueCount}곳</div>
-              </div>
+          {arBucketMax > 0 ? (<>
+            <div className="arx-bars" role="img" aria-label={arBuckets.map(b => `${b.l} ${Math.round(b.v).toLocaleString()}원`).join(", ")}>
+              {arBuckets.map(b => {
+                const pct = b.v > 0 ? Math.max(3, b.v / arBucketMax * 100) : 0;
+                return (
+                  <div key={b.k} className={"arx-bar" + (b.k === "d90p" ? " old" : "")} title={`${b.l} ${Math.round(b.v).toLocaleString()}원`}>
+                    <i style={{ height: pct + "%" }}/>
+                    <b style={{ bottom: `calc(${pct}% + 2px)` }}>{b.v > 0 ? arShort(b.v) : "0"}</b>
+                  </div>
+                );
+              })}
             </div>
-          </section>
-        );
-        return (
-          <section aria-label="미수금 요약" className="lg-kpi">
-            <div className="lg-card" style={{gap:10}}>{rateCard}</div>
-            <div className="lg-card">
-              <div className="lg-kpi-label">미수금 합계</div>
-              <div className="lg-kpi-num" style={{color:totalBalance>0?"var(--accent-strong)":"var(--text1)"}}>{Math.round(totalBalance).toLocaleString()}<span> 원</span></div>
-              <div className="lg-kpi-sub">아직 못 받은 돈</div>
+            <div className="arx-xl">{arBuckets.map(b => <span key={b.k}>{b.l}</span>)}</div>
+          </>) : <div className="arx-empty">남은 미수금이 없어요</div>}
+        </section>
+        <section className={"lg-card arx-card" + (arNarrow ? " nar" : "")} aria-label="미수가 많은 거래처">
+          <div style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
+            <div style={{ marginRight: "auto", minWidth: 0 }}>
+              <h2>미수가 많은 거래처</h2>
+              <div className="arx-sub">잔액 큰 순 {arTop.length}곳 · 누르면 아래에서 원장을 엽니다</div>
             </div>
-            <div className="lg-card">
-              <div className="lg-kpi-label">미수금 거래처</div>
-              <div className="lg-kpi-num">{overdueCount}<span> 곳</span></div>
-              <div className="lg-kpi-sub">잔액이 남은 거래처</div>
-            </div>
-          </section>
-        );
-      })()}
+          </div>
+          {arTop.length === 0 ? <div className="arx-empty">미수금이 남은 거래처가 없어요</div> : (
+            <table className="arx-tbl">
+              <thead><tr><th scope="col">거래처</th><th scope="col">미수</th><th scope="col">90일 넘음</th></tr></thead>
+              <tbody>
+                {arTop.map(r => (
+                  <tr key={r.name} onClick={() => arPickClient(r.name)} title={`${r.name} 원장 보기`}>
+                    <td><span className="arx-nm"><span className="arx-ava" aria-hidden="true">{r.name.replace(/^\(주\)|^주식회사\s*|^㈜/, "").trim().slice(0, 1)}</span><span>{r.name}</span></span></td>
+                    <td style={{ fontWeight: 600 }}>{Math.round(r.balance).toLocaleString()}</td>
+                    <td style={{ color: r.ag.d90p > 0 ? "var(--negative-text)" : "var(--text3)", fontWeight: r.ag.d90p > 0 ? 600 : 400 }}>{r.ag.d90p > 0 ? Math.round(r.ag.d90p).toLocaleString() : "0"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </section>
+      </div>
 
       {/* 선택 합산 바 */}
       {selectedNames.size > 0 && (
