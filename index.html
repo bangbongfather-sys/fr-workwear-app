@@ -21790,7 +21790,7 @@ function StockTab({ stock, setStock, materials = [], darkMode, focusSearch = nul
       history.push({ updatedAt: stock.updatedAt || "", fileName: stock.fileName || "", qty: qtyMap });
       if (history.length > 8) history = history.slice(-8);
     }
-    setStock({ items: newItems, updatedAt: new Date().toISOString().slice(0, 16).replace("T", " "), fileName: preview.fileName, history });
+    setStock({ items: newItems, updatedAt: new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 16).replace("T", " ") /* 서버(이카운트 연동)와 같은 한국 시각 */, fileName: preview.fileName, history });
     setPreview(null);
   };
 
@@ -22304,7 +22304,7 @@ function PayablesView({ supplier, fabricIntakes, setFabricIntakes, payables, set
   const W = (n) => Math.round(n).toLocaleString();
   const opening = parseFloat(cfg.openingBalance) || 0;
   const openDate = cfg.openingDate || "";
-  const today = new Date().toISOString().slice(0, 10);
+  const today = kstTodayYmd();
   const [draft, setDraft] = useState({ type: "pay", date: today, amount: "", memo: "" });
   const [showOpening, setShowOpening] = useState(false); // 기초 설정 접기/펼치기
 
@@ -22384,7 +22384,7 @@ function PayablesView({ supplier, fabricIntakes, setFabricIntakes, payables, set
   // 매입 당시 단가를 함께 실어, 나중에 단가표가 바뀌어도 그때 값이 남게 한다.
   const exportPayablesExcel = () => {
     if (!ledger.length && !opening) { showToast("내보낼 내역이 없습니다."); return; }
-    const today = new Date().toISOString().slice(0, 10);
+    const today = kstTodayYmd();
     const border = { top:{style:"thin",color:{rgb:"E5E7EB"}}, bottom:{style:"thin",color:{rgb:"E5E7EB"}}, left:{style:"thin",color:{rgb:"E5E7EB"}}, right:{style:"thin",color:{rgb:"E5E7EB"}} };
     const titleStyle = { font:{bold:true,sz:16}, alignment:{horizontal:"center",vertical:"center"} };
     const headerStyle = { font:{bold:true,color:{rgb:"FFFFFF"},sz:12}, fill:{fgColor:{rgb:"1E293B"}}, alignment:{horizontal:"center",vertical:"center"}, border };
@@ -22624,7 +22624,7 @@ function PayablesView({ supplier, fabricIntakes, setFabricIntakes, payables, set
   );
 }
 
-function InventoryTab({ fabricIntakes, setFabricIntakes, materials, laborItems = [], purchaseSubTabs = [], setPurchaseSubTabs, purchaseDateMemos = {}, setPurchaseDateMemos, focusSupplier = null, clearFocusSupplier, darkMode, apiKey = "", payables = {}, setPayables, cashFlows = [] }) {
+function InventoryTab({ fabricIntakes, setFabricIntakes, purchaseOrders = [], setPurchaseOrders, materials, laborItems = [], purchaseSubTabs = [], setPurchaseSubTabs, purchaseDateMemos = {}, setPurchaseDateMemos, focusSupplier = null, clearFocusSupplier, darkMode, apiKey = "", payables = {}, setPayables, cashFlows = [] }) {
   // 매입 서브탭: "dashboard" (종합 대시보드) | "all" (전체) | supplier name | "summary" (총합계)
   // 다른 메인 탭 갔다 와도(컴포넌트 unmount) 보던 거래처 탭 유지 — localStorage에 저장.
   // 저장된 거래처 탭이 삭제된 경우엔 dashboard로 폴백.
@@ -22957,7 +22957,7 @@ function InventoryTab({ fabricIntakes, setFabricIntakes, materials, laborItems =
         : activeSubTab === "summary"
           ? <PurchaseSummaryView fabricIntakes={fabricIntakes} totalSumRef={totalSumRef} monthlyTrendRef={monthlyTrendRef} matPieRef={matPieRef} darkMode={darkMode} setActiveSubTab={setActiveSubTab} />
           : activeSubTab === "all"
-            ? <PurchaseListView fabricIntakes={fabricIntakes} setFabricIntakes={setFabricIntakes} materials={materials} laborItems={laborItems} purchaseDateMemos={purchaseDateMemos} setPurchaseDateMemos={setPurchaseDateMemos} darkMode={darkMode} filterSupplier="" apiKey={apiKey} purchaseSubTabs={purchaseSubTabs} setPurchaseSubTabs={setPurchaseSubTabs} />
+            ? <PurchaseListView fabricIntakes={fabricIntakes} setFabricIntakes={setFabricIntakes} purchaseOrders={purchaseOrders} setPurchaseOrders={setPurchaseOrders} materials={materials} laborItems={laborItems} purchaseDateMemos={purchaseDateMemos} setPurchaseDateMemos={setPurchaseDateMemos} darkMode={darkMode} filterSupplier="" apiKey={apiKey} purchaseSubTabs={purchaseSubTabs} setPurchaseSubTabs={setPurchaseSubTabs} />
             : (
               <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 {/* 거래처 탭 내부 뷰 전환: 입고 내역 ↔ 미지급 정산(결제원장) */}
@@ -22973,7 +22973,7 @@ function InventoryTab({ fabricIntakes, setFabricIntakes, materials, laborItems =
                 </div>
                 {supplierView === "payables"
                   ? <PayablesView supplier={activeSubTab} fabricIntakes={fabricIntakes} setFabricIntakes={setFabricIntakes} payables={payables} setPayables={setPayables} darkMode={darkMode} />
-                  : <PurchaseListView fabricIntakes={fabricIntakes} setFabricIntakes={setFabricIntakes} materials={materials} laborItems={laborItems} purchaseDateMemos={purchaseDateMemos} setPurchaseDateMemos={setPurchaseDateMemos} darkMode={darkMode} filterSupplier={activeSubTab} apiKey={apiKey} purchaseSubTabs={purchaseSubTabs} setPurchaseSubTabs={setPurchaseSubTabs} />}
+                  : <PurchaseListView fabricIntakes={fabricIntakes} setFabricIntakes={setFabricIntakes} purchaseOrders={purchaseOrders} setPurchaseOrders={setPurchaseOrders} materials={materials} laborItems={laborItems} purchaseDateMemos={purchaseDateMemos} setPurchaseDateMemos={setPurchaseDateMemos} darkMode={darkMode} filterSupplier={activeSubTab} apiKey={apiKey} purchaseSubTabs={purchaseSubTabs} setPurchaseSubTabs={setPurchaseSubTabs} />}
               </div>
             )
       }
@@ -23586,7 +23586,37 @@ function InvoiceIntakeModal({ onClose, fabricIntakes = [], setFabricIntakes, sup
   );
 }
 
-function PurchaseListView({ fabricIntakes, setFabricIntakes, materials, laborItems = [], purchaseDateMemos = {}, setPurchaseDateMemos, darkMode, filterSupplier, apiKey = "", purchaseSubTabs = [], setPurchaseSubTabs }) {
+// 매입 행 중 발주 관리의 입고 기록과 묶인 것 — 입고 건 링크(sourceRcptId)가 있거나 발주 입고로 자동 생성된 행.
+// 이런 행만 지우면 발주 품목의 입고 건(rcv)이 남아, 다음에 입고를 저장할 때 지운 행이 되살아난다.
+const intakePoLinked = (r, pos) => !!(r && r.sourcePoId && (r.sourceRcptId || r.autoFromPO)
+  && (pos || []).some(p => String(p.id) === String(r.sourcePoId)));
+// 지운 매입 행(rows)에 맞춰 발주 품목의 입고 건을 같이 뺀다. 입고 누계(receivedQty)도 다시 맞춘다.
+function poDropLinkedReceipts(pos, rows) {
+  return (pos || []).map(po => {
+    const mine = (rows || []).filter(r => String(r.sourcePoId) === String(po.id));
+    if (!mine.length) return po;
+    let touched = false;
+    const items = (po.items || []).map((it, i) => {
+      const key = it.id != null ? String(it.id) : po.id + "#" + i;
+      const hit = mine.filter(r => String(r.sourcePoItemId || "") === key);
+      if (!hit.length) return it;
+      if ((it.rcv || []).length) {
+        const gone = new Set(hit.filter(r => r.sourceRcptId).map(r => String(r.sourceRcptId)));
+        const rcv = it.rcv.filter(x => !gone.has(String(x.id)));
+        if (rcv.length === it.rcv.length) return it;
+        touched = true;
+        const total = rcv.reduce((s2, x) => s2 + (parseFloat(x.qty) || 0), 0);
+        return { ...it, rcv, receivedQty: rcv.length ? String(total) : "" };
+      }
+      // 예전 누계 방식(입고 건 없이 receivedQty 만) 품목의 자동 행 → 누계를 비운다
+      if (hit.some(r => r.autoFromPO && !r.sourceRcptId) && it.receivedQty) { touched = true; return { ...it, receivedQty: "" }; }
+      return it;
+    });
+    return touched ? { ...po, items, updatedAt: Date.now() } : po;
+  });
+}
+
+function PurchaseListView({ fabricIntakes, setFabricIntakes, purchaseOrders = [], setPurchaseOrders, materials, laborItems = [], purchaseDateMemos = {}, setPurchaseDateMemos, darkMode, filterSupplier, apiKey = "", purchaseSubTabs = [], setPurchaseSubTabs }) {
   const [moveTarget, setMoveTarget] = useState(""); // 선택 항목 거래처 이동 대상
   // 날짜 그룹 메모 인라인 편집 상태
   const [editingMemoKey, setEditingMemoKey] = React.useState(null);
@@ -23637,26 +23667,26 @@ function PurchaseListView({ fabricIntakes, setFabricIntakes, materials, laborIte
   const [filterFrom, setFilterFrom] = useState("");
   const [filterTo, setFilterTo] = useState("");
   // 빠른 기간 선택 헬퍼
+  // 날짜는 한국 날짜 글자(YYYY-MM-DD)로만 계산한다 — 예전엔 한국 자정을 toISOString()(UTC)으로 바꿔 「이번 달」이 전달 말일부터 잡혔다
   const setRangePreset = (preset) => {
-    const today = new Date();
-    const fmt = (d) => d.toISOString().slice(0,10);
-    const todayStr = fmt(today);
+    const todayStr = kstTodayYmd();
+    const ym = todayStr.slice(0, 7), yr = Number(todayStr.slice(0, 4));
     let from = "", to = "";
     if (preset === "thisMonth") {
-      from = fmt(new Date(today.getFullYear(), today.getMonth(), 1));
+      from = `${ym}-01`;
       to = todayStr;
     } else if (preset === "lastMonth") {
-      from = fmt(new Date(today.getFullYear(), today.getMonth()-1, 1));
-      to = fmt(new Date(today.getFullYear(), today.getMonth(), 0)); // 지난달 마지막 일
+      from = `${ymShift(ym, -1)}-01`;
+      to = ymMonthEnd(ymShift(ym, -1)); // 지난달 마지막 일
     } else if (preset === "last3") {
-      from = fmt(new Date(today.getFullYear(), today.getMonth()-2, 1));
+      from = `${ymShift(ym, -2)}-01`;
       to = todayStr;
     } else if (preset === "thisYear") {
-      from = `${today.getFullYear()}-01-01`;
+      from = `${yr}-01-01`;
       to = todayStr;
     } else if (preset === "lastYear") {
-      from = `${today.getFullYear()-1}-01-01`;
-      to = `${today.getFullYear()-1}-12-31`;
+      from = `${yr-1}-01-01`;
+      to = `${yr-1}-12-31`;
     }
     setFilterFrom(from); setFilterTo(to);
   };
@@ -23676,7 +23706,7 @@ function PurchaseListView({ fabricIntakes, setFabricIntakes, materials, laborIte
   // 스키마는 그대로 (각 fabricIntakes row = 1품목). UI만 매입일을 그룹 키로 사용.
   const blankItem = () => ({ id: uid(), materialName:"", customMaterial:"", qty:"", unit:"yard", unitPrice:"", status:"주문완료", note:"" });
   const [newBatch, setNewBatch] = useState(() => ({
-    date: new Date().toISOString().slice(0,10),
+    date: kstTodayYmd(),
     supplier: filterSupplier || "",
     inspector: "",
     items: [blankItem()],
@@ -23689,7 +23719,7 @@ function PurchaseListView({ fabricIntakes, setFabricIntakes, materials, laborIte
   }));
   const addItemRow = () => setNewBatch(p => ({ ...p, items: [...p.items, blankItem()] }));
   const removeItemRow = (id) => setNewBatch(p => p.items.length <= 1 ? p : ({ ...p, items: p.items.filter(it => it.id !== id) }));
-  const resetBatch = () => setNewBatch({ date: new Date().toISOString().slice(0,10), supplier: filterSupplier || "", inspector: "", items: [blankItem()] });
+  const resetBatch = () => setNewBatch({ date: kstTodayYmd(), supplier: filterSupplier || "", inspector: "", items: [blankItem()] });
   const batchTotal = newBatch.items.reduce((s,it) => s + (parseFloat(it.unitPrice||0) * parseFloat(it.qty||0)), 0);
   // 입력 중인 품목들의 총 수량 — 단위가 섞이면 단위별로 (예: 717벌 + 40yard)
   const batchQtyText = (() => {
@@ -23880,21 +23910,32 @@ function PurchaseListView({ fabricIntakes, setFabricIntakes, materials, laborIte
 
   const toggleSelect = (id) => setSelectedIds(prev => { const n = new Set(prev); if (n.has(id)) n.delete(id); else n.add(id); return n; });
   const clearSelection = () => setSelectedIds(new Set());
+  // 매입 행 지우기 — 발주 입고와 묶인 행이 있으면 발주서의 입고 건도 같이 지울지 묻는다.
+  // [취소]면 아무것도 지우지 않는다 (매입 행만 지우면 다음 입고 저장 때 되살아나 둘이 어긋난다).
+  const removeIntakeRows = (ids, msg, again) => {
+    const linked = fabricIntakes.filter(r => ids.has(r.id) && intakePoLinked(r, purchaseOrders));
+    const note = linked.length && setPurchaseOrders
+      ? `\n\n이 중 ${linked.length}건은 발주 관리의 입고 기록에서 만들어진 행입니다.\n발주서의 입고 건도 함께 지웁니다 (발주 입고 수량이 그만큼 줄어듭니다).\n둘 다 그대로 두려면 [취소]를 누르세요.`
+      : "";
+    if (!window.confirm(msg + note)) return false;
+    if (again && !window.confirm(again)) return false;
+    if (linked.length && setPurchaseOrders) setPurchaseOrders(prev => poDropLinkedReceipts(prev, linked));
+    setFabricIntakes(prev => prev.filter(r => !ids.has(r.id)));
+    return true;
+  };
   const deleteSelected = () => {
     if (selectedIds.size === 0) return;
-    if (!window.confirm(`선택한 ${selectedIds.size}건의 입고 기록을 삭제할까요?\n이 작업은 되돌릴 수 없습니다.`)) return;
-    setFabricIntakes(prev => prev.filter(r => !selectedIds.has(r.id)));
+    if (!removeIntakeRows(new Set(selectedIds), `선택한 ${selectedIds.size}건의 입고 기록을 삭제할까요?\n이 작업은 되돌릴 수 없습니다.`)) return;
     clearSelection();
   };
   const deleteAll = () => {
     if (fabricIntakes.length === 0) return;
-    if (!window.confirm(`전체 입고 기록 ${fabricIntakes.length}건을 삭제할까요?\n이 작업은 되돌릴 수 없습니다.`)) return;
-    if (!window.confirm(`⚠️ 한 번 더 확인합니다.\n전체 입고 기록 ${fabricIntakes.length}건 삭제 후 복구 불가능합니다.`)) return;
-    setFabricIntakes([]);
+    if (!removeIntakeRows(new Set(fabricIntakes.map(r => r.id)), `전체 입고 기록 ${fabricIntakes.length}건을 삭제할까요?\n이 작업은 되돌릴 수 없습니다.`,
+      `⚠️ 한 번 더 확인합니다.\n전체 입고 기록 ${fabricIntakes.length}건 삭제 후 복구 불가능합니다.`)) return;
     clearSelection();
   };
 
-  const thisMonth = new Date().toISOString().slice(0,7);
+  const thisMonth = kstTodayYmd().slice(0,7);
   const thisMoComp = supplierFiltered.filter(r=>r.date?.startsWith(thisMonth)&&["입고완료","검수완료"].includes(r.status)).length;
 
   // 상태를 뺀 나머지 필터 결과 — 파이프라인은 이걸 세야 모든 단계가 다 보인다
@@ -24874,7 +24915,7 @@ function PurchaseListView({ fabricIntakes, setFabricIntakes, materials, laborIte
                   <td style={{padding:"11px 12px",textAlign:"center"}}><span style={{display:"inline-block",padding:"3px 9px",borderRadius:100,fontSize:11,fontWeight:800,background:sc+"22",color:sc,whiteSpace:"nowrap"}}>{r.status}</span></td>
                   <td style={{padding:"11px 12px",textAlign:"center",whiteSpace:"nowrap"}}>
                     <button onClick={()=>startEdit(r)} title="수정" style={{background:"none",border:"none",cursor:"pointer",color:"var(--accent)",marginRight:6,fontFamily:"inherit"}}><Icon name="edit" size={14}/></button>
-                    <button onClick={()=>{ if(window.confirm(`이 입고 기록을 삭제할까요?\n${r.date} · ${r.materialName}`)) setFabricIntakes(prev=>prev.filter(x=>x.id!==r.id)); }} title="삭제" style={{background:"none",border:"none",cursor:"pointer",color:"var(--negative-text)",fontFamily:"inherit"}}><Icon name="close" size={14} style={{verticalAlign:"middle"}}/></button>
+                    <button onClick={()=>removeIntakeRows(new Set([r.id]), `이 입고 기록을 삭제할까요?\n${r.date} · ${r.materialName}`)} title="삭제" style={{background:"none",border:"none",cursor:"pointer",color:"var(--negative-text)",fontFamily:"inherit"}}><Icon name="close" size={14} style={{verticalAlign:"middle"}}/></button>
                   </td>
                 </tr>);
               })}
@@ -26838,20 +26879,38 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
     clearTimeout(poRcvTimers.current[tkey]);
     poRcvTimers.current[tkey] = setTimeout(() => syncReceiptsToIntake(poId, itemIdx), 0);
   };
-  // 발주 품목에 대응하는 기존 매입 행 찾기 (인덱스 반환, 없으면 -1).
-  // 링크가 정확한 행 → '매입 전송'으로 만든 행(품목 링크 없음) → 수기 입력 행 순서로 넓혀 가며 찾는다.
-  // 이 폴백이 없으면 이미 적어둔 매입(예: 6월)을 못 찾아 날짜가 오늘로 바뀌고 행이 중복 생성된다.
-  const findIntakeIdxForItem = (arr, po, it, itemKey) => {
-    const rows = arr || [];
+  // 발주와 연결 안 된 수기 매입 행 중 「이번 입고 건」이 확실한 것 하나 찾기 (없거나 애매하면 -1).
+  // 같은 공급처·같은 원단이라도 옛 매입(예: 3월분)을 이번 발주분으로 잡아 수량·날짜·단가를 덮어쓰던 일이 있었다.
+  // 그래서 수량이 딱 맞고(날짜가 있으면 날짜도), 발주일보다 앞서지 않고, 후보가 하나뿐일 때만 잇는다.
+  const findManualIntakeIdx = (rows, po, it, qty, date) => {
     const nm = (it.name || "").trim();
     const sup = (po.supplier?.name || "").trim();
+    const q = parseFloat(qty);
+    if (!nm || !(q > 0)) return -1;
+    const od = (po.orderDate || String(po.dateStr || "").replaceAll(".", "-")).slice(0, 10);
+    const hits = [];
+    (rows || []).forEach((r, i) => {
+      if (r.sourcePoId || r.sourceRcptId || r.autoFromPO) return;
+      if ((r.materialName || "").trim() !== nm || (r.supplier || "").trim() !== sup) return;
+      if (parseFloat(r.qty) !== q) return;
+      if (date && r.date !== date) return;
+      if (od && r.date && r.date < od) return;
+      hits.push(i);
+    });
+    return hits.length === 1 ? hits[0] : -1;
+  };
+  // 발주 품목에 대응하는 기존 매입 행 찾기 (인덱스 반환, 없으면 -1).
+  // 링크가 정확한 행 → '매입 전송'으로 만든 행(품목 링크 없음) 순서로 찾는다.
+  // want({qty,date})를 주면 마지막으로 수기 입력 행도 보되, 위 findManualIntakeIdx 의 엄격한 조건으로만 본다.
+  const findIntakeIdxForItem = (arr, po, it, itemKey, want) => {
+    const rows = arr || [];
+    const nm = (it.name || "").trim();
     let i = rows.findIndex(r => r.sourcePoId === po.id && String(r.sourcePoItemId || "") === itemKey && !r.sourceRcptId);
     if (i >= 0) return i;
     i = rows.findIndex(r => r.sourcePoId === po.id && !r.sourcePoItemId && !r.sourceRcptId && (r.materialName || "").trim() === nm);
     if (i >= 0) return i;
-    if (!nm) return -1;
-    i = rows.findIndex(r => !r.sourcePoId && !r.sourceRcptId && (r.materialName || "").trim() === nm && (r.supplier || "").trim() === sup);
-    return i;
+    if (!nm || !want) return -1;
+    return findManualIntakeIdx(rows, po, it, want.qty, want.date);
   };
 
   // 한 품목의 입고 건들을 매입 배열(arr)에 반영한다. arr 를 그 자리에서 고치고 바뀌었는지만 알려준다.
@@ -26883,7 +26942,12 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
       const q = parseFloat(rc.qty);
       if (isNaN(q) || q <= 0) return;
       const ix = arr.findIndex(r => r.sourcePoId === po.id && String(r.sourcePoItemId || "") === itemKey && String(r.sourceRcptId || "") === String(rc.id));
-      if (ix >= 0) {
+      // 손으로 먼저 적어 둔 같은 입고(수량·날짜가 딱 맞는 행이 하나뿐)면 새로 만들지 않고 연결만 한다 — 값은 그대로 둔다
+      const mx = ix >= 0 ? -1 : findManualIntakeIdx(arr, po, it, q, rc.date || "");
+      if (mx >= 0) {
+        arr[mx] = { ...arr[mx], sourcePoId: po.id, sourcePoItemId: itemKey, sourceRcptId: rc.id };
+        changed = true;
+      } else if (ix >= 0) {
         const cur = arr[ix];
         if (parseFloat(cur.qty) === q && (!rc.date || cur.date === rc.date)) return;
         arr[ix] = { ...cur, qty: String(q), date: rc.date || cur.date, status: "입고완료",
@@ -26891,7 +26955,7 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
         changed = true;
       } else {
         arr.push({
-          id: uid(), date: rc.date || new Date().toISOString().slice(0, 10), supplier: supName, inspector: "",
+          id: uid(), date: rc.date || kstTodayYmd(), supplier: supName, inspector: "",
           materialName: (it.name || "").trim(), qty: String(q), unit: it.unit || "",
           unitPrice: it.unitPrice || "", status: "입고완료",
           note: po.title ? `발주 입고: ${po.title}` : "발주 입고",
@@ -26937,7 +27001,7 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
   const legacyRcvDate = (po, it, idx) => {
     const rows = fabricIntakesRef.current || [];
     const key = it.id != null ? String(it.id) : po.id + "#" + idx;
-    const xi = findIntakeIdxForItem(rows, po, it, key);
+    const xi = findIntakeIdxForItem(rows, po, it, key, { qty: poRemainOf(it).got, date: "" });
     return xi >= 0 ? (rows[xi].date || "") : "";
   };
   const receiveAllRemaining = (po, dateStr) => {
@@ -27012,7 +27076,7 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
     }
     const supName = (po.supplier?.name || "").trim();
     arr.push({
-      id: uid(), date: new Date().toISOString().slice(0, 10), supplier: supName, inspector: "",
+      id: uid(), date: kstTodayYmd(), supplier: supName, inspector: "",
       materialName: (it.name || "").trim(), qty: String(qty), unit: it.unit || "",
       unitPrice: it.unitPrice || "", status: "입고완료",
       note: po.title ? `발주 입고: ${po.title}` : "발주 입고",
@@ -27026,6 +27090,37 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
   // 같은 곳인데 표기가 달라(lg프린트 / LG 프린트) 탭이 갈라지는 일이 있다.
   // 이름을 이미 있는 거래처로 바꾸면 자연스럽게 합쳐진다.
   // 거래처명은 발주서·매입 현황·미지급 원장 세 곳에 따로 저장돼 있어 함께 바꿔야 한다.
+  // 미지급 원장 두 거래처 합치기 — 지급·수기 매입(manualBuys)·옛 형식 entries 는 모두 이어 붙이고,
+  // 기초잔액·기초일은 합쳐지는 쪽(dst)에 있으면 그것을, 없으면 옮겨 오는 쪽(src) 것을 쓴다.
+  // lost: 버려지는 옮겨 오는 쪽 기초잔액 설명 (있으면 사용자에게 먼저 묻는다)
+  const mergePayablesEntry = (dst, src) => {
+    if (!dst) return { merged: src, lost: [] };
+    if (!src) return { merged: dst, lost: [] };
+    const hasOpen = (c) => (parseFloat(c.openingBalance) || 0) !== 0 || !!(c.openingDate || "");
+    const cat = (k) => [...(Array.isArray(dst[k]) ? dst[k] : []), ...(Array.isArray(src[k]) ? src[k] : [])];
+    const merged = { ...src, ...dst, payments: cat("payments"), manualBuys: cat("manualBuys") };
+    if (Array.isArray(dst.entries) || Array.isArray(src.entries)) merged.entries = cat("entries");
+    const lost = [];
+    if (!hasOpen(dst) && hasOpen(src)) { merged.openingBalance = src.openingBalance ?? ""; merged.openingDate = src.openingDate ?? ""; }
+    else if (hasOpen(dst) && hasOpen(src) && ((parseFloat(dst.openingBalance) || 0) !== (parseFloat(src.openingBalance) || 0) || (dst.openingDate || "") !== (src.openingDate || "")))
+      lost.push(`기초잔액 ${(parseFloat(src.openingBalance) || 0).toLocaleString()}원${src.openingDate ? ` (기초일 ${src.openingDate})` : ""}`);
+    return { merged, lost };
+  };
+  // 이름 바꾸기 전에 — 합치면 버려지는 기초잔액이 있는지 미리 본다 (표기 변형 여러 개를 차례로 합치는 것까지 흉내)
+  const confirmPayablesMerge = (froms, to) => {
+    const t = (to || "").trim();
+    let dst = (payables || {})[t];
+    const lines = [];
+    (froms || []).forEach(v => {
+      const f = (v || "").trim();
+      if (!f || f === t || !(payables || {})[f]) return;
+      const r = mergePayablesEntry(dst, payables[f]);
+      r.lost.forEach(x => lines.push(`· '${f}' ${x}`));
+      dst = r.merged;
+    });
+    if (!lines.length) return true;
+    return window.confirm(`미지급 정산을 '${t}'로 합치면 아래 기초잔액은 버려지고 '${t}'의 기초잔액만 남습니다.\n지급·수기 매입 내역은 모두 옮겨집니다.\n\n${lines.join("\n")}\n\n계속할까요?`);
+  };
   const renameSupplier = (from, to) => {
     const f = (from || "").trim(), t = (to || "").trim();
     if (!f || !t || f === t) return;
@@ -27039,12 +27134,8 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
       const next = { ...cur };
       const src = next[f];
       delete next[f];
-      if (next[t]) {
-        // 이미 있는 거래처로 합치는 경우 — 기초잔액은 앞선 것을 두고 지급 내역만 이어 붙인다
-        next[t] = { ...next[t], payments: [ ...((next[t].payments) || []), ...((src.payments) || []) ] };
-      } else {
-        next[t] = src;
-      }
+      // 이미 있는 거래처로 합치는 경우 — 지급·수기 매입을 모두 이어 붙인다 (기초잔액은 confirmPayablesMerge 에서 먼저 물었다)
+      next[t] = mergePayablesEntry(next[t], src).merged;
       return next;
     });
     if (setPurchaseSubTabs) setPurchaseSubTabs(prev => {
@@ -28159,7 +28250,8 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
   const generateTemplate = () => {
     const items = getQuotedProducts();
     const today = new Date().toLocaleDateString("ko-KR", { year: "numeric", month: "long", day: "numeric" });
-    const quoteId = `NJ-${new Date().toISOString().slice(0,10).replace(/-/g,"")}-${String(new Date().getHours()).padStart(2,"0")}${String(new Date().getMinutes()).padStart(2,"0")}`;
+    const kNow = new Date(Date.now() + 9 * 3600e3).toISOString(); // 날짜·시각 모두 한국 시각으로 (예전엔 날짜만 UTC 라 새벽에 하루 밀렸다)
+    const quoteId = `NJ-${kNow.slice(0,10).replace(/-/g,"")}-${kNow.slice(11,13)}${kNow.slice(14,16)}`;
     const totalSum = items.reduce((s, x) => s + x.c.finalPrice * qtyOf(x.p.id), 0);
     // 수량이 하나라도 1이 아니면 금액 열을 함께 보여준다 (전부 1이면 예전 모양 그대로)
     const anyQty = items.some(x => qtyOf(x.p.id) !== 1);
@@ -28398,14 +28490,24 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
     // 수정 모드: poDraft.editId 가 있고 기존 발주서 ID와 일치하면 교체
     const editId = poDraft.editId;
     const existing = editId ? purchaseOrders.find(p => p.id === editId) : null;
+    // 수정 저장: 입고 기록(rcv·receivedQty)은 발주 이력 쪽이 원본이다 — 작성 화면을 연 뒤 입고가 더 들어왔을 수 있으니
+    // 같은 id 품목은 지금 이력에 있는 입고 기록을 이어받는다.
+    const keptItems = existing ? items.map(it => {
+      const old = it.id != null ? (existing.items || []).find(o => o.id != null && String(o.id) === String(it.id)) : null;
+      if (!old) return it;
+      const { rcv, receivedQty, ...rest } = it;
+      return { ...rest, ...(old.rcv !== undefined ? { rcv: old.rcv } : {}), ...(old.receivedQty !== undefined ? { receivedQty: old.receivedQty } : {}) };
+    }) : items;
     const entry = {
+      // 수정이면 기존 칸(매입 전송 표시 transferredToInventory 등)을 모두 이어받고, 작성 화면에서 바뀌는 칸만 덮는다
+      ...(existing || {}),
       id: existing ? existing.id : uid(),
       title,
       dateStr: existing ? existing.dateStr : dateStr,
       timeStr: existing ? existing.timeStr : timeStr,
       savedAt: existing ? existing.savedAt : now.getTime(),
       updatedAt: existing ? now.getTime() : undefined,
-      supplier: sup, items, photos: poDraft.photos || [], orderDate: poDraft.orderDate || "", deliveryDate: poDraft.deliveryDate || "",
+      supplier: sup, items: keptItems, photos: poDraft.photos || [], orderDate: poDraft.orderDate || "", deliveryDate: poDraft.deliveryDate || "",
       paymentTerms: poDraft.paymentTerms || "", deliveryPlace: poDraft.deliveryPlace || "",
       memo: poDraft.memo || "", body: poDraft.body, poStyle, officialTerms: poDraft.officialTerms || {}, totalAmount: subtotal + tax,
     };
@@ -28497,7 +28599,7 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
     if (po.transferredToInventory) {
       if (!window.confirm("이미 매입 현황으로 전송한 발주서입니다.\n또 전송하면 매입에 중복 등록됩니다. 계속할까요?")) return;
     }
-    const date = po.orderDate || (po.dateStr || "").replaceAll(".", "-") || new Date().toISOString().slice(0, 10);
+    const date = po.orderDate || (po.dateStr || "").replaceAll(".", "-") || kstTodayYmd();
     const rows = items.map(it => ({
       id: uid(), date, supplier: po.supplier?.name || "", inspector: "",
       materialName: (it.name || "").trim(), qty: it.qty, unit: it.unit || "",
@@ -28523,7 +28625,8 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
     setPoDraft({
       title: ((po.title || "") + " (복사)").trim(),
       supplier: { ...(po.supplier || {}) },
-      items: (po.items || []).map(it => ({ ...it, id: uid() })),
+      // 입고 진행 칸(입고 건 rcv·입고 누계 receivedQty)은 원본 발주의 기록이라 새 발주로 옮기지 않는다
+      items: (po.items || []).map(({ rcv, receivedQty, ...it }) => ({ ...it, id: uid() })),
       photos: (po.photos || []).map(ph => ({ ...ph })),
       orderDate: "", deliveryDate: po.deliveryDate || "",
       paymentTerms: po.paymentTerms || "", deliveryPlace: po.deliveryPlace || "",
@@ -28563,7 +28666,7 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
       supplier: { name: "", contact: "", phone: "", email: "", address: "", paymentTerms: "" },
       items: [{ id: uid(), kind: "custom", name: "", unit: "yard", qty: "", unitPrice: "", note: "" }],
       photos: [],
-      orderDate: new Date().toISOString().slice(0,10),
+      orderDate: kstTodayYmd(),
       deliveryDate: "", paymentTerms: "", deliveryPlace: "", memo: "", body: "",
     });
     save("frw_po_draft", null);
@@ -29003,6 +29106,8 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
         <InventoryTab
           fabricIntakes={fabricIntakes}
           setFabricIntakes={setFabricIntakes}
+          purchaseOrders={purchaseOrders}
+          setPurchaseOrders={setPurchaseOrders}
           payables={payables}
           setPayables={setPayables}
           cashFlows={cashFlows}
@@ -32826,7 +32931,7 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
                   };
                   // 납기 상태 — deliveryDate가 있고 아직 다 안 들어온 건만 따진다.
                   // 발주서에 이미 납기일을 적고 있는데 목록에서는 쓰이지 않고 있었다.
-                  const todayYMD = new Date().toISOString().slice(0, 10);
+                  const todayYMD = kstTodayYmd();
                   const dueInfo = (po, prog) => {
                     const d = (po.deliveryDate || "").slice(0, 10);
                     if (!d || prog.done) return null;
@@ -32943,6 +33048,7 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
                                     if (!to) return;
                                     const exists = supList.some(([n]) => n === to && n !== key);
                                     if (exists && !window.confirm(`'${key}'를 '${to}'로 합칠까요?\n두 거래처의 발주서·매입 내역·미지급 정산이 '${to}' 하나로 모입니다.`)) return;
+                                    if (!confirmPayablesMerge(variants, to)) return;   // 버려지는 기초잔액이 있으면 한 번 더 묻는다
                                     // 표기가 갈려 있던 이름들도 이 기회에 하나로 맞춘다
                                     variants.forEach(v => renameSupplier(v, to));
                                     showToast(exists ? `'${to}'로 합쳤습니다` : `'${to}'로 이름을 바꿨습니다`, "success");
@@ -33123,7 +33229,7 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
                               // 여는 것만으로는 아무것도 기록하지 않는다 — 패널이 값을 채워만 두고, [저장]을 눌러야 기록된다.
                               if (!(it.rcv || []).length && parseFloat(it.receivedQty) > 0) {
                                 const itemKey = it.id != null ? String(it.id) : po.id + "#" + idx;
-                                const exIdx = findIntakeIdxForItem(fabricIntakes, po, it, itemKey);
+                                const exIdx = findIntakeIdxForItem(fabricIntakes, po, it, itemKey, { qty: it.receivedQty });
                                 if (exIdx < 0) showToast(`${it.name}: 기존 매입 기록을 찾지 못했습니다 — 입고일을 확인하고 저장하세요`, "info");
                               }
                               setPoRcptOpen({ poId: po.id, idx });
@@ -33310,14 +33416,14 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
                                                       else if (nRcv === 0) {
                                                         savedQty = it.receivedQty != null && it.receivedQty !== "" ? String(it.receivedQty) : "";
                                                         if (parseFloat(savedQty) > 0) {
-                                                          const exIdx = findIntakeIdxForItem(fabricIntakes, po, it, itemKey);
+                                                          const exIdx = findIntakeIdxForItem(fabricIntakes, po, it, itemKey, { qty: it.receivedQty });
                                                           savedDate = exIdx >= 0 ? (fabricIntakes[exIdx].date || "") : "";
                                                         }
                                                       } else { savedQty = String(rcvArr.reduce((s, r) => s + (parseFloat(r.qty) || 0), 0)); }
                                                       const openRcpt = () => {
                                                         if (isRcptOpen) { setPoRcptOpen(null); return; }
                                                         // 여는 것만으로는 기록하지 않는다 — 패널이 채워만 두고 [저장]에서 확정
-                                                        if (!nRcv && parseFloat(it.receivedQty) > 0 && findIntakeIdxForItem(fabricIntakes, po, it, itemKey) < 0) {
+                                                        if (!nRcv && parseFloat(it.receivedQty) > 0 && findIntakeIdxForItem(fabricIntakes, po, it, itemKey, { qty: it.receivedQty }) < 0) {
                                                           showToast(`${it.name}: 기존 매입 기록을 찾지 못했습니다 — 입고일을 확인하고 저장하세요`, "info");
                                                         }
                                                         setPoRcptOpen({ poId: po.id, idx: ii });
@@ -33362,7 +33468,7 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
                                                         prefill={(() => {
                                                           if ((it.rcv || []).length || !(parseFloat(it.receivedQty) > 0)) return null;
                                                           const k = it.id != null ? String(it.id) : po.id + "#" + ii;
-                                                          const xi = findIntakeIdxForItem(fabricIntakes, po, it, k);
+                                                          const xi = findIntakeIdxForItem(fabricIntakes, po, it, k, { qty: it.receivedQty });
                                                           return { qty: it.receivedQty, date: xi >= 0 ? (fabricIntakes[xi].date || "") : "" };
                                                         })()}
                                                         onClose={() => setPoRcptOpen(null)}
@@ -33434,7 +33540,7 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
 // ─── 입고 내역 (발주 품목) ───
 // 입고는 항상 "날짜 + 수량" 한 건으로 기록한다(rcv 배열). 예전의 누계만 적는 방식과
 // 부분입고를 하나로 합쳤다. 편집은 화면 안에서만 하고, [저장]을 눌러야 발주서·매입 현황에 반영된다.
-const todayStr = () => new Date().toISOString().slice(0, 10);
+const todayStr = () => kstTodayYmd(); // 한국 날짜 — toISOString() 은 UTC 라 오전 9시 전엔 어제가 됐다
 
 // 표 안의 입고수량 칸 — 입고 건이 1건 이하일 때 날짜·수량을 바로 고칠 수 있다.
 function PORcvCell({ savedQty, savedDate, dateRange, unit, count, done, isPanelOpen, onSave, onOpenPanel }) {
