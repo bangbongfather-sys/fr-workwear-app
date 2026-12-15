@@ -8461,9 +8461,9 @@ function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, 
   const [editingOrderId, setEditingOrderId] = useState(null);
   const [editOrderDraft, setEditOrderDraft] = useState(null);
   const [showMonthInput, setShowMonthInput] = useState(false);
-  const salesRef = useRef(null); const salesInst = useRef(null);
   const pieRef = useRef(null); const pieInst = useRef(null);
-  const marginRef = useRef(null); const marginInst = useRef(null);
+  const [selMonth, setSelMonth] = useState(null);      // 월별 매출 막대에서 고른 달(0~11). 안 골랐으면 이번 달
+  const [showSetup, setShowSetup] = useState(false);   // 「화면 설정」(숫자 카드 고르기·카드 크기) 펼침
   const dragMargin = useRef(null);
   const [marginDropInfo, setMarginDropInfo] = useState(null);
   const [marginSorted, setMarginSorted] = useViewState("dash.marginSorted", false);
@@ -8583,14 +8583,7 @@ function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, 
   const ResizeHandles = ({ keyName }) => {
     const isActive = dragging === keyName;
     const edgeStyle = { position: "absolute", zIndex: 5, background: "transparent" };
-    const cornerStyle = {
-      position: "absolute", zIndex: 6, width: 14, height: 14,
-      background: isActive ? "rgba(219, 107, 46,0.7)" : "transparent",
-      border: isActive ? "1px solid #fff" : "none",
-      borderRadius: 3,
-      transition: "background 0.15s",
-    };
-    // hover로 코너만 약간 보이게 하려면 :hover CSS 필요한데 여기선 단순화
+    const cornerStyle = { position: "absolute", zIndex: 6, width: 14, height: 14, background: "transparent" };
     return (
       <>
         {/* 가장자리 4개 */}
@@ -8606,28 +8599,24 @@ function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, 
         {/* 모서리 4개 */}
         <div onMouseDown={startResize(keyName, "tl")} onTouchStart={startResize(keyName, "tl")}
           onDoubleClick={(e) => { e.stopPropagation(); resetCardSize(keyName); }}
-          title="크기 조절 (더블클릭 초기화)"
+          title="크기 조절 (두 번 누르면 원래대로)"
           style={{ ...cornerStyle, top: -3, left: -3, cursor: "nw-resize" }} />
         <div onMouseDown={startResize(keyName, "tr")} onTouchStart={startResize(keyName, "tr")}
           onDoubleClick={(e) => { e.stopPropagation(); resetCardSize(keyName); }}
-          title="크기 조절 (더블클릭 초기화)"
+          title="크기 조절 (두 번 누르면 원래대로)"
           style={{ ...cornerStyle, top: -3, right: -3, cursor: "ne-resize" }} />
         <div onMouseDown={startResize(keyName, "bl")} onTouchStart={startResize(keyName, "bl")}
           onDoubleClick={(e) => { e.stopPropagation(); resetCardSize(keyName); }}
-          title="크기 조절 (더블클릭 초기화)"
+          title="크기 조절 (두 번 누르면 원래대로)"
           style={{ ...cornerStyle, bottom: -3, left: -3, cursor: "sw-resize" }} />
+        {/* 오른쪽 아래 손잡이 — 마우스를 올렸을 때만 흐리게 보인다 */}
         <div onMouseDown={startResize(keyName, "br")} onTouchStart={startResize(keyName, "br")}
           onDoubleClick={(e) => { e.stopPropagation(); resetCardSize(keyName); }}
-          title="드래그하여 크기 조절 (더블클릭 초기화)"
-          style={{
-            position: "absolute", right: 0, bottom: 0,
-            width: 18, height: 18, cursor: "se-resize", zIndex: 7,
-            display: "flex", alignItems: "flex-end", justifyContent: "flex-end",
-            color: isActive ? "#DB6B2E" : "var(--text3)",
-            fontSize: 14, lineHeight: 1, paddingRight: 2, paddingBottom: 1,
-            opacity: isActive ? 1 : 0.6,
-            transition: "opacity 0.15s, color 0.15s",
-          }}>⤡</div>
+          title="끌어서 크기 조절 (두 번 누르면 원래대로)"
+          className={"hm-grip" + (isActive ? " on" : "")}
+          style={{ position: "absolute", right: 0, bottom: 0, width: 20, height: 20, cursor: "se-resize", zIndex: 7, display: "flex", alignItems: "flex-end", justifyContent: "flex-end", padding: 5 }}>
+          <svg aria-hidden="true" width="9" height="9" viewBox="0 0 9 9" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round"><path d="M8 1L1 8M8 5L5 8"/></svg>
+        </div>
       </>
     );
   };
@@ -8720,54 +8709,22 @@ function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, 
   const displayMValues = displayData.map(x => x.value);
 
   const chartText = darkMode ? "rgba(235,235,245,0.55)" : "rgba(60,60,67,0.55)";
-  const gridCol = darkMode ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.06)";
 
+  // 월별 매출과 제품 마진은 화면 막대로 직접 그린다(밝은·어두운·유리 테마 색을 그대로 따라가게).
+  // 캔버스 그래프는 제품군별 비중 하나만 남는다. (확대 보기 창은 예전처럼 캔버스로 그린다)
   useEffect(() => {
     if (typeof Chart === "undefined") return;
-    if (salesRef.current) {
-      if (salesInst.current) salesInst.current.destroy();
-      salesInst.current = new Chart(salesRef.current, {
-        type:"bar",
-        data:{ labels:monthLabels, datasets:[{ label:"월 매출", data:monthValues,
-          backgroundColor:monthValues.map((_,i)=>{
-            const src = monthSource[i];
-            // direct (직접 입력): 진한 슬레이트, ledger (장부): 진한 인디고, orders (주문): 연한 슬레이트
-            if (src === "sales") return "rgba(49,130,246,0.85)";
-            if (src === "direct") return "rgba(71,85,105,0.85)";
-            if (src === "ledger") return "rgba(219,107,46,0.78)";
-            if (src === "orders") return "rgba(71,85,105,0.45)";
-            return "rgba(71,85,105,0.2)";
-          }),
-          borderRadius:4 }] },
-        options:{ responsive:true, maintainAspectRatio:false, plugins:{legend:{display:false},
-          tooltip:{callbacks:{
-            label:ctx=>{
-              const src = monthSource[ctx.dataIndex];
-              const srcLabel = src === "sales" ? "판매 현황" : src === "direct" ? "직접 입력" : src === "ledger" ? "장부 합계" : src === "orders" ? "주문 기록 합산" : "";
-              return [" "+Math.round(ctx.raw).toLocaleString()+"원", " 출처: "+srcLabel];
-            }
-          }}},
-          scales:{ x:{grid:{color:gridCol},ticks:{color:chartText}}, y:{grid:{color:gridCol},ticks:{color:chartText,callback:v=>v>=1000000000?(v/1000000000).toFixed(1)+"조":v>=100000000?(v/100000000).toFixed(0)+"억":v>=1000000?(v/1000000).toFixed(0)+"백만":v>=1000?(v/1000).toLocaleString()+"천":v}} } }
-      });
-    }
     if (pieRef.current && prodLabels.length > 0) {
       if (pieInst.current) pieInst.current.destroy();
+      // 캔버스는 색 변수를 못 읽어 색을 직접 적는다 — 가장 큰 조각만 주황, 나머지는 회색 단계
+      const piePal = ["#DB6B2E", "#4E5968", "#8B95A1", "#B0B8C1", "#6B7684", "#D1D6DB"];
       pieInst.current = new Chart(pieRef.current, {
-        type:"doughnut", data:{ labels:prodLabels, datasets:[{ data:prodValues, backgroundColor:["#475569","#64748b","#94a3b8","#334155","#1e293b","#0f172a"].slice(0,prodLabels.length) }] },
+        type:"doughnut", data:{ labels:prodLabels, datasets:[{ data:prodValues, backgroundColor:prodLabels.map((_, i) => piePal[i % piePal.length]) }] },
         options:{ responsive:true, maintainAspectRatio:false, plugins:{legend:{position:"right",labels:{color:chartText,padding:10,font:{size:12}}}} }
       });
     }
-    if (marginRef.current && mLabels.length > 0) {
-      if (marginInst.current) marginInst.current.destroy();
-      marginInst.current = new Chart(marginRef.current, {
-        type:"bar", data:{ labels:displayMLabels, datasets:[{ label:"납품가 마진율(%)", data:displayMValues,
-          backgroundColor:displayMValues.map(v=>v>=26?"rgba(0,180,147,0.75)":v>=20?"rgba(255,149,0,0.75)":"rgba(240,68,82,0.75)"), borderRadius:4 }] },
-        options:{ responsive:true, maintainAspectRatio:false, indexAxis:"y", plugins:{legend:{display:false}},
-          scales:{ x:{grid:{color:gridCol},ticks:{color:chartText,callback:v=>v+"%"},max:Math.ceil((Math.max(...displayMValues,30)+5)/5)*5}, y:{grid:{display:false},ticks:{color:chartText}} } }
-      });
-    }
-    return () => { [salesInst,pieInst,marginInst].forEach(r=>{if(r.current){r.current.destroy();r.current=null;}}); };
-  }, [orders, darkMode, products.length, JSON.stringify(monthlySales), JSON.stringify(monthlyRevLedger), JSON.stringify(monthlyRevSales), marginSorted]);
+    return () => { if (pieInst.current) { pieInst.current.destroy(); pieInst.current = null; } };
+  }, [orders, darkMode, detailView]);
 
   const addOrder = () => {
     if (!newOrder.productName || !newOrder.unitPrice) return;
@@ -8816,46 +8773,36 @@ function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, 
   };
   const { fx, fxErr, fxPrev, krw: fxKrw, diff: fxDiff, pct: fxPct, flat: fxFlat, up: fxUp, updStr: fxUpdStr, live: fxLive, basis: fxBasis } = useFxRate();
 
-  // opt: { icon, hero(주황 강조 카드), ring(0~100, 값 옆 원형 그래프), grow(기본 너비 비율), action:{label,onClick} }
+  // 숫자 카드 한 장 — 라벨 · 큰 숫자 · 설명 · (있으면) 바로가기 한 줄.
+  // opt: { hero(휴대폰에서 맨 위 큰 카드), wideMobile(휴대폰에서 한 줄 전체), ring(0~100 원형 그래프), ringColor,
+  //        note(숫자 아래 한 줄), spark(휴대폰 큰 카드 안 작은 막대 그래프), subTone:"neg", action:{label,onClick} }
   const kpi = (key, label, val, sub, color, opt = {}) => {
     if (hiddenKPIs.includes(key)) return null;
-    const layout = cardLayouts[key];
-    // 카드 크기에 따라 폰트 자동 스케일
-    const w = layout?.width || 200;
-    const valFontSize = (opt.hero || opt.big) ? (w >= 300 || !layout ? 30 : 24) : (w >= 360 ? 32 : w >= 240 ? 26 : w >= 180 ? 22 : 18);
     const ringPct = opt.ring != null ? Math.max(0, Math.min(100, opt.ring)) : null;
-    const valIsText = typeof val === "string" && /[가-힣A-Za-z]/.test(val.replace(/\s*(원|%|건|곳|개|명|일|억|만|천)+$/, "").replace(/[억만천]/g, ""));
+    const str = String(val);
+    const unitM = str.match(/^(.*\d)(원|%)$/);          // 단위는 숫자보다 작게
+    const isBlank = str === "—" || str === "…";
+    const isText = !unitM && !isBlank;                   // 제품 이름 같은 글자 값
     return (
-      <div className={"card rcard kpi-card dash-kpi" + (opt.hero ? " dash-kpi-hero" : "") + (opt.hero || opt.big || opt.wideMobile ? " dash-kpi-full-m" : "")} data-card-key={key} style={{ ...cardLayoutStyle(key), position: "relative", minWidth: 140, flex: layout ? "0 0 auto" : `${opt.grow || 1} 1 200px`, overflow: "hidden" }}>
-        <button onClick={() => hideKPI(key, label)} title="이 카드 숨기기" className="kpi-hide-btn no-print"
-          style={{
-            position: "absolute", top: 8, right: 8, width: 22, height: 22, borderRadius: 12,
-            border: "none", background: "rgba(240,68,82,0.12)", color: "#F04452",
-            cursor: "pointer", fontSize: 12, fontWeight: 600, fontFamily: "inherit",
-            display: "flex", alignItems: "center", justifyContent: "center",
-            opacity: 0, transition: "opacity 0.15s", zIndex: 3,
-          }}><Icon name="close" size={14} style={{verticalAlign:"middle"}}/></button>
-        {/* 시안 D — 라벨은 작게(대문자 변환 없음: 한글엔 무의미), 값은 tabular-nums로 자릿수 정렬 */}
-        <div style={{display:"flex",alignItems:"center",marginBottom:12,gap:10,paddingRight:18}}>
-          {opt.icon && <span className="dash-kpi-ico"><Icon name={opt.icon} size={18}/></span>}
-          <div className="dash-kpi-label" style={{flex:1,minWidth:0}}>{label}</div>
-        </div>
-        <div style={{display:"flex",alignItems:"center",gap:12,minWidth:0}}>
+      <div className={"card rcard hm-stat" + (opt.hero ? " hero" : "") + (opt.hero || opt.wideMobile ? " wide" : "")} data-card-key={key} style={cardLayoutStyle(key)}>
+        <button type="button" onClick={() => hideKPI(key, label)} title="이 카드 숨기기" aria-label={`${label} 카드 숨기기`} className="hm-hide no-print"><Icon name="close" size={12}/></button>
+        <div className="hm-stat-label">{label}</div>
+        <div className="hm-stat-main">
           {ringPct != null && (
-            <svg width="54" height="54" viewBox="0 0 52 52" aria-hidden="true" style={{flexShrink:0}}>
+            <svg width="40" height="40" viewBox="0 0 52 52" aria-hidden="true" style={{flexShrink:0}}>
               <circle cx="26" cy="26" r="21" fill="none" strokeWidth="6" style={{stroke:"var(--surface2)"}}/>
-              <circle cx="26" cy="26" r="21" fill="none" strokeWidth="6" strokeLinecap="round" strokeDasharray={2*Math.PI*21} strokeDashoffset={2*Math.PI*21*(1-ringPct/100)} transform="rotate(-90 26 26)" style={{stroke:color||"var(--accent)"}}/>
+              <circle cx="26" cy="26" r="21" fill="none" strokeWidth="6" strokeLinecap="round" strokeDasharray={2*Math.PI*21} strokeDashoffset={2*Math.PI*21*(1-ringPct/100)} transform="rotate(-90 26 26)" style={{stroke:opt.ringColor||"var(--accent)"}}/>
             </svg>
           )}
-          <div style={{minWidth:0,flex:1}}>
-            {/* 값 글자 크기는 카드 폭(cqi)에 맞춘다 — 펼친 폴더블처럼 카드가 좁으면 「103,222,50/0원」처럼 숫자 중간이 끊겼다.
-                제품 이름 같은 글자 값은 조금 작게, 두 줄까지만 */}
-            <div className={"kpi-val kpi-fit" + (valIsText ? " txt" : "")} title={valIsText ? String(val) : undefined} style={{"--kv":valFontSize+"px",fontWeight:700,color:opt.hero?"#fff":(color||"var(--text1)"),lineHeight:1.15,wordBreak:"keep-all",overflowWrap:"anywhere",fontVariantNumeric:"tabular-nums",letterSpacing:"-0.015em"}}>{val}</div>
-            {sub && <div className="dash-kpi-sub" style={{fontSize:12,color:opt.hero?"rgba(255,255,255,0.9)":"var(--text3)",marginTop:5,lineHeight:1.45}}>{sub}</div>}
+          <div className={"hm-stat-val" + (isText ? " txt" : "") + (isBlank ? " blank" : "")} title={isText ? str : undefined} style={color && !isBlank ? {color} : undefined}>
+            {unitM ? <>{unitM[1]}<small>{unitM[2]}</small></> : str}
           </div>
         </div>
+        {opt.note}
+        {sub && <div className={"hm-stat-sub" + (opt.subTone === "neg" ? " neg" : "")}>{sub}</div>}
+        {opt.spark}
         {opt.action && (
-          <button type="button" className="dash-kpi-action no-print" onClick={opt.action.onClick}>{opt.action.label}</button>
+          <button type="button" className="hm-link no-print" onClick={opt.action.onClick}>{opt.action.label}<Icon name="chevronRight" size={14}/></button>
         )}
         <ResizeHandles keyName={key} />
       </div>
@@ -8893,273 +8840,528 @@ function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, 
   }
   const dismissResizeHint = () => { setShowResizeHint(false); save("frw_resize_hint_seen", true); };
 
-  return (
-    <div className="dash-a" style={{display:"flex",flexDirection:"column",gap:16}}>
-      <style>{`.kpi-card:hover .kpi-hide-btn { opacity: 1 !important; }
-        /* ── 디자인 시안 A: 연회색 바탕 위 둥근 흰 카드, 알약 탭, 주황 강조 카드 ── */
-        body:not(.dark) { --bg: #F2F4F6; }
-        .dash-a .card { border: none !important; border-left: none !important; border-radius: 24px !important; background: var(--surface) !important; box-shadow: 0 1px 2px rgba(20,24,40,0.05) !important; }
-        body.dark .dash-a .card { box-shadow: none !important; }
-        .dash-a-row { display: flex; flex-wrap: wrap; gap: 16px; align-items: stretch; }
-        .dash-a-duo { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; }
-        .dash-a-duo:empty { display: none; }
-        .dash-a-tabs { display: inline-flex; gap: 4px; padding: 4px; border-radius: 999px; background: var(--surface); box-shadow: 0 1px 2px rgba(20,24,40,0.05); flex-wrap: wrap; }
-        .dash-a-tabs button { height: 36px; min-height: 36px; padding: 0 16px; border: none; border-radius: 999px; background: transparent; color: var(--text2); font-size: 13px; font-weight: 800; cursor: pointer; font-family: inherit; }
-        .dash-a-tabs button.on { background: var(--text1); color: var(--surface); }
-        .dash-a .dash-kpi { padding: 20px 22px !important; display: flex; flex-direction: column; }
-        .dash-kpi-label { font-size: 13px; font-weight: 700; color: var(--text2); }
-        .dash-kpi-ico { width: 38px; height: 38px; border-radius: 12px; background: var(--surface2); color: var(--text1); display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
-        .dash-a .dash-kpi-hero { background: #AB4F1F !important; color: #fff; }
-        .dash-kpi-hero .dash-kpi-label { color: rgba(255,255,255,0.92); }
-        .dash-kpi-action { margin-top: auto; align-self: flex-start; height: 38px; min-height: 38px; padding: 0 18px; border: none; border-radius: 999px; background: #fff; color: #191F28; font-size: 12.5px; font-weight: 800; cursor: pointer; font-family: inherit; }
-        .dash-kpi-hero .dash-kpi-action { margin-top: 16px; }
-        .dash-kpi:not(.dash-kpi-hero) .dash-kpi-action { margin-top: 14px; background: var(--text1); color: var(--surface); }
-        @media (max-width: 680px) { .dash-a-duo { grid-template-columns: minmax(0, 1fr); } }
-        /* ── 펼친 듀오 가로 + 유리 테마: 영상(태블릿 대시보드)처럼 왼쪽 큰 칸 + 오른쪽 「한눈에 보기」 칸 ── */
-        .dash-a-side { display: contents; }
-        .dash-a-side-head { display: none; }
-        body.glass.fold-landscape .dash-a { display: grid !important; grid-template-columns: minmax(0, 1fr) clamp(300px, 36%, 360px); grid-template-rows: repeat(40, auto); row-gap: 0 !important; column-gap: 14px !important; align-items: start; }
-        body.glass.fold-landscape .dash-a > * { grid-column: 1; margin-bottom: 14px; min-width: 0; }
-        body.glass.fold-landscape .dash-a > .dash-a-side { grid-column: 2; grid-row: 1 / -1; display: flex; flex-direction: column; gap: 10px; position: sticky; top: 10px; margin: 0;
-          max-height: calc(100dvh - 120px); overflow-y: auto; scrollbar-width: none; padding: 14px; border-radius: 26px; isolation: isolate;
-          background: linear-gradient(160deg, rgba(255,255,255,0.12), rgba(255,255,255,0.03)), rgba(14,16,22,calc(0.35 + var(--glass-tint, 0.35) * 0.4));
-          -webkit-backdrop-filter: blur(24px) saturate(1.5); backdrop-filter: blur(24px) saturate(1.5); border: 1px solid rgba(255,255,255,0.14); box-shadow: 0 16px 40px rgba(0,0,0,0.28), inset 0 1px 0 rgba(255,255,255,0.14); }
-        body.glass.fold-landscape .dash-a-side::-webkit-scrollbar { display: none; }
-        body.glass.fold-landscape .dash-a-side-head { display: flex; align-items: baseline; justify-content: space-between; padding: 2px 4px 4px; }
-        body.glass.fold-landscape .dash-a-side-head span { font-size: 17px; font-weight: 800; color: #fff; letter-spacing: -0.01em; }
-        body.glass.fold-landscape .dash-a-side-head small { font-size: 12px; font-weight: 700; color: rgba(255,255,255,0.55); }
-        body.glass.fold-landscape .dash-a-side .dash-a-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-        body.glass.fold-landscape .dash-a-side .dash-kpi { width: auto !important; height: auto !important; min-width: 0 !important; max-width: none !important; flex: none !important; padding: 14px !important; border-radius: 20px !important; min-height: 112px; }
-        body.glass.fold-landscape .dash-a-side .dash-kpi.dash-kpi-full-m { grid-column: span 2; }
-        body.glass.fold-landscape .dash-a-side .dash-kpi > div:first-of-type { margin-bottom: 8px !important; gap: 8px !important; }
-        body.glass.fold-landscape .dash-a-side .dash-kpi-ico { width: 28px; height: 28px; border-radius: 9px; }
-        body.glass.fold-landscape .dash-a-side .dash-kpi-ico svg { width: 14px; height: 14px; }
-        body.glass.fold-landscape .dash-a-side .dash-kpi-label { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-        body.glass.fold-landscape .dash-a-side .kpi-val { font-size: clamp(16px, 9cqi, 22px) !important; }
-        body.glass.fold-landscape .dash-a-side .dash-kpi-full-m .kpi-val { font-size: clamp(20px, 8cqi, 28px) !important; }
-        body.glass.fold-landscape .dash-a-side .dash-kpi-sub { font-size: 11px !important; }
-        body.glass.fold-landscape .dash-a-side .dash-kpi-action { height: 32px; min-height: 32px; padding: 0 14px; font-size: 12px; margin-top: 10px !important; }
-        body.glass.fold-landscape .dash-a-side .kpi-card > div[style*="-resize"], body.glass.fold-landscape .dash-a-side .kpi-hide-btn { display: none !important; }
-        body.glass.fold-landscape .dash-a-duo { grid-template-columns: minmax(0, 1fr); }
-        /* 본문 칸이 스크롤 칸이면 오른쪽 칸이 붙어 있지 못한다 — 대시보드일 때만 풀어 둔다(창 전체가 스크롤) */
-        body.glass.fold-landscape .main-content:has(.dash-a) { overflow: visible !important; }
-        body.glass.fold-landscape .dash-a-side .dash-kpi:not(.dash-kpi-full-m) .dash-kpi-ico { display: none; }
-        body.glass.fold-landscape .dash-a-side .dash-kpi:not(.dash-kpi-full-m) .dash-kpi-label { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; line-height: 1.3; }
-        /* 손가락 화면에선 카드 크기 조절을 안 쓰니 「기본 레이아웃 · 레이아웃 초기화」는 숨기고 구역 탭만 */
-        body.glass.fold-landscape .dash-a > .no-print:has(.dash-a-tabs) > :not(.dash-a-tabs) { display: none !important; }
+  // ── 화면에 쓸 값 모으기 — 계산식은 예전 그대로이고, 카드마다 흩어져 있던 것을 한곳에 모았다 ──
+  const nowD = new Date();
+  const curIdx = nowD.getMonth();
+  const thisYM = `${nowD.getFullYear()}-${String(nowD.getMonth()+1).padStart(2,"0")}`;
+  // 이번 달 매출: 판매 현황(이카운트 판매조회 기준)이 있으면 그 값, 없으면 장부 청구 합계 → 판매 기록
+  const salesM = salesYear && salesYear[thisYM] && salesYear[thisYM].count > 0 ? salesYear[thisYM] : null;
+  const thisMonthSales = salesM ? salesM.total : (monthlyRevLedger[thisYM] || 0) || (monthlyRevOrders[thisYM] || 0);
+  const subM = `${nowD.getFullYear()}년 ${nowD.getMonth()+1}월` + (salesM ? ` · 판매 현황 전표 ${salesM.count}건` : monthlyRevLedger[thisYM] ? " · 장부 기준" : "");
+  // 지난달과 견주기 — 이번 달은 아직 진행 중이라, 이미 넘어섰을 때만 「많아요」라고 하고 그 전에는 비율만 보여 준다
+  const prevMonthSales = curIdx > 0 ? (monthValues[curIdx - 1] || 0) : 0;
+  const monthNote = (thisMonthSales > 0 && prevMonthSales > 0)
+    ? (thisMonthSales >= prevMonthSales
+      ? <div className="hm-stat-note up">지난달보다 {((thisMonthSales / prevMonthSales - 1) * 100).toFixed(1)}% 많아요</div>
+      : <div className="hm-stat-note">지난달 매출의 {Math.round(thisMonthSales / prevMonthSales * 100)}%</div>)
+    : null;
+  const yearSrcNote = (() => { const n = monthSource.filter(x => x === "sales").length, o = monthSource.filter(x => x !== "sales" && x !== "none").length; return n && !o ? "판매 현황 기준" : n ? `판매 현황 ${n}개월 + 그 밖 ${o}개월` : "월별 입력 기준"; })();
+  const cashTotal = (accounts || []).reduce((s,a) => s + (parseFloat(a.balance)||0), 0);
+  const cashCount = (accounts || []).filter(a => (parseFloat(a.balance)||0) !== 0).length;
+  // 추정 매출이익 = 올해 매출(공급가 = 부가세 뺀 금액) × 등급 비중 반영 평균 마진율
+  //   판매 현황·장부 금액은 부가세 포함이라 ÷1.1. 직접 입력·판매 기록 달은 그대로.
+  //   인건비·임대료 같은 운영비는 빠져 있지 않다 → 순이익이 아니라 매출이익(원가 기준).
+  const yearSupply = monthValues.reduce((a, v, i) => a + ((monthSource[i] === "sales" || monthSource[i] === "ledger") ? v / 1.1 : v), 0);
+  const estimatedProfit = yearSupply * (avgMarginMix / 100);
 
-        /* ── 폰: 두 칸 타일 (간격 10px에 맞춰 폭 계산), 버튼·링·긴 설명이 있는 카드는 한 줄 전체 ── */
+  // 월별 매출 막대
+  const selIdx = selMonth != null ? selMonth : curIdx;
+  const maxMonth = Math.max(...monthValues, 0);
+  const barPct = (v) => (maxMonth > 0 && v > 0) ? Math.max(v / maxMonth * 100, 2) : 0;
+  const srcLabelOf = (src) => src === "sales" ? "판매 현황" : src === "direct" ? "직접 입력" : src === "ledger" ? "장부 합계" : src === "orders" ? "주문 기록 합산" : "자료 없음";
+  const fmtShort = (v) => v >= 1e8 ? (v / 1e8).toFixed(1).replace(/\.0$/, "") + "억" : v >= 1e4 ? Math.round(v / 1e4).toLocaleString() + "만" : Math.round(v).toLocaleString();
+
+  // 다른 화면·구역으로 가기
+  const goSec = (id) => { const el = document.getElementById(id); if (el) el.scrollIntoView({ behavior: "smooth", block: "start" }); };
+  const openAR = () => { save("frw_ledger_subtab", "ar"); setTab && setTab("ledger"); };
+  const openLedger = () => { save("frw_ledger_subtab", "monthly"); setTab && setTab("ledger"); };
+  const openAddOrder = () => { setShowOrderForm(true); setTimeout(() => goSec("dash-sec-orders"), 50); };
+
+  // 「확인할 일」 — 이 화면이 이미 계산해 둔 것 가운데 손봐야 할 것만 한 줄씩
+  const season = computeSeasonSignals(fabricIntakes, stock);
+  const costDrift = computeCostDrift(materials, laborItems, fabricIntakes, products);
+  const lowMarginCount = mValues.filter(v => v < 20).length;
+  const todoRows = [
+    unpaidCount > 0 && { key: "ar", text: "돈을 아직 못 받은 거래처", chip: `${unpaidCount}곳`, onClick: openAR },
+    overdueCount > 0 && { key: "overdue", text: "결제 예정일이 지난 판매", chip: `${overdueCount}건`, onClick: () => goSec("dash-sec-orders") },
+    costDrift.drifts.length > 0 && { key: "cost", text: "단가표와 실제 매입가가 벌어진 자재", chip: `${costDrift.drifts.length}개`, onClick: () => goSec("hm-sec-cost") },
+    lowMarginCount > 0 && { key: "margin", text: "마진이 20% 아래인 제품", chip: `${lowMarginCount}개`, onClick: () => goSec("dash-sec-margin") },
+    season.signals.length > 0 && { key: "season", text: "작년 이맘때보다 재고가 적은 자재", chip: `${season.signals.length}개`, mute: true, onClick: () => goSec("hm-sec-season") },
+  ].filter(Boolean);
+
+  // 「최근 청구」 — 장부에서 가장 최근 달의 청구를 그대로 읽어 보여 준다(읽기만 한다. 고치는 것은 장부 화면에서)
+  const ledgerYMs = Object.keys(ledgers || {}).filter(ym => /^\d{4}-\d{2}$/.test(ym) && ((ledgers[ym] && ledgers[ym].clients) || []).some(c => c && (c.name || "").trim())).sort();
+  const lastYM = ledgerYMs.length ? ledgerYMs[ledgerYMs.length - 1] : null;
+  const lastRows = lastYM
+    ? (ledgers[lastYM].clients || []).filter(c => c && (c.name || "").trim()).map((c, i) => ({
+        key: c.id != null ? c.id : i, name: c.name.trim(), status: c.status || "",
+        amt: parseFloat(c.total) || ((parseFloat(c.supply) || 0) + (parseFloat(c.tax) || 0)),
+      }))
+    : [];
+  const lastUnpaidN = lastRows.filter(r => r.status === "미입금").length;
+  const lastShown = [...lastRows.filter(r => r.status === "미입금"), ...lastRows.filter(r => r.status !== "미입금")].slice(0, 3);
+
+  // 화면 설정
+  const layoutCount = Object.keys(cardLayouts || {}).length;
+  const customized = layoutCount > 0 || hiddenKPIs.length > 0;
+  const KPI_NAMES = [["kpi_this_month", "이번 달 매출"], ["kpi_unpaid", "받을 돈"], ["kpi_cash", "현금 잔고"], ["kpi_profit", "순이익 예상"], ["kpi_year", "올해 총 매출"], ["kpi_top", "최다 매출 제품"], ["kpi_margin", "납품가 마진율"], ["kpi_fx", "원/달러 환율"]];
+  const toggleKPI = (key) => setHiddenKPIs(prev => prev.includes(key) ? prev.filter(k => k !== key) : [...prev, key]);
+  const expandIcon = <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M14 4h6v6M20 4l-7 7M10 20H4v-6M4 20l7-7"/></svg>;
+  const marginTone = (mv) => mv >= 26 ? "var(--positive)" : mv >= 20 ? "var(--warning)" : "var(--negative)";
+
+  return (
+    <div className="hm">
+      <style>{`
+        /* ── 홈(경영 대시보드) — 연회색 바탕 위 흰 카드 · 글자색 세 단계 · 강조는 주황 하나 ── */
+        .hm { display: flex; flex-direction: column; gap: 12px; font-variant-numeric: tabular-nums; }
+        .hm .card { padding: 20px; min-width: 0; }
+        .hm-h2 { margin: 0; font-size: 16px; line-height: 24px; font-weight: 700; color: var(--text1); letter-spacing: 0; }
+        .hm-cap { font-size: 12px; line-height: 18px; font-weight: 400; color: var(--text3); }
+        .hm canvas { max-width: 100%; }
+        .hm-head { display: flex; align-items: flex-start; gap: 12px; }
+        .hm-head > :first-child { flex: 0 1 auto; margin-right: auto; min-width: 0; }
+        .hm-actions { flex-shrink: 0; display: flex; align-items: center; gap: 8px; }
+        .hm-titlebtn { display: inline-flex; align-items: center; gap: 2px; border: 0; background: none; padding: 8px 0; margin: -8px 0; color: var(--text1); font-family: inherit; cursor: pointer; text-align: left; }
+        .hm-titlebtn svg { color: var(--text3); }
+        .hm-btn { height: 40px; min-height: 40px; padding: 0 14px; border: 0; border-radius: 12px; background: var(--surface2); color: var(--text2); font-size: 13px; font-weight: 600; font-family: inherit; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap; }
+        .hm-btn.on { background: var(--ink); color: var(--on-ink); }
+        .hm-btn.tonal { background: var(--accent-tonal); color: var(--accent-strong); }
+        .hm-btn.plain { background: none; }
+        .hm-btn.plain.on { background: var(--surface2); color: var(--text1); }
+        .hm-btn.danger { background: none; color: var(--negative-text); }
+        .hm-btn.sq { width: 40px; padding: 0; }
+        .hm-btn:disabled { opacity: 0.45; cursor: default; }
+        .hm .btn-primary.hm-fill { height: 40px; min-height: 40px; padding: 0 16px; font-size: 13px; white-space: nowrap; }
+        .hm-link { display: inline-flex; align-items: center; gap: 2px; min-height: 40px; border: 0; background: none; padding: 0; color: var(--accent-strong); font-size: 12px; font-weight: 600; font-family: inherit; cursor: pointer; white-space: nowrap; text-align: left; }
+        .hm-chip { flex-shrink: 0; font-size: 12px; line-height: 18px; font-weight: 700; color: var(--accent-strong); background: var(--accent-tonal); border-radius: 999px; padding: 3px 10px; white-space: nowrap; }
+        .hm-chip.mute { font-weight: 500; color: var(--text2); background: var(--surface2); }
+        .hm-chip.pos { font-weight: 600; color: var(--positive-text); background: var(--positive-bg); }
+        .hm-chip.neg { font-weight: 600; color: var(--negative-text); background: var(--negative-bg); }
+        .hm-chip.warn { font-weight: 600; color: var(--warning-text); background: var(--warning-bg); }
+        .hm-empty { display: flex; align-items: center; justify-content: center; text-align: center; min-height: 120px; color: var(--text3); font-size: 13px; line-height: 20px; }
+        .hm-empty.sm { min-height: 72px; }
+        .hm-grip { color: var(--text3); opacity: 0; transition: opacity 0.15s; }
+        .hm .rcard:hover > .hm-grip, .hm-grip.on { opacity: 1; }
+        .hm-grip.on { color: var(--accent); }
+        @media (hover: none) { .hm .rcard > div[style*="-resize"] { display: none !important; } }
+
+        /* 숫자 카드 */
+        .hm-stats { display: flex; flex-wrap: wrap; gap: 12px; align-items: stretch; }
+        .hm-stats:empty { display: none; }
+        .hm .hm-stat { position: relative; flex: 1 1 0; min-width: 150px; padding: 16px; display: flex; flex-direction: column; gap: 6px; overflow: hidden; container-type: inline-size; }
+        .hm-stat-label { font-size: 13px; line-height: 20px; font-weight: 500; color: var(--text2); padding-right: 24px; overflow-wrap: anywhere; }
+        .hm-stat-main { display: flex; align-items: center; gap: 10px; min-width: 0; }
+        .hm-stat-val { min-width: 0; font-size: 22px; line-height: 30px; font-weight: 700; color: var(--text1); white-space: nowrap; letter-spacing: -0.01em; }
+        .hm-stat-val small { font-size: 13px; font-weight: 500; color: var(--text2); margin-left: 2px; letter-spacing: 0; }
+        .hm-stat-val.txt { white-space: normal; font-size: 18px; line-height: 26px; word-break: keep-all; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+        .hm-stat-val.blank { color: var(--text3); }
+        @container (max-width: 172px) { .hm-stat-val { font-size: 18px; line-height: 26px; } .hm-stat-val.txt { font-size: 16px; line-height: 24px; } }
+        @container (max-width: 140px) { .hm-stat-val { font-size: 16px; line-height: 24px; } .hm-stat-val small { font-size: 12px; } }
+        @container (max-width: 134px) { .hm-stat-val { font-size: 14px; line-height: 22px; } .hm-stat-val small { font-size: 11px; } }
+        .hm-stat-note { font-size: 12px; line-height: 18px; font-weight: 500; color: var(--text3); }
+        .hm-stat-note.up { color: var(--positive-text); }
+        .hm-stat-sub { font-size: 12px; line-height: 18px; color: var(--text3); overflow-wrap: anywhere; }
+        .hm-stat-sub.neg { color: var(--negative-text); }
+        .hm-stat .hm-link { margin-top: auto; align-self: flex-start; margin-bottom: -8px; white-space: normal; line-height: 18px; }
+        .hm-hide { position: absolute; top: 8px; right: 8px; z-index: 3; width: 28px; height: 28px; min-height: 28px; border: 0; border-radius: 999px; background: var(--surface2); color: var(--text2); cursor: pointer; display: flex; align-items: center; justify-content: center; padding: 0; opacity: 0; transition: opacity 0.15s; }
+        .hm-stat:hover .hm-hide, .hm-hide:focus-visible { opacity: 1; }
+        @media (hover: none) { .hm-hide { display: none; } }
+        .hm-spark { display: none; }
+        .hm-spark-bars { height: 56px; display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 6px; align-items: end; }
+        .hm-spark-bars > i { display: block; border-radius: 4px 4px 0 0; background: var(--accent-tonal); background: color-mix(in srgb, var(--accent) 28%, var(--surface)); }
+        .hm-spark-bars > i.on { background: var(--accent); }
+        .hm-spark-x { display: flex; justify-content: space-between; margin-top: 4px; font-size: 12px; line-height: 18px; color: var(--text3); }
+
+        /* 월별 매출 + 오른쪽 목록 두 장 */
+        .hm-main { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 12px; align-items: stretch; }
+        .hm-flow { display: flex !important; flex-wrap: wrap; align-items: flex-start; }
+        .hm-flow > * { flex: 1 1 320px; }
+        .hm .hm-chart { position: relative; display: flex; flex-direction: column; gap: 12px; overflow: hidden; }
+        .hm-readout { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; font-size: 13px; line-height: 20px; color: var(--text2); }
+        .hm-readout b { font-weight: 700; color: var(--text1); }
+        .hm-readout b small { font-size: 12px; font-weight: 500; color: var(--text2); margin-left: 1px; }
+        .hm-bars { flex: 1 1 auto; min-height: 168px; display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 10px; padding-top: 24px; border-bottom: 1px solid var(--divider); }
+        .hm-bar-btn { position: relative; min-width: 0; min-height: 0; border: 0; background: none; padding: 0; cursor: pointer; font-family: inherit; }
+        .hm-bar { position: absolute; left: 0; right: 0; bottom: 0; border-radius: 8px 8px 0 0; background: var(--accent-tonal); background: color-mix(in srgb, var(--accent) 28%, var(--surface)); }
+        .hm-bar-btn.on .hm-bar { background: var(--accent); }
+        .hm-bar-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+        .hm-bar-val { position: absolute; left: 50%; bottom: 100%; transform: translateX(-50%); padding-bottom: 4px; font-size: 12px; line-height: 18px; font-weight: 700; color: var(--text1); white-space: nowrap; }
+        .hm-months { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 10px; margin-top: -4px; font-size: 12px; line-height: 18px; color: var(--text3); text-align: center; white-space: nowrap; }
+        .hm-months .on { color: var(--text1); font-weight: 700; }
+        .hm-monthin { display: flex; flex-direction: column; gap: 12px; padding-top: 16px; border-top: 1px solid var(--divider); }
+        .hm-monthgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(128px, 1fr)); gap: 8px; }
+        .hm-monthgrid label { display: block; font-size: 12px; line-height: 18px; font-weight: 500; color: var(--text2); margin-bottom: 4px; }
+        .hm-monthgrid label span { color: var(--text3); font-weight: 400; }
+        .hm-monthgrid input { width: 100%; height: 40px; font-size: 13px; padding: 0 10px; text-align: right; }
+        .hm-side { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+        .hm .hm-list { padding: 16px 20px 8px; display: flex; flex-direction: column; }
+        .hm .hm-list.grow { flex: 1 1 auto; }
+        .hm-listhead { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 8px; }
+        .hm-listhead > :first-child { margin-right: auto; min-width: 0; }
+        .hm-listhead .hm-link { min-height: 24px; padding: 8px 0; margin: -8px 0; }
+        .hm-row { width: 100%; min-height: 48px; display: flex; align-items: center; gap: 12px; padding: 6px 0; border: 0; border-top: 1px solid var(--divider); background: none; color: var(--text1); font-family: inherit; font-size: 13px; line-height: 20px; text-align: left; }
+        button.hm-row { cursor: pointer; }
+        .hm-row > .t { flex: 1 1 auto; min-width: 0; }
+        .hm-row > .t.one { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+        .hm-row > .amt { flex-shrink: 0; font-weight: 700; white-space: nowrap; }
+        .hm-row > .amt small { font-size: 12px; font-weight: 500; color: var(--text2); margin-left: 1px; }
+        .hm-row > .st { flex-shrink: 0; min-width: 58px; text-align: right; font-size: 12px; font-weight: 500; color: var(--text2); white-space: nowrap; }
+        .hm-row > .st.done { color: var(--positive-text); }
+        .hm-row > .st.todo { color: var(--accent-strong); font-weight: 700; }
+        .hm-row > svg { color: var(--text3); }
+
+        /* 바로가기 줄 · 화면 설정 */
+        .hm-tools { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
+        .hm-seg { display: inline-flex; gap: 4px; padding: 4px; border-radius: 16px; background: var(--surface); }
+        .hm-seg .hm-btn { background: none; font-weight: 500; }
+        .hm-seg .hm-btn.on { background: var(--surface2); color: var(--text1); font-weight: 700; }
+        .hm .hm-setup { display: flex; flex-direction: column; gap: 16px; }
+        .hm-setup-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+        .hm-setup p { margin: 0; font-size: 13px; line-height: 20px; color: var(--text2); }
+
+        /* 아래쪽 카드 묶음 */
+        .hm-fxref { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12px; line-height: 18px; color: var(--text3); }
+        .hm-fxref b { font-weight: 600; color: var(--text2); }
+        .hm-fxref .hm-chip { background: var(--surface); }
+        .hm-duo { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 12px; align-items: start; }
+        .hm-duo:empty { display: none; }
+        .hm-pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: 12px; align-items: start; }
+        .hm-tiles { display: flex; flex-wrap: wrap; gap: 8px; }
+        .hm-tile { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-height: 40px; padding: 8px 12px; border: 0; border-radius: 12px; background: var(--surface2); color: var(--text2); font-family: inherit; font-size: 12px; line-height: 18px; text-align: left; }
+        button.hm-tile { cursor: pointer; }
+        .hm-tile b { font-weight: 600; color: var(--text1); max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .hm-tile strong { font-weight: 700; color: var(--text1); }
+        .hm-tile .neg { color: var(--negative-text); }
+        .hm-drift { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--divider); }
+        .hm-drift .t { flex: 1 1 auto; min-width: 0; }
+        .hm-drift .n { font-size: 13px; line-height: 20px; font-weight: 500; color: var(--text1); }
+        .hm-drift .hm-cap b { font-weight: 600; color: var(--text1); }
+        .hm-drift .hm-cap > span { display: inline-block; }
+        .hm-drift .pct { flex-shrink: 0; font-size: 13px; font-weight: 700; white-space: nowrap; }
+        .hm-tag { display: inline-block; margin-right: 6px; padding: 1px 6px; border-radius: 4px; background: var(--surface2); color: var(--text2); font-size: 11px; line-height: 16px; font-weight: 600; }
+        .hm-legend { display: flex; gap: 16px; flex-wrap: wrap; font-size: 12px; line-height: 18px; color: var(--text2); }
+        .hm-legend span { display: inline-flex; align-items: center; gap: 6px; }
+        .hm-legend i { width: 8px; height: 8px; border-radius: 999px; }
+        .hm-mrow { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 0 12px; border-radius: 12px; background: var(--surface2); margin-bottom: 4px; transition: opacity 0.15s; }
+        .hm-mrow .grip { flex-shrink: 0; display: inline-flex; color: var(--text3); user-select: none; }
+        .hm-mrow .no { flex-shrink: 0; min-width: 18px; font-size: 12px; color: var(--text3); }
+        .hm-mrow .nm { flex: 1 1 0; min-width: 0; border: 0; background: none; padding: 0; min-height: 40px; font-family: inherit; font-size: 13px; font-weight: 500; color: var(--text1); cursor: pointer; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .hm-mrow .track { flex: 1.2 1 0; min-width: 56px; height: 8px; border-radius: 4px; background: var(--divider); overflow: hidden; }
+        .hm-mrow .track i { display: block; height: 100%; border-radius: 4px; transition: width 0.3s; }
+        .hm-mrow .pct { flex-shrink: 0; min-width: 46px; text-align: right; font-size: 13px; font-weight: 700; color: var(--text1); }
+        .hm-mrow .pct.neg { color: var(--negative-text); }
+        .hm-insert { height: 4px; border-radius: 4px; margin: 2px 0; background: var(--accent); }
+
+        /* 판매 기록 */
+        .hm-form { display: flex; flex-direction: column; gap: 8px; padding: 16px; border-radius: 16px; background: var(--surface2); margin-top: 16px; }
+        .hm-form .f4 { display: grid; grid-template-columns: 150px minmax(0, 1fr) 80px 130px; gap: 8px; }
+        .hm-form .f2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
+        .hm-form .f3 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr) auto; gap: 8px; align-items: end; }
+        .hm-form label { display: block; font-size: 12px; line-height: 18px; font-weight: 500; color: var(--text2); margin-bottom: 4px; }
+        .hm-form input, .hm-form select { width: 100%; min-width: 0; height: 44px; }
+        .hm-selbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 16px; padding: 8px 8px 8px 16px; border-radius: 12px; background: var(--accent-tonal); font-size: 13px; font-weight: 600; color: var(--text1); }
+        .hm-selbar .hm-btn { background: var(--surface); }
+        .hm-selbar .hm-btn.del { background: var(--negative); color: var(--on-ink); }
+        body.dark .hm-selbar .hm-btn.del { color: var(--ink); }
+        .hm-orders { margin-top: 16px; overflow-x: auto; }
+        .hm-orders th, .hm-orders td { padding: 10px 8px; }
+        .hm-orders tr.sel { background: var(--accent-tonal); }
+        .hm-orders tr.edit { background: var(--surface2); }
+        .hm-orders td input:not([type=checkbox]), .hm-orders td select { height: 40px; font-size: 13px; padding: 0 8px; min-width: 72px; }
+        .hm-ico { width: 40px; height: 40px; min-height: 40px; border: 0; border-radius: 12px; background: none; color: var(--text2); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; padding: 0; }
+        .hm-ico.neg { color: var(--negative-text); }
+        @media (hover: hover) { .hm-ico:hover, .hm-btn.plain:hover { background: var(--surface2); } }
+
+        /* ── 휴대폰: 큰 숫자 하나가 먼저, 나머지는 아래로 쌓는다 ── */
         @media (max-width: 768px) {
-          .dash-a { gap: 12px !important; }
-          .dash-a-row { gap: 10px; }
-          .dash-a .dash-kpi { padding: 14px !important; flex: 1 1 calc(50% - 5px) !important; min-width: calc(50% - 5px) !important; max-width: calc(50% - 5px) !important; border-radius: 20px !important; }
-          .dash-a .dash-kpi.dash-kpi-full-m { flex-basis: 100% !important; min-width: 100% !important; max-width: 100% !important; }
-          .dash-a .dash-kpi > div:first-of-type { margin-bottom: 8px !important; gap: 8px !important; }
-          .dash-kpi-ico { width: 30px; height: 30px; border-radius: 10px; }
-          .dash-kpi-ico svg { width: 15px; height: 15px; }
-          .dash-kpi-label { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-          .dash-a .kpi-card .kpi-val { font-size: clamp(14px, 4.2vw, 18px) !important; }
-          .dash-a .dash-kpi-full-m .kpi-val { font-size: clamp(20px, 6.4vw, 26px) !important; }
-          .dash-a .dash-kpi-sub { font-size: 11.5px !important; }
-          .dash-kpi-action { height: 36px; min-height: 36px; }
-          .dash-a-tabs { width: 100%; justify-content: space-between; }
-          .dash-a-tabs button { padding: 0 10px; flex: 1 1 auto; font-size: 12.5px; }
-        }`}</style>
-      {/* 리사이즈 중 정렬 기준선 오버레이 */}
+          .hm, .hm-stats, .hm-main, .hm-side, .hm-duo, .hm-pair { gap: 8px; }
+          .hm .hm-stat { flex: 1 1 calc(50% - 4px); min-width: calc(50% - 4px); width: auto !important; height: auto !important; padding: 14px !important; border-radius: 16px; overflow: hidden; }
+          .hm .hm-stat.wide { flex-basis: 100%; }
+          .hm-hide { display: none; }
+          .hm-head { flex-wrap: wrap; }
+          .hm-actions { margin-left: auto; }
+          .hm .hm-stat.hero { padding: 16px !important; border-radius: 20px; }
+          .hm-stat.hero .hm-stat-val { font-size: 26px; line-height: 34px; }
+          .hm-stat.hero .hm-stat-val small { font-size: 14px; }
+          .hm-stat.hero .hm-spark { display: block; margin-top: 6px; }
+          .hm-main { display: flex; flex-direction: column; }
+          .hm .hm-chart { order: 2; }
+          .hm-bars, .hm-months { gap: 6px; }
+          .hm-bars { min-height: 148px; }
+          .hm .hm-list { padding: 14px 16px 6px !important; }
+          .hm-btn, .hm .btn-primary.hm-fill { height: 44px; min-height: 44px; }
+          .hm-btn.sq { width: 44px; }
+          .hm-link { min-height: 44px; }
+          .hm-seg { display: flex; width: 100%; }
+          .hm-seg .hm-btn { flex: 1 1 0; padding: 0 4px; }
+          .hm-tools > .hm-btn { margin-left: auto; }
+          .hm-duo, .hm-pair { grid-template-columns: minmax(0, 1fr); }
+          .hm-mrow .track { flex: 0 0 64px; }
+          .hm-form .f4, .hm-form .f3 { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+          .hm-form .f2 { grid-template-columns: minmax(0, 1fr); }
+          .hm-form .f4 > :nth-child(1), .hm-form .f4 > :nth-child(2), .hm-form .f3 > input, .hm-form .f3 > .btn-primary { grid-column: 1 / -1; }
+          .hm-form .f3 > div:empty { display: none; }
+          .hm-ico { width: 44px; height: 44px; }
+        }
+        @media (max-width: 340px) { .hm .hm-stat { flex-basis: 100%; } }
+      `}</style>
+      {/* 크기 조절 중 맞춤선 */}
       {dragging && (
         <div style={{ position: "fixed", inset: 0, pointerEvents: "none", zIndex: 4 }}>
           {alignGuides.vLines.map((x, i) => {
             const dr = alignGuides.dragRect;
             const isAligned = dr && (Math.abs(dr.left - x) < 4 || Math.abs(dr.right - x) < 4);
-            return (
-              <div key={"v"+i} style={{
-                position: "absolute", left: x, top: 0, bottom: 0, width: 0,
-                borderLeft: isAligned ? "2px solid #DB6B2E" : "1px dashed rgba(219, 107, 46,0.45)",
-                boxShadow: isAligned ? "0 0 8px rgba(219,107,46,0.55)" : "none",
-                transition: "border-color 0.08s",
-              }}/>
-            );
+            return <div key={"v"+i} style={{ position: "absolute", left: x, top: 0, bottom: 0, width: 0, borderLeft: isAligned ? "2px solid var(--accent)" : "1px dashed var(--border)" }}/>;
           })}
           {alignGuides.hLines.map((y, i) => {
             const dr = alignGuides.dragRect;
             const isAligned = dr && (Math.abs(dr.top - y) < 4 || Math.abs(dr.bottom - y) < 4);
-            return (
-              <div key={"h"+i} style={{
-                position: "absolute", top: y, left: 0, right: 0, height: 0,
-                borderTop: isAligned ? "2px solid #DB6B2E" : "1px dashed rgba(219, 107, 46,0.45)",
-                boxShadow: isAligned ? "0 0 8px rgba(219,107,46,0.55)" : "none",
-                transition: "border-color 0.08s",
-              }}/>
-            );
+            return <div key={"h"+i} style={{ position: "absolute", top: y, left: 0, right: 0, height: 0, borderTop: isAligned ? "2px solid var(--accent)" : "1px dashed var(--border)" }}/>;
           })}
         </div>
       )}
-      {/* 레이아웃 컨트롤 바 — 왼쪽은 섹션 바로가기(알약 탭), 오른쪽은 레이아웃 상태·초기화 */}
-      <div className="no-print" style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:10,flexWrap:"wrap"}}>
-        <div className="dash-a-tabs" role="tablist" aria-label="대시보드 구역으로 이동">
+
+      {/* ① 주요 숫자 네 장 — 이번 달 매출 · 받을 돈 · 현금 잔고 · 순이익 예상 */}
+      <div id="dash-sec-kpi" className="hm-stats" aria-label="주요 숫자" style={{scrollMarginTop:90}}>
+        {kpi("kpi_this_month", "이번 달 매출", thisMonthSales>0?Math.round(thisMonthSales).toLocaleString()+"원":"—", subM, null, {
+          hero: true, note: monthNote,
+          spark: hasAnyData ? (
+            <div className="hm-spark" aria-hidden="true">
+              <div className="hm-spark-bars">{monthValues.map((v, i) => <i key={i} className={i === curIdx ? "on" : ""} style={{height: barPct(v) + "%"}}/>)}</div>
+              <div className="hm-spark-x"><span>1월</span><span>12월</span></div>
+            </div>
+          ) : null,
+          action: { label: "판매 추가", onClick: openAddOrder } })}
+        {kpi("kpi_unpaid", "받을 돈", Math.round(totalUnpaidAmt).toLocaleString()+"원", unpaidCount+"곳 · 장부 자동연동", totalUnpaidAmt>0?"var(--accent-strong)":null,
+          { action: { label: "거래처별 미수금 보기", onClick: openAR } })}
+        {kpi("kpi_cash", "현금 잔고", Math.round(cashTotal).toLocaleString()+"원", cashCount>0?cashCount+"개 계좌 합계":"등록된 계좌 없음", null)}
+        {(() => {
+          // 재무제표가 들어 있으면 그 구조로 낸 「세후 실 순이익 예상」을, 없으면 예전 「추정 매출이익」(제품 마진 평균)을 보여 준다
+          const pf = finContext(finance, thisYear, monthValues, yearlyRevenue);
+          const open = { label: pf.stmt ? "계산 내역 · 세금 보기" : "재무제표로 실 순이익 · 종소세 예상", onClick: () => setDetailView("profit") };
+          if (pf.stmt && pf.fc) {
+            const corp = pf.stmt.bizType === "법인", v = corp ? pf.fc.base.pre : pf.fc.tax.after;
+            const coK = pf.fc.co.on && !corp;
+            return kpi("kpi_profit", corp ? "예상 순이익 (세전)" : coK ? "내 몫 세후 실 순이익 예상" : "세후 실 순이익 예상", Math.round(v).toLocaleString() + "원",
+              corp ? `${pf.baseYear}년 재무제표 기준 · 매출 ${finEok(pf.fc.base.revenue)}원 예상`
+                : coK ? `${pf.baseYear}년 재무제표 기준 · 사업장 세전 ${finEok(pf.fc.base.pre)}원 × 내 몫 ${finPct(pf.fc.co.me)} − 내 종소세·지방세 ${finEok(pf.fc.tax.totalTax)}원`
+                : `${pf.baseYear}년 재무제표 기준 · 세전 ${finEok(pf.fc.base.pre)}원 − 종소세·지방세 ${finEok(pf.fc.tax.totalTax)}원`,
+              v > 0 ? null : "var(--negative-text)", { wideMobile: true, action: open });
+          }
+          return kpi("kpi_profit", "추정 매출이익", (yearSupply>0 && avgMarginMix>0)?Math.round(estimatedProfit).toLocaleString()+"원":"—", (yearSupply>0 && avgMarginMix>0)?`${thisYear}년 공급가 ${Math.round(yearSupply/10000).toLocaleString()}만원 × 마진 ${avgMarginMix.toFixed(1)}% (등급 비중 A50·B20·C20·D10 · 원가=원단+공임+관리비 · 운영비 미반영)`:"연매출 또는 제품 마진 입력 필요", (yearSupply>0 && avgMarginMix>0 && estimatedProfit<=0)?"var(--negative-text)":null, { wideMobile: true, action: open });
+        })()}
+      </div>
+
+      {/* ② 월별 매출 막대 그래프 + ③ 확인할 일 + ④ 최근 청구 */}
+      <div className={"hm-main" + (cardLayouts["sales"] ? " hm-flow" : "")}>
+        <section id="dash-sec-chart" className="card rcard hm-chart" data-card-key="sales" aria-label="월별 매출" style={{ ...cardLayoutStyle("sales"), scrollMarginTop: 90 }}>
+          <div className="hm-head">
+            <div>
+              <button type="button" className="hm-titlebtn" onClick={()=>setDetailView("sales")} title="매출 상세 화면 열기">
+                <h2 className="hm-h2">월별 매출</h2><Icon name="chevronRight" size={16}/>
+              </button>
+            </div>
+            <div className="hm-actions no-print">
+              <button type="button" className={"hm-btn" + (showMonthInput ? " on" : "")} onClick={()=>setShowMonthInput(v=>!v)}>
+                {showMonthInput ? "닫기" : <><Icon name="edit" size={14}/>직접 입력</>}
+              </button>
+              {hasAnyData && <button type="button" className="hm-btn sq" onClick={()=>setExpandedChart("sales")} title="크게 보기" aria-label="월별 매출 그래프 크게 보기">{expandIcon}</button>}
+            </div>
+          </div>
+          <div className="hm-cap" style={{marginTop: -8}}>{thisYear}년 누적 {totalYearRevenue>0?Math.round(totalYearRevenue).toLocaleString()+"원":"—"} · {yearSrcNote}</div>
+          {hasAnyData ? (<>
+            <div className="hm-readout" aria-live="polite">
+              <span>{selIdx + 1}월</span>
+              <b>{Math.round(monthValues[selIdx] || 0).toLocaleString()}<small>원</small></b>
+              <span className="hm-cap">{srcLabelOf(monthSource[selIdx])}</span>
+            </div>
+            <div className="hm-bars" role="group" aria-label={`${thisYear}년 1월부터 12월까지 월별 매출 막대 그래프. 막대를 누르면 그 달 금액이 나옵니다`}>
+              {monthValues.map((v, i) => (
+                <button key={i} type="button" className={"hm-bar-btn" + (i === selIdx ? " on" : "")} onClick={() => setSelMonth(i)} aria-pressed={i === selIdx}
+                  aria-label={`${i + 1}월 ${Math.round(v).toLocaleString()}원 · ${srcLabelOf(monthSource[i])}`} title={`${i + 1}월 ${Math.round(v).toLocaleString()}원 · ${srcLabelOf(monthSource[i])}`}>
+                  <span className="hm-bar" style={{height: barPct(v) + "%"}}>{i === selIdx && v > 0 && <span className="hm-bar-val">{fmtShort(v)}</span>}</span>
+                </button>
+              ))}
+            </div>
+            <div className="hm-months" aria-hidden="true">
+              {monthValues.map((_, i) => <span key={i} className={i === selIdx ? "on" : ""}>{i === selIdx ? `${i + 1}월` : i + 1}</span>)}
+            </div>
+          </>) : (
+            <div className="hm-empty" style={{flex: "1 1 auto", minHeight: 168}}>직접 입력하거나 주문 기록을 넣으면<br/>그래프가 나와요</div>
+          )}
+          {showMonthInput && (
+            <div className="hm-monthin">
+              <div className="hm-cap">월별 매출 직접 입력(원) — 넣은 달은 장부 합계·주문 기록 자동값 대신 이 값을 씁니다</div>
+              <div className="hm-monthgrid">
+                {months12.map(m=>{
+                  const ledgerVal = monthlyRevLedger[m] || 0;
+                  const orderVal = monthlyRevOrders[m] || 0;
+                  const autoVal = ledgerVal > 0 ? ledgerVal : orderVal;
+                  const autoSrc = ledgerVal > 0 ? "장부" : orderVal > 0 ? "주문" : "";
+                  return (
+                    <div key={m}>
+                      <label htmlFor={"hm-mi-" + m}>{+m.slice(5)}월{autoSrc && <span> · {autoSrc}</span>}</label>
+                      <input id={"hm-mi-" + m} type="number" placeholder={autoVal>0?Math.round(autoVal).toLocaleString()+"원":"-"}
+                        value={monthlySales[m]!==undefined&&monthlySales[m]!==""?monthlySales[m]:""}
+                        onChange={e=>setMonthlySales(prev=>({...prev,[m]:e.target.value===""?undefined:parseFloat(e.target.value)}))}/>
+                    </div>
+                  );
+                })}
+              </div>
+              <div style={{display:"flex",justifyContent:"flex-end"}}>
+                <button type="button" className="hm-btn danger" onClick={()=>setMonthlySales({})}>전체 초기화</button>
+              </div>
+            </div>
+          )}
+          <ResizeHandles keyName="sales" />
+        </section>
+
+        <div className="hm-side">
+          <section className="card hm-list" aria-label="확인할 일">
+            <h2 className="hm-h2" style={{marginBottom: 8}}>확인할 일</h2>
+            {todoRows.length === 0
+              ? <div className="hm-empty sm">지금 확인할 일이 없어요</div>
+              : todoRows.map(r => (
+                <button key={r.key} type="button" className="hm-row" onClick={r.onClick}>
+                  <span className="t">{r.text}</span>
+                  <span className={"hm-chip" + (r.mute ? " mute" : "")}>{r.chip}</span>
+                  <Icon name="chevronRight" size={16}/>
+                </button>
+              ))}
+          </section>
+
+          <section className="card hm-list grow" aria-label="최근 청구">
+            <div className="hm-listhead">
+              <div>
+                <h2 className="hm-h2">{lastYM ? `${+lastYM.slice(5)}월 청구` : "최근 청구"}</h2>
+                {lastYM && <div className="hm-cap">{lastYM.slice(0, 4)}년 장부 · 거래처 {lastRows.length}곳{lastUnpaidN > 0 ? ` · 미입금 ${lastUnpaidN}곳` : ""}</div>}
+              </div>
+              <button type="button" className="hm-link no-print" onClick={openLedger}>모두 보기</button>
+            </div>
+            {lastRows.length === 0
+              ? <div className="hm-empty sm">장부에 청구를 넣으면 여기에 보여요</div>
+              : lastShown.map(r => (
+                <div key={r.key} className="hm-row">
+                  <span className="t one">{r.name}</span>
+                  <span className="amt">{Math.round(r.amt).toLocaleString()}<small>원</small></span>
+                  <span className={"st" + (r.status === "입금완료" ? " done" : r.status === "미입금" ? " todo" : "")}>{r.status || "—"}</span>
+                </div>
+              ))}
+            {lastRows.length > lastShown.length && <div className="hm-cap" style={{padding: "8px 0", borderTop: "1px solid var(--divider)"}}>외 {lastRows.length - lastShown.length}곳은 장부에서</div>}
+          </section>
+        </div>
+      </div>
+
+      {/* 아래 내용 바로가기 + 화면 설정(카드 크기·숨김) */}
+      <div className="hm-tools no-print">
+        <div className="hm-seg" role="tablist" aria-label="대시보드 구역으로 이동">
           {[["dash-sec-kpi","요약"],["dash-sec-chart","매출 차트"],["dash-sec-margin","제품 마진"],["dash-sec-orders","판매 현황"]].map(([id, l]) => (
-            <button key={id} type="button" role="tab" aria-selected={dashSec === id} className={dashSec === id ? "on" : ""}
-              onClick={() => { setDashSec(id); const el = document.getElementById(id); if (el) el.scrollIntoView({ behavior: "smooth", block: "start" }); }}>{l}</button>
+            <button key={id} type="button" role="tab" aria-selected={dashSec === id} className={"hm-btn" + (dashSec === id ? " on" : "")}
+              onClick={() => { setDashSec(id); goSec(id); }}>{l}</button>
           ))}
         </div>
-        <span style={{flex:1}}/>
-        <div style={{fontSize:11,color:"var(--text3)",fontWeight:500}}>
-          {(Object.keys(cardLayouts || {}).length > 0 || (hiddenKPIs && hiddenKPIs.length > 0))
-            ? `사용자 지정 레이아웃 적용 중 (카드 ${Object.keys(cardLayouts).length}개${hiddenKPIs.length>0?`, 숨김 ${hiddenKPIs.length}개`:""})`
-            : "기본 레이아웃"}
-        </div>
-        <button
-          onClick={() => {
-            if (!window.confirm("경영 대시보드의 카드 크기와 숨김 설정을 모두 초기화할까요?\n변경한 레이아웃이 사라집니다.")) return;
-            setCardLayouts({});
-            setHiddenKPIs([]);
-            try { localStorage.removeItem("frw_card_layouts"); localStorage.removeItem("frw_hidden_kpis"); } catch {}
-          }}
-          disabled={Object.keys(cardLayouts || {}).length === 0 && (!hiddenKPIs || hiddenKPIs.length === 0)}
-          style={{
-            display:"inline-flex",alignItems:"center",gap:6,padding:"0 14px",height:36,borderRadius:999,
-            border:"none",background:"var(--surface)",color:"var(--text2)",boxShadow:"0 1px 2px rgba(20,24,40,0.05)",
-            fontSize:12,fontWeight:600,cursor:"pointer",fontFamily:"inherit",transition:"all 0.15s",
-            opacity: (Object.keys(cardLayouts || {}).length === 0 && (!hiddenKPIs || hiddenKPIs.length === 0)) ? 0.4 : 1,
-          }}
-          onMouseEnter={e => { if (!e.currentTarget.disabled) { e.currentTarget.style.borderColor = "#DB6B2E"; e.currentTarget.style.color = "#DB6B2E"; } }}
-          onMouseLeave={e => { e.currentTarget.style.borderColor = "var(--divider)"; e.currentTarget.style.color = "var(--text2)"; }}
-          title="모든 카드 크기와 숨김 KPI를 기본값으로 되돌리기"
-        >
-          <Icon name="refresh" size={13}/>레이아웃 초기화
+        <button type="button" className={"hm-btn plain" + (showSetup ? " on" : "")} aria-expanded={showSetup} onClick={() => setShowSetup(v => !v)}>
+          <Icon name="settings" size={14}/>화면 설정{hiddenKPIs.length > 0 && <span className="hm-chip">숨긴 카드 {hiddenKPIs.length}개</span>}
         </button>
       </div>
-      {showResizeHint && (
-        <div className="resize-hint" style={{display:"flex",alignItems:"center",gap:10,padding:"10px 14px",borderRadius:12,background:"rgba(219, 107, 46,0.08)",border:"1px solid rgba(219, 107, 46,0.2)",fontSize:13,color:"var(--text1)"}}>
-          <Icon name="lightbulb" size={16}/>
-          <span style={{flex:1}}>각 카드의 <b>우하단 ⤡ 핸들</b>을 드래그하면 자유롭게 크기를 조절할 수 있습니다. 더블클릭하면 초기화됩니다. KPI 카드 우상단 <b>✕</b>로 숨길 수 있어요.</span>
-          <button onClick={dismissResizeHint} style={{padding:"4px 10px",borderRadius:6,border:"1px solid var(--border)",background:"none",cursor:"pointer",fontSize:11,fontFamily:"inherit",color:"var(--text2)"}}>알겠어요</button>
-        </div>
-      )}
-      {hiddenKPIs.length > 0 && (
-        <div className="no-print" style={{display:"flex",alignItems:"center",gap:10,padding:"8px 14px",borderRadius:12,background:"rgba(219,107,46,0.08)",border:"1px solid rgba(219,107,46,0.20)",fontSize:12,color:"var(--text2)"}}>
-          <Icon name="eye" size={14}/>
-          <span style={{flex:1}}>숨긴 KPI 카드 <b style={{color:"var(--accent-strong)"}}>{hiddenKPIs.length}개</b>가 있습니다.</span>
-          <button onClick={showAllKPIs}
-            style={{padding:"5px 12px",borderRadius:8,border:"1.5px solid rgba(219,107,46,0.40)",background:"transparent",color:"var(--accent-strong)",fontSize:11,fontWeight:600,cursor:"pointer",fontFamily:"inherit"}}>모두 다시 보기</button>
-        </div>
-      )}
-      {/* 숫자 카드 — 평소엔 그대로 위에 두 줄. 펼친 듀오 가로(유리)에서는 오른쪽 「한눈에 보기」 칸으로 붙는다(영상처럼) */}
-      <div className="dash-a-side" aria-label="한눈에 보기">
-      <div className="dash-a-side-head" aria-hidden="true"><span>한눈에 보기</span><small>{new Date().getMonth() + 1}월 {new Date().getDate()}일</small></div>
-      <div id="dash-sec-kpi" className="dash-a-row" style={{scrollMarginTop:90}}>
-        {/* 이번 달 매출 — 첫 칸에 크게 (인사는 로그인 첫 화면이 맡는다) */}
-        {(() => {
-          const now = new Date();
-          const thisYM = `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,"0")}`;
-          // 판매 현황(이카운트 판매조회 기준)이 있으면 그 값, 없으면 장부 청구 합계 → 판매 기록
-          const salesM = salesYear && salesYear[thisYM] && salesYear[thisYM].count > 0 ? salesYear[thisYM] : null;
-          const thisMonthSales = salesM ? salesM.total : (monthlyRevLedger[thisYM] || 0) || (monthlyRevOrders[thisYM] || 0);
-          const subM = `${now.getFullYear()}년 ${now.getMonth()+1}월` + (salesM ? ` · 판매 현황 전표 ${salesM.count}건` : monthlyRevLedger[thisYM] ? " · 장부 기준" : "");
-          return kpi("kpi_this_month", "이번 달 매출", thisMonthSales>0?Math.round(thisMonthSales).toLocaleString()+"원":"—", subM, thisMonthSales>0?"var(--accent-strong)":null,
-            { icon: "calendar", grow: 1.3, big: true, action: { label: "+ 판매 추가", onClick: () => { setShowOrderForm(true); setTimeout(() => { const el = document.getElementById("dash-sec-orders"); if (el) el.scrollIntoView({ behavior: "smooth", block: "start" }); }, 50); } } });
-        })()}
-        {kpi("kpi_year", thisYear+"년 총 매출", totalYearRevenue>0?Math.round(totalYearRevenue).toLocaleString()+"원":"—", (() => { const n = monthSource.filter(x => x === "sales").length, o = monthSource.filter(x => x !== "sales" && x !== "none").length; return n && !o ? "판매 현황 기준" : n ? `판매 현황 ${n}개월 + 그 밖 ${o}개월` : "월별 입력 기준"; })(), null, { icon: "barChart" })}
-        {kpi("kpi_top", "최다 매출 제품", topProduct?topProduct[0]:"—", topProduct?Math.round(topProduct[1]).toLocaleString()+"원":"기록 없음", null, { icon: "star" })}
-        {kpi("kpi_margin", "납품가 마진율", avgMarginSell>0?avgMarginSell.toFixed(1)+"%":"—", avgMarginSell>0?(avgMarginSell<20?"하한선 20% 아래 · 현재 제품 기준":"현재 제품 기준 · 하한선 20%"):"현재 제품 기준", avgMarginSell>=26?"var(--positive-text)":avgMarginSell>=20?"var(--warning-text)":avgMarginSell>0?"var(--negative-text)":null, { ring: avgMarginSell > 0 ? avgMarginSell : 0, wideMobile: true })}
-      </div>
-      {(() => {
-        const now = new Date();
-        const thisYM = `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,"0")}`;
-        const thisMonthSales = (salesYear && salesYear[thisYM] && salesYear[thisYM].count > 0 ? salesYear[thisYM].total : 0) || (monthlyRevLedger[thisYM] || 0) || (monthlyRevOrders[thisYM] || 0);
-        const cashTotal = (accounts || []).reduce((s,a) => s + (parseFloat(a.balance)||0), 0);
-        const cashCount = (accounts || []).filter(a => (parseFloat(a.balance)||0) !== 0).length;
-        // 추정 매출이익 = 올해 매출(공급가 = 부가세 뺀 금액) × 등급 비중 반영 평균 마진율
-        //   판매 현황·장부 금액은 부가세 포함이라 ÷1.1. 직접 입력·판매 기록 달은 그대로.
-        //   인건비·임대료 같은 운영비는 빠져 있지 않다 → 순이익이 아니라 매출이익(원가 기준).
-        const yearSupply = monthValues.reduce((a, v, i) => a + ((monthSource[i] === "sales" || monthSource[i] === "ledger") ? v / 1.1 : v), 0);
-        const estimatedProfit = yearSupply * (avgMarginMix / 100);
-        return (
-          <div className="dash-a-row">
-            {kpi("kpi_unpaid", "총 미수금", Math.round(totalUnpaidAmt).toLocaleString()+"원", unpaidCount+"곳 (장부 자동연동)", null,
-              { hero: true, grow: 1.3, action: { label: "거래처별 미수금 보기", onClick: () => { save("frw_ledger_subtab", "ar"); setTab && setTab("ledger"); } } })}
-            {kpi("kpi_cash", "현금 잔고", Math.round(cashTotal).toLocaleString()+"원", cashCount>0?cashCount+"개 계좌 합계":"등록된 계좌 없음", cashTotal>0?"var(--positive-text)":null, { icon: "treasury" })}
-            {(() => {
-              // 재무제표가 들어 있으면 그 구조로 낸 「세후 실 순이익 예상」을, 없으면 예전 「추정 매출이익」(제품 마진 평균)을 보여 준다
-              const fx = finContext(finance, thisYear, monthValues, yearlyRevenue);
-              const open = { label: fx.stmt ? "계산 내역 · 세금 보기" : "재무제표로 실 순이익 · 종소세 예상", onClick: () => setDetailView("profit") };
-              if (fx.stmt && fx.fc) {
-                const corp = fx.stmt.bizType === "법인", v = corp ? fx.fc.base.pre : fx.fc.tax.after;
-                const coK = fx.fc.co.on && !corp;
-                return kpi("kpi_profit", corp ? "예상 순이익 (세전)" : coK ? "내 몫 세후 실 순이익 예상" : "세후 실 순이익 예상", Math.round(v).toLocaleString() + "원",
-                  corp ? `${fx.baseYear}년 재무제표 기준 · 매출 ${finEok(fx.fc.base.revenue)}원 예상`
-                    : coK ? `${fx.baseYear}년 재무제표 기준 · 사업장 세전 ${finEok(fx.fc.base.pre)}원 × 내 몫 ${finPct(fx.fc.co.me)} − 내 종소세·지방세 ${finEok(fx.fc.tax.totalTax)}원`
-                    : `${fx.baseYear}년 재무제표 기준 · 세전 ${finEok(fx.fc.base.pre)}원 − 종소세·지방세 ${finEok(fx.fc.tax.totalTax)}원`,
-                  v > 0 ? "var(--positive-text)" : "var(--negative-text)", { icon: "coins", wideMobile: true, action: open });
-              }
-              return kpi("kpi_profit", "추정 매출이익", (yearSupply>0 && avgMarginMix>0)?Math.round(estimatedProfit).toLocaleString()+"원":"—", (yearSupply>0 && avgMarginMix>0)?`${thisYear}년 공급가 ${Math.round(yearSupply/10000).toLocaleString()}만원 × 마진 ${avgMarginMix.toFixed(1)}% (등급 비중 A50·B20·C20·D10 · 원가=원단+공임+관리비 · 운영비 미반영)`:"연매출 또는 제품 마진 입력 필요", (yearSupply>0 && avgMarginMix>0)?(estimatedProfit>0?"var(--positive-text)":"var(--negative-text)"):null, { icon: "coins", wideMobile: true, action: open });
-            })()}
-            {(() => {
-              // 환율 카드 — 값/등락/갱신시각. 로딩·오류도 카드 안에서 그대로 알린다.
-              if (fxErr && !fx) return kpi("kpi_fx", "원/달러 환율", "—", `불러오지 못했습니다 · ${fxErr}`, "var(--negative-text)", { icon: "trendingUp", wideMobile: true });
-              if (!fx) return kpi("kpi_fx", "원/달러 환율", "…", "환율을 불러오는 중", null, { icon: "trendingUp", wideMobile: true });
-              const tail = `${fxUpdStr} 기준${fxLive ? " · 실시간" : " · 하루 1회 갱신"}${fx.stale ? " · 최신값 아님" : ""}`;
-              const sub = fxDiff === null
-                ? `1 USD 기준 · ${tail}`
-                : `${fxFlat ? "보합" : `${fxUp ? "▲" : "▼"} ${Math.abs(fxDiff).toFixed(2)}원 (${fxUp ? "+" : "−"}${Math.abs(fxPct).toFixed(2)}%)`} · ${fxBasis} · ${tail}`;
-              // 값은 다른 KPI 카드와 같은 기본 글자색. 등락 방향은 ▲▼로 충분히 읽힌다.
-              return kpi("kpi_fx", "원/달러 환율",
-                `${fxKrw.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}원`,
-                sub,
-                null, { icon: "trendingUp", wideMobile: true });
-            })()}
+      {showSetup && (
+        <div className="card hm-setup no-print">
+          <div>
+            <h2 className="hm-h2">숫자 카드 고르기</h2>
+            <div className="hm-cap" style={{marginBottom: 8}}>누르면 홈에서 숨기거나 다시 보입니다.</div>
+            <div className="hm-setup-row">
+              {KPI_NAMES.map(([k, l]) => {
+                const shown = !hiddenKPIs.includes(k);
+                return <button key={k} type="button" className={"hm-btn" + (shown ? " tonal" : "")} aria-pressed={shown} onClick={() => toggleKPI(k)}>{shown && <Icon name="check" size={14}/>}{l}</button>;
+              })}
+              {hiddenKPIs.length > 0 && <button type="button" className="hm-btn plain" onClick={showAllKPIs}>모두 다시 보기</button>}
+            </div>
           </div>
-        );
-      })()}
+          <div>
+            <h2 className="hm-h2">카드 크기</h2>
+            <div className="hm-setup-row" style={{marginTop: 8}}>
+              <p style={{marginRight: "auto"}}>
+                {customized
+                  ? `사용자 지정 레이아웃 적용 중 (카드 ${layoutCount}개${hiddenKPIs.length>0?`, 숨김 ${hiddenKPIs.length}개`:""})`
+                  : "기본 레이아웃"}
+              </p>
+              <button type="button" className="hm-btn"
+                onClick={() => {
+                  if (!window.confirm("경영 대시보드의 카드 크기와 숨김 설정을 모두 초기화할까요?\n변경한 레이아웃이 사라집니다.")) return;
+                  setCardLayouts({});
+                  setHiddenKPIs([]);
+                  try { localStorage.removeItem("frw_card_layouts"); localStorage.removeItem("frw_hidden_kpis"); } catch {}
+                }}
+                disabled={!customized}
+                title="모든 카드 크기와 숨긴 카드를 처음 상태로 되돌리기">
+                <Icon name="refresh" size={14}/>레이아웃 초기화
+              </button>
+            </div>
+            {showResizeHint && (
+              <div className="hm-setup-row resize-hint" style={{marginTop: 8}}>
+                <p style={{flex: "1 1 240px"}}>마우스로 카드의 <b>오른쪽 아래 모서리</b>를 끌면 크기를 바꿀 수 있습니다. 모서리를 두 번 누르면 원래 크기로 돌아갑니다. 숫자 카드는 마우스를 올리면 나오는 오른쪽 위 닫기 단추로도 숨길 수 있어요.</p>
+                <button type="button" className="hm-btn" onClick={dismissResizeHint}>알겠어요</button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 더 보는 숫자 — 올해 총 매출 · 최다 매출 제품 · 납품가 마진율 · 환율 */}
+      <div className="hm-stats" aria-label="더 보는 숫자">
+        {kpi("kpi_year", thisYear+"년 총 매출", totalYearRevenue>0?Math.round(totalYearRevenue).toLocaleString()+"원":"—", yearSrcNote, null)}
+        {kpi("kpi_top", "최다 매출 제품", topProduct?topProduct[0]:"—", topProduct?Math.round(topProduct[1]).toLocaleString()+"원":"기록 없음", null)}
+        {kpi("kpi_margin", "납품가 마진율", avgMarginSell>0?avgMarginSell.toFixed(1)+"%":"—", avgMarginSell>0?(avgMarginSell<20?"하한선 20% 아래 · 현재 제품 기준":"현재 제품 기준 · 하한선 20%"):"현재 제품 기준", (avgMarginSell>0 && avgMarginSell<20)?"var(--negative-text)":null, { ring: avgMarginSell > 0 ? avgMarginSell : 0, ringColor: avgMarginSell > 0 ? marginTone(avgMarginSell) : null, wideMobile: true })}
+        {(() => {
+          // 환율 카드 — 값/등락/갱신시각. 로딩·오류도 카드 안에서 그대로 알린다.
+          if (fxErr && !fx) return kpi("kpi_fx", "원/달러 환율", "—", `불러오지 못했습니다 · ${fxErr}`, null, { wideMobile: true, subTone: "neg" });
+          if (!fx) return kpi("kpi_fx", "원/달러 환율", "…", "환율을 불러오는 중", null, { wideMobile: true });
+          const tail = `${fxUpdStr} 기준${fxLive ? " · 실시간" : " · 하루 1회 갱신"}${fx.stale ? " · 최신값 아님" : ""}`;
+          const sub = fxDiff === null
+            ? `1 USD 기준 · ${tail}`
+            : `${fxFlat ? "보합" : `${fxUp ? "▲" : "▼"} ${Math.abs(fxDiff).toFixed(2)}원 (${fxUp ? "+" : "−"}${Math.abs(fxPct).toFixed(2)}%)`} · ${fxBasis} · ${tail}`;
+          return kpi("kpi_fx", "원/달러 환율",
+            `${fxKrw.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}원`,
+            sub, null, { wideMobile: true });
+        })()}
       </div>
       {/* 참고 통화 — USD 외 결제 통화가 있을 때만 (원단·부자재 수입 대금 환산용) */}
       {fx && fx.rates && (
-        <div className="no-print" style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", fontSize: 12, color: "var(--text3)" }}>
-          <span style={{ fontWeight: 600, color: "var(--text2)" }}>참고</span>
+        <div className="hm-fxref no-print">
+          <b>참고</b>
           {[["JPY", "100엔", 100], ["CNY", "1위안", 1], ["EUR", "1유로", 1]].map(([code, label, mult]) => {
             const r = fx.rates[code];
             if (!r) return null;
             const krwPer = (fx.rates.KRW / r) * mult;
-            return (
-              <span key={code} style={{ padding: "2px 9px", borderRadius: 999, background: "var(--surface2)", border: "1px solid var(--border)", fontWeight: 500 }}>
-                {label} {krwPer.toLocaleString(undefined, { maximumFractionDigits: 1 })}원
-              </span>
-            );
+            return <span key={code} className="hm-chip mute">{label} {krwPer.toLocaleString(undefined, { maximumFractionDigits: 1 })}원</span>;
           })}
-          <span style={{ opacity: 0.7 }}>· {fxLive ? "장중 실시간 시세" : "시장 환율"} · 실제 결제 환율은 은행 고시 기준</span>
+          <span>{fxLive ? "장중 실시간 시세" : "시장 환율"} · 실제 결제 환율은 은행 고시 기준</span>
         </div>
       )}
-      <div className="dash-a-duo">
+
+      <div className="hm-duo">
       {/* ─── 시즌 발주 시그널: 작년 이맘때 매입량 vs 현재 재고 ─── */}
-      {(() => {
-        const { months, signals } = computeSeasonSignals(fabricIntakes, stock);
-        if (signals.length === 0) return null;
-        return (
-          <div className="card" style={{ borderLeft: "3px solid var(--positive)", padding: "16px 20px" }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
-              <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text1)" }}>
-                <Icon name="calendar" size={15} style={{ marginRight: 6, verticalAlign: "-2px" }}/>시즌 발주 시그널
+      {season.signals.length > 0 && (
+        <section id="hm-sec-season" className="card" aria-label="시즌 발주 시그널" style={{scrollMarginTop: 90}}>
+          <h2 className="hm-h2">시즌 발주 시그널</h2>
+          <div className="hm-cap" style={{marginBottom: 12}}>작년 {season.months.map(x => +x.slice(5)).join("·")}월 매입량 기준 — 재고가 그 절반 미만인 품목</div>
+          <div className="hm-tiles">
+            {season.signals.map(sg => (
+              <div key={sg.name} className="hm-tile">
+                <b>{sg.name}</b>
+                <span>작년 {Math.round(sg.lastQty).toLocaleString()}{sg.unit}</span>
+                <strong className={sg.curStock !== null && sg.curStock <= 0 ? "neg" : ""}>
+                  현재 {sg.curStock === null ? "재고 미등록" : Math.round(sg.curStock).toLocaleString() + (sg.unit || "")}
+                </strong>
               </div>
-              <span style={{ fontSize: 11, color: "var(--text3)" }}>작년 {months.map(x => +x.slice(5)).join("·")}월 매입량 기준 — 재고가 그 절반 미만인 품목</span>
-            </div>
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-              {signals.map(sg => (
-                <div key={sg.name} style={{ padding: "8px 12px", borderRadius: 12, border: "1px solid rgba(24,165,165,0.3)", background: "rgba(24,165,165,0.06)", fontSize: 12, display: "flex", alignItems: "center", gap: 8 }}>
-                  <span style={{ fontWeight: 600, color: "var(--text1)", maxWidth: 200, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{sg.name}</span>
-                  <span style={{ color: "var(--text3)", fontVariantNumeric: "tabular-nums" }}>작년 {Math.round(sg.lastQty).toLocaleString()}{sg.unit}</span>
-                  <span style={{ fontWeight: 700, fontVariantNumeric: "tabular-nums", color: sg.curStock !== null && sg.curStock <= 0 ? "var(--negative-text)" : "var(--positive-text)" }}>
-                    현재 {sg.curStock === null ? "재고 미등록" : Math.round(sg.curStock).toLocaleString() + (sg.unit || "")}
-                  </span>
-                </div>
-              ))}
-            </div>
-            <div style={{ fontSize: 11, color: "var(--text3)", marginTop: 8 }}>작년 같은 시기에 많이 샀던 자재입니다 — 발주 타이밍을 검토하세요.</div>
+            ))}
           </div>
-        );
-      })()}
+          <div className="hm-cap" style={{marginTop: 12}}>작년 같은 시기에 많이 샀던 자재입니다 — 발주 타이밍을 검토하세요.</div>
+        </section>
+      )}
       {/* ─── 원가 레이더: 실매입가 vs 단가표 괴리 + 마진 침식 경보 ─── */}
       {(() => {
-        const { drifts, impacts } = computeCostDrift(materials, laborItems, fabricIntakes, products);
+        const { drifts, impacts } = costDrift;
         if (drifts.length === 0) return null; // 괴리 3% 미만 → 조용히 숨김
         const applyDrift = (d) => {
           const newPrice = Math.round(d.actualPrice);
@@ -9170,263 +9372,174 @@ function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, 
         const fmtW = (n) => Math.round(n).toLocaleString();
         const worst = impacts[0];
         return (
-          <div className="card" style={{ borderLeft: "3px solid var(--negative)", padding: "18px 20px" }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", marginBottom: 4 }}>
-              <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text1)", display: "flex", alignItems: "center", gap: 8 }}>
-                <Icon name="alert" size={16}/>원가 레이더
-                <span style={{ fontSize: 11, fontWeight: 600, color: "var(--negative-text)", background: "rgba(240,68,82,0.1)", padding: "2px 8px", borderRadius: 999 }}>{drifts.length}개 자재 괴리</span>
-              </div>
-              <span style={{ fontSize: 11, color: "var(--text3)" }}>최근 90일 실매입가 vs 단가표 (±3% 이상만 표시)</span>
+          <section id="hm-sec-cost" className="card" aria-label="원가 레이더" style={{scrollMarginTop: 90}}>
+            <div className="hm-head" style={{alignItems: "center"}}>
+              <h2 className="hm-h2">원가 레이더</h2>
+              <span className="hm-chip neg">{drifts.length}개 자재 괴리</span>
             </div>
-            <div style={{ fontSize: 12, color: "var(--text2)", marginBottom: 12 }}>
+            <div className="hm-cap">최근 90일 실매입가 vs 단가표 (±3% 이상만 표시)</div>
+            <p style={{ margin: "8px 0 12px", fontSize: 13, lineHeight: "20px", color: "var(--text2)" }}>
               단가표에 등록된 기준가와 실제 매입가가 벌어졌습니다.
               {worst && worst.deltaM < 0 && <> 이대로면 <b style={{ color: "var(--text1)" }}>{worst.name}</b> 실질 마진이 <b style={{ color: "var(--negative-text)" }}>{worst.curM.toFixed(1)}% → {worst.realM.toFixed(1)}%</b>로 떨어집니다.</>}
-            </div>
+            </p>
             {/* 자재별 괴리 */}
-            <div style={{ overflowX: "auto" }}>
-              <table style={{ width: "100%", fontSize: 12, fontVariantNumeric: "tabular-nums" }}>
-                <thead><tr style={{ color: "var(--text3)" }}>
-                  <th style={{ textAlign: "left", padding: "6px 8px", fontWeight: 600 }}>자재/공임</th>
-                  <th style={{ textAlign: "right", padding: "6px 8px", fontWeight: 600 }}>단가표</th>
-                  <th style={{ textAlign: "right", padding: "6px 8px", fontWeight: 600 }}>실매입가(가중평균)</th>
-                  <th style={{ textAlign: "right", padding: "6px 8px", fontWeight: 600 }}>괴리</th>
-                  <th style={{ textAlign: "right", padding: "6px 8px", fontWeight: 600 }}>최근 매입</th>
-                  <th style={{ width: 70 }}/>
-                </tr></thead>
-                <tbody>
-                  {drifts.slice(0, 6).map(d => (
-                    <tr key={d.kind + d.id} style={{ borderTop: "1px solid var(--divider)" }}>
-                      <td style={{ padding: "7px 8px", fontWeight: 500, color: "var(--text1)" }}>
-                        <span style={{ fontSize: 11, fontWeight: 700, padding: "1px 5px", borderRadius: 4, marginRight: 6, background: d.kind === "material" ? "rgba(219,107,46,0.12)" : "rgba(20,165,165,0.12)", color: d.kind === "material" ? "var(--accent-strong)" : "var(--positive-text)" }}>{d.kind === "material" ? "자재" : "공임"}</span>
-                        {d.name}
-                      </td>
-                      <td style={{ textAlign: "right", padding: "7px 8px", color: "var(--text2)" }}>{fmtW(d.basePrice)}원</td>
-                      <td style={{ textAlign: "right", padding: "7px 8px", fontWeight: 600, color: "var(--text1)" }}>{fmtW(d.actualPrice)}원</td>
-                      <td style={{ textAlign: "right", padding: "7px 8px", fontWeight: 700, color: d.pct > 0 ? "var(--negative-text)" : "var(--positive-text)" }}>{d.pct > 0 ? "▲" : "▼"} {Math.abs(d.pct).toFixed(1)}%</td>
-                      <td style={{ textAlign: "right", padding: "7px 8px", color: "var(--text3)", whiteSpace: "nowrap" }}>{d.lastDate.slice(5)} · {d.count}건</td>
-                      <td style={{ textAlign: "right", padding: "7px 4px" }}>
-                        <button onClick={() => applyDrift(d)} title="단가표 가격을 실매입가로 업데이트"
-                          style={{ padding: "4px 10px", fontSize: 11, fontWeight: 600, color: "var(--accent-strong)", background: "transparent", border: "1.5px solid rgba(219,107,46,0.4)", borderRadius: 6, cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap" }}>반영</button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-              {drifts.length > 6 && <div style={{ fontSize: 11, color: "var(--text3)", padding: "6px 8px" }}>외 {drifts.length - 6}건 — 단가표 탭에서 확인</div>}
+            <div>
+              {drifts.slice(0, 6).map(d => (
+                <div key={d.kind + d.id} className="hm-drift">
+                  <div className="t">
+                    <div className="n"><span className="hm-tag">{d.kind === "material" ? "자재" : "공임"}</span>{d.name}</div>
+                    <div className="hm-cap"><span>단가표 {fmtW(d.basePrice)}원 → 실매입가 <b>{fmtW(d.actualPrice)}원</b></span> <span>(가중평균 · 최근 매입 {d.lastDate.slice(5)} · {d.count}건)</span></div>
+                  </div>
+                  <span className="pct" style={{ color: d.pct > 0 ? "var(--negative-text)" : "var(--text2)" }}>{d.pct > 0 ? "▲" : "▼"} {Math.abs(d.pct).toFixed(1)}%</span>
+                  <button type="button" className="hm-btn tonal no-print" onClick={() => applyDrift(d)} title="단가표 가격을 실매입가로 업데이트">반영</button>
+                </div>
+              ))}
+              {drifts.length > 6 && <div className="hm-cap" style={{ padding: "8px 0", borderTop: "1px solid var(--divider)" }}>외 {drifts.length - 6}건 — 단가표 탭에서 확인</div>}
             </div>
             {/* 제품별 마진 영향 */}
             {impacts.length > 0 && (
-              <div style={{ marginTop: 12, paddingTop: 12, borderTop: "1px dashed var(--divider)" }}>
-                <div style={{ fontSize: 11, fontWeight: 600, color: "var(--text3)", textTransform: "uppercase", letterSpacing: 0.4, marginBottom: 6 }}>제품별 실질 마진 (납품가 유지 가정)</div>
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+              <div style={{ marginTop: 12, paddingTop: 12, borderTop: "1px solid var(--divider)" }}>
+                <div className="hm-cap" style={{ fontWeight: 500, color: "var(--text2)", marginBottom: 8 }}>제품별 실질 마진 (납품가 유지 가정)</div>
+                <div className="hm-tiles">
                   {impacts.slice(0, 6).map(im => (
-                    <button key={im.id} onClick={() => { setActiveProdId(im.id); setTab("calc"); }} title="단가 계산기에서 열기"
-                      style={{ display: "flex", alignItems: "center", gap: 8, padding: "7px 12px", borderRadius: 12, border: "1px solid var(--border)", background: "var(--surface2)", cursor: "pointer", fontFamily: "inherit", fontSize: 12 }}>
-                      <span style={{ fontWeight: 600, color: "var(--text1)", maxWidth: 160, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{im.name}</span>
-                      <span style={{ color: "var(--text3)", fontSize: 11 }}>{im.grade}급</span>
-                      <span style={{ fontVariantNumeric: "tabular-nums", fontWeight: 700, color: im.deltaM < 0 ? "var(--negative-text)" : "var(--positive-text)" }}>
-                        {im.curM.toFixed(1)}% → {im.realM.toFixed(1)}%
-                      </span>
+                    <button type="button" key={im.id} className="hm-tile" onClick={() => { setActiveProdId(im.id); setTab("calc"); }} title="단가 계산기에서 열기">
+                      <b style={{ maxWidth: 160 }}>{im.name}</b>
+                      <span>{im.grade}급</span>
+                      <strong className={im.deltaM < 0 ? "neg" : ""}>{im.curM.toFixed(1)}% → {im.realM.toFixed(1)}%</strong>
                     </button>
                   ))}
                 </div>
-                <div style={{ fontSize: 11, color: "var(--text3)", marginTop: 8 }}>
+                <div className="hm-cap" style={{ marginTop: 8 }}>
                   제품을 누르면 단가 계산기로 이동합니다. 인상이 필요하면 계산기 탭의 <b>인상 시뮬레이터</b>로 시나리오를 비교하세요.
                 </div>
               </div>
             )}
-          </div>
+          </section>
         );
       })()}
       </div>
-      <div id="dash-sec-chart" style={{display:"flex",flexWrap:"wrap",gap:16,alignItems:"stretch",scrollMarginTop:90}}>
-        <div className="card rcard" data-card-key="sales" style={{ ...cardLayoutStyle("sales"), position: "relative", minWidth: 280, flex: cardLayouts["sales"] ? "0 0 auto" : "1 1 380px", overflow: "hidden" }}>
-          <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:14,gap:6}}>
-            <div onClick={()=>setDetailView("sales")} title="클릭하여 상세 페이지 열기"
-              style={{fontSize:13,fontWeight:600,color:"var(--text1)",cursor:"pointer",display:"flex",alignItems:"center",gap:4}}>
-              <Icon name="trendingUp" size={14} style={{marginRight:6}}/>{thisYear}년 월별 매출 추이 <span style={{fontSize:11,color:"var(--text3)",fontWeight:500}}>›</span>
-            </div>
-            <div style={{display:"flex",gap:6}}>
-              <button onClick={()=>setShowMonthInput(v=>!v)} style={{fontSize:12,fontWeight:500,color:"var(--text2)",background:"none",border:"1px solid var(--border)",borderRadius:8,padding:"4px 10px",cursor:"pointer",fontFamily:"inherit"}}>
-                {showMonthInput?"닫기":<span style={{display:"inline-flex",alignItems:"center",gap:4}}><Icon name="edit" size={12}/>직접 입력</span>}
-              </button>
-              {hasAnyData && <button onClick={()=>setExpandedChart("sales")} title="확대 보기" style={{width:30,height:30,fontSize:13,color:"var(--text2)",background:"none",border:"1px solid var(--border)",borderRadius:8,cursor:"pointer",fontFamily:"inherit",display:"flex",alignItems:"center",justifyContent:"center",padding:0}}>⤢</button>}
-            </div>
+
+      {/* 제품군별 매출 비중 + 제품별 마진율 */}
+      <div className={"hm-pair" + (cardLayouts["pie"] || cardLayouts["margin"] ? " hm-flow" : "")}>
+        <section className="card rcard" data-card-key="pie" aria-label="제품군별 매출 비중" style={{ ...cardLayoutStyle("pie"), position: "relative", overflow: "hidden" }}>
+          <div className="hm-head" style={{marginBottom: 12}}>
+            <h2 className="hm-h2">제품군별 매출 비중</h2>
+            {prodLabels.length>0 && <button type="button" className="hm-btn sq no-print" onClick={()=>setExpandedChart("pie")} title="크게 보기" aria-label="제품군별 매출 비중 크게 보기">{expandIcon}</button>}
           </div>
-          <div style={{height:cardLayouts["sales"]?Math.max(120, cardLayouts["sales"].height - 80):200,position:"relative"}}>
-            {hasAnyData?<canvas ref={salesRef}/>:<div style={{display:"flex",alignItems:"center",justifyContent:"center",height:"100%",color:"var(--text3)",fontSize:13,textAlign:"center"}}>직접 입력 또는<br/>주문 기록을 추가하세요</div>}
-          </div>
-          {showMonthInput&&(
-            <div style={{marginTop:16,borderTop:"0.5px solid var(--divider)",paddingTop:14}}>
-              <div style={{fontSize:11,fontWeight:600,color:"var(--text3)",textTransform:"uppercase",letterSpacing:0.5,marginBottom:10}}>월별 매출 직접 입력 (원) — 입력 시 장부 합계/주문 기록 자동값을 덮어씁니다</div>
-              <div style={{display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:6}}>
-                {months12.map(m=>{
-                  const ledgerVal = monthlyRevLedger[m] || 0;
-                  const orderVal = monthlyRevOrders[m] || 0;
-                  const autoVal = ledgerVal > 0 ? ledgerVal : orderVal;
-                  const autoSrc = ledgerVal > 0 ? "장부" : orderVal > 0 ? "주문" : "";
-                  return (
-                    <div key={m}>
-                      <div style={{fontSize:11,fontWeight:500,color:"var(--text2)",marginBottom:4,textAlign:"center"}}>
-                        {m.slice(5)}월
-                        {autoSrc && <span style={{fontSize:11,color:autoSrc==="장부"?"var(--accent-strong)":"var(--text3)",marginLeft:4,fontWeight:600}}>· {autoSrc}</span>}
-                      </div>
-                      <input type="number" placeholder={autoVal>0?Math.round(autoVal).toLocaleString()+"원":"-"}
-                        value={monthlySales[m]!==undefined&&monthlySales[m]!==""?monthlySales[m]:""}
-                        onChange={e=>setMonthlySales(prev=>({...prev,[m]:e.target.value===""?undefined:parseFloat(e.target.value)}))}
-                        style={{height:36,fontSize:12,padding:"0 8px",textAlign:"right"}}/>
-                    </div>
-                  );
-                })}
-              </div>
-              <div style={{display:"flex",gap:8,marginTop:10}}>
-                <div style={{fontSize:11,color:"var(--text3)",display:"flex",gap:14,flexWrap:"wrap",alignItems:"center"}}>
-                  <span style={{display:"inline-flex",alignItems:"center",gap:5}}><span style={{width:12,height:12,borderRadius:3,background:"rgba(71,85,105,0.85)",display:"inline-block"}}/>직접 입력</span>
-                  <span style={{display:"inline-flex",alignItems:"center",gap:5}}><span style={{width:12,height:12,borderRadius:3,background:"rgba(219,107,46,0.78)",display:"inline-block"}}/><span style={{display:"inline-flex",alignItems:"center",gap:6,verticalAlign:"middle"}}><Icon name="ledger" size={14}/>장부 합계</span></span>
-                  <span style={{display:"inline-flex",alignItems:"center",gap:5}}><span style={{width:12,height:12,borderRadius:3,background:"rgba(71,85,105,0.45)",display:"inline-block"}}/>주문 자동합산</span>
-                </div>
-                <div style={{flex:1}}/>
-                <button onClick={()=>setMonthlySales({})} style={{fontSize:11,color:"var(--negative-text)",background:"none",border:"none",cursor:"pointer",fontFamily:"inherit"}}>전체 초기화</button>
-              </div>
-            </div>
-          )}
-          <ResizeHandles keyName="sales" />
-        </div>
-        <div className="card rcard" data-card-key="pie" style={{ ...cardLayoutStyle("pie"), position: "relative", minWidth: 240, flex: cardLayouts["pie"] ? "0 0 auto" : "1 1 320px", overflow: "hidden" }}>
-          <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:14,gap:6}}>
-            <div style={{fontSize:13,fontWeight:600,color:"var(--text1)"}}><Icon name="pieChart" size={14} style={{marginRight:6}}/>제품군별 매출 비중</div>
-            <div style={{display:"flex",gap:6}}>
-              {prodLabels.length>0 && <button onClick={()=>setExpandedChart("pie")} title="확대 보기" style={{width:30,height:30,fontSize:13,color:"var(--text2)",background:"none",border:"1px solid var(--border)",borderRadius:8,cursor:"pointer",fontFamily:"inherit",display:"flex",alignItems:"center",justifyContent:"center",padding:0}}>⤢</button>}
-            </div>
-          </div>
-          <div style={{height:cardLayouts["pie"]?Math.max(120, cardLayouts["pie"].height - 60):200,position:"relative"}}>
-            {prodLabels.length>0?<canvas ref={pieRef}/>:<div style={{display:"flex",alignItems:"center",justifyContent:"center",height:"100%",color:"var(--text3)",fontSize:13,textAlign:"center"}}>주문 기록을 추가하면<br/>그래프가 표시됩니다</div>}
+          <div style={{height:cardLayouts["pie"]?Math.max(120, cardLayouts["pie"].height - 100):200,position:"relative"}}>
+            {prodLabels.length>0?<canvas ref={pieRef}/>:<div className="hm-empty" style={{height:"100%"}}>주문 기록을 추가하면<br/>그래프가 표시됩니다</div>}
           </div>
           <ResizeHandles keyName="pie" />
-        </div>
-      </div>
-      <div id="dash-sec-margin" className="card rcard" data-card-key="margin" style={{scrollMarginTop:90, ...cardLayoutStyle("margin"), position: "relative", overflow: cardLayouts["margin"] ? "auto" : "visible" }}>
-        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:4,gap:6,flexWrap:"wrap"}}>
-          <div style={{fontSize:13,fontWeight:600,color:"var(--text1)"}}><span style={{display:"inline-flex",alignItems:"center",gap:6,verticalAlign:"middle"}}><Icon name="barChart" size={14}/>제품별 마진율 현황 </span><span style={{fontSize:11,fontWeight:400,color:"var(--text3)"}}>(납품가 대비)</span></div>
-          <div style={{display:"flex",gap:6}}>
-            <button onClick={()=>setMarginSorted(v=>!v)} style={{fontSize:12,fontWeight:500,color:marginSorted?ACCENT:"var(--text2)",background:marginSorted?"rgba(71,85,105,0.12)":"none",border:`1px solid ${marginSorted?"rgba(71,85,105,0.3)":"var(--border)"}`,borderRadius:8,padding:"4px 10px",cursor:"pointer",fontFamily:"inherit",transition:"all 0.15s"}}>
-              {marginSorted?"↕ 원래 순서":"↓ 높은순 정렬"}
-            </button>
-            {mLabels.length>0 && <button onClick={()=>setExpandedChart("margin")} title="확대 보기" style={{width:30,height:30,fontSize:13,color:"var(--text2)",background:"none",border:"1px solid var(--border)",borderRadius:8,cursor:"pointer",fontFamily:"inherit",display:"flex",alignItems:"center",justifyContent:"center",padding:0}}>⤢</button>}
+        </section>
+
+        <section id="dash-sec-margin" className="card rcard" data-card-key="margin" aria-label="제품별 마진율" style={{scrollMarginTop:90, ...cardLayoutStyle("margin"), position: "relative", overflow: cardLayouts["margin"] ? "auto" : "visible" }}>
+          <div className="hm-head" style={{alignItems: "center"}}>
+            <h2 className="hm-h2">제품별 마진율</h2>
+            <div className="hm-actions no-print">
+              <button type="button" className={"hm-btn" + (marginSorted ? " on" : "")} aria-pressed={marginSorted} onClick={()=>setMarginSorted(v=>!v)}>
+                {marginSorted ? "원래 순서로" : "높은 순 정렬"}
+              </button>
+              {mLabels.length>0 && <button type="button" className="hm-btn sq" onClick={()=>setExpandedChart("margin")} title="그래프로 크게 보기" aria-label="제품별 마진율 그래프로 크게 보기">{expandIcon}</button>}
+            </div>
           </div>
-        </div>
-        <div style={{height:Math.max(140,mLabels.length*48),position:"relative"}}>
-          {mLabels.length>0?<canvas ref={marginRef}/>:<div style={{display:"flex",alignItems:"center",justifyContent:"center",height:120,color:"var(--text3)",fontSize:13}}>원가가 입력된 제품이 없습니다</div>}
-        </div>
-        {mLabels.length>0&&(<>
-          <div style={{display:"flex",gap:16,marginTop:12,paddingTop:12,borderTop:"0.5px solid var(--divider)",flexWrap:"wrap",marginBottom:14}}>
-            {[["≥26% 우수","#12A37F"],["20~25% 양호","#F59E0B"],["<20% 주의","#F04452"]].map(([l,c])=>(
-              <div key={l} style={{display:"flex",alignItems:"center",gap:6,fontSize:12}}><div style={{width:10,height:10,borderRadius:3,background:c}}/><span style={{color:"var(--text2)"}}>{l}</span></div>
-            ))}
-          </div>
-          {/* 드래그 순서 조정 목록 */}
-          <div style={{fontSize:11,fontWeight:500,color:"var(--text3)",textTransform:"uppercase",letterSpacing:0.5,marginBottom:8}}>{marginSorted?"마진율 내림차순 · 제품명 클릭 시 단가 계산기 이동":"순서 조정 · 제품명 클릭 시 단가 계산기 이동"}</div>
-          <div>
-            {displayMProds.map((p, idx) => {
-              const c = computeProduct(p, materials, laborItems);
-              const mv = parseFloat(((c.finalPrice - c.beforeMargin) / c.finalPrice * 100).toFixed(1));
-              const barColor = mv >= 26 ? "#12A37F" : mv >= 20 ? "#F59E0B" : "#F04452";
-              const isDropTop = marginDropInfo?.id === p.id && marginDropInfo?.side === "top";
-              const isDropBot = marginDropInfo?.id === p.id && marginDropInfo?.side === "bottom";
-              const MInsertLine = () => (
-                <div style={{height:3,borderRadius:3,margin:"2px 0",background:"var(--accent)",boxShadow:"none",position:"relative"}}>
-                  <div style={{position:"absolute",left:4,top:"50%",transform:"translateY(-50%)",width:8,height:8,borderRadius:"50%",background:"var(--accent)",boxShadow:"none"}}/>
-                </div>
-              );
-              return (
-                <div key={p.id} style={{position:"relative"}}>
-                  {isDropTop && <MInsertLine/>}
-                  <div
-                    draggable={!marginSorted}
-                    onDragStart={e => { if(marginSorted) return; dragMargin.current = p.id; setTimeout(()=>{e.target.style.opacity="0.35";},0); }}
-                    onDragEnd={e => { e.currentTarget.style.opacity="1"; setMarginDropInfo(null); dragMargin.current=null; }}
-                    onDragOver={e => {
-                      e.preventDefault();
-                      if (dragMargin.current === p.id) return;
-                      const rect = e.currentTarget.getBoundingClientRect();
-                      const side = e.clientY < rect.top + rect.height/2 ? "top" : "bottom";
-                      if (marginDropInfo?.id !== p.id || marginDropInfo?.side !== side) setMarginDropInfo({id:p.id, side});
-                    }}
-                    onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget)) setMarginDropInfo(null); }}
-                    onDrop={e => {
-                      e.preventDefault();
-                      const dragId = dragMargin.current;
-                      const dropId = p.id;
-                      if (!dragId || dragId === dropId) { setMarginDropInfo(null); return; }
-                      const rect = e.currentTarget.getBoundingClientRect();
-                      const side = e.clientY < rect.top + rect.height/2 ? "top" : "bottom";
-                      setProducts(ps => {
-                        const arr = [...ps];
-                        const fromIdx = arr.findIndex(x => x.id === dragId);
-                        if (fromIdx < 0) return ps;
-                        const [item] = arr.splice(fromIdx, 1);
-                        const newTo = arr.findIndex(x => x.id === dropId);
-                        if (newTo < 0) return [...arr, item];
-                        arr.splice(side === "top" ? newTo : newTo + 1, 0, item);
-                        return arr;
-                      });
-                      setMarginDropInfo(null); dragMargin.current = null;
-                    }}
-                    style={{display:"flex",alignItems:"center",gap:10,padding:"7px 10px",borderRadius:12,background:"var(--surface2)",marginBottom:4,cursor:"default",transition:"opacity 0.15s"}}
-                  >
-                    <span style={{fontSize:14,color:"var(--text3)",cursor:marginSorted?"default":"grab",userSelect:"none",flexShrink:0,opacity:marginSorted?0.3:1}}>⠿</span>
-                    <span style={{fontSize:11,color:"var(--text3)",fontWeight:500,minWidth:18,flexShrink:0}}>{idx+1}</span>
-                    <span
-                      onClick={() => { setTab("calc"); setActiveProdId(p.id); }}
-                      style={{flex:1,fontSize:13,fontWeight:500,color:"var(--text1)",cursor:"pointer",whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis",minWidth:0}}
-                      title={`${p.name} — 단가 계산기로 이동`}
-                    >{p.name}</span>
-                    <div style={{width:90,height:8,borderRadius:4,background:"var(--divider)",overflow:"hidden",flexShrink:0}}>
-                      <div style={{width:`${Math.min(mv/40*100,100)}%`,height:"100%",background:barColor,borderRadius:4,transition:"width 0.3s"}}/>
+          <div className="hm-cap" style={{margin: "4px 0 12px"}}>납품가 대비 · {marginSorted ? "마진율 높은 순" : "끌어서 순서 바꾸기"} · 제품 이름을 누르면 단가 계산기로 갑니다</div>
+          {mLabels.length === 0 ? (
+            <div className="hm-empty">원가가 입력된 제품이 없습니다</div>
+          ) : (<>
+            <div>
+              {displayMProds.map((p, idx) => {
+                const c = computeProduct(p, materials, laborItems);
+                const mv = parseFloat(((c.finalPrice - c.beforeMargin) / c.finalPrice * 100).toFixed(1));
+                const isDropTop = marginDropInfo?.id === p.id && marginDropInfo?.side === "top";
+                const isDropBot = marginDropInfo?.id === p.id && marginDropInfo?.side === "bottom";
+                return (
+                  <div key={p.id} style={{position:"relative"}}>
+                    {isDropTop && <div className="hm-insert"/>}
+                    <div
+                      className="hm-mrow"
+                      draggable={!marginSorted}
+                      onDragStart={e => { if(marginSorted) return; dragMargin.current = p.id; setTimeout(()=>{e.target.style.opacity="0.35";},0); }}
+                      onDragEnd={e => { e.currentTarget.style.opacity="1"; setMarginDropInfo(null); dragMargin.current=null; }}
+                      onDragOver={e => {
+                        e.preventDefault();
+                        if (dragMargin.current === p.id) return;
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        const side = e.clientY < rect.top + rect.height/2 ? "top" : "bottom";
+                        if (marginDropInfo?.id !== p.id || marginDropInfo?.side !== side) setMarginDropInfo({id:p.id, side});
+                      }}
+                      onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget)) setMarginDropInfo(null); }}
+                      onDrop={e => {
+                        e.preventDefault();
+                        const dragId = dragMargin.current;
+                        const dropId = p.id;
+                        if (!dragId || dragId === dropId) { setMarginDropInfo(null); return; }
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        const side = e.clientY < rect.top + rect.height/2 ? "top" : "bottom";
+                        setProducts(ps => {
+                          const arr = [...ps];
+                          const fromIdx = arr.findIndex(x => x.id === dragId);
+                          if (fromIdx < 0) return ps;
+                          const [item] = arr.splice(fromIdx, 1);
+                          const newTo = arr.findIndex(x => x.id === dropId);
+                          if (newTo < 0) return [...arr, item];
+                          arr.splice(side === "top" ? newTo : newTo + 1, 0, item);
+                          return arr;
+                        });
+                        setMarginDropInfo(null); dragMargin.current = null;
+                      }}
+                    >
+                      <span className="grip" aria-hidden="true" style={{cursor:marginSorted?"default":"grab",opacity:marginSorted?0.35:1}}><Icon name="grip" size={14}/></span>
+                      <span className="no">{idx+1}</span>
+                      <button type="button" className="nm" onClick={() => { setTab("calc"); setActiveProdId(p.id); }} title={`${p.name} — 단가 계산기로 이동`}>{p.name}</button>
+                      <span className="track" aria-hidden="true"><i style={{width:`${Math.min(mv/40*100,100)}%`,background:marginTone(mv)}}/></span>
+                      <span className={"pct" + (mv < 20 ? " neg" : "")}>{mv.toFixed(1)}%</span>
                     </div>
-                    <span style={{fontSize:12,fontWeight:600,color:barColor,minWidth:42,textAlign:"right",flexShrink:0}}>{mv.toFixed(1)}%</span>
+                    {isDropBot && <div className="hm-insert"/>}
                   </div>
-                  {isDropBot && <MInsertLine/>}
-                </div>
-              );
-            })}
-          </div>
-        </>)}
-        <ResizeHandles keyName="margin" />
+                );
+              })}
+            </div>
+            <div className="hm-legend" style={{marginTop: 12}}>
+              {[["26% 이상 우수","var(--positive)"],["20~25% 양호","var(--warning)"],["20% 미만 주의","var(--negative)"]].map(([l,c])=>(
+                <span key={l}><i style={{background:c}}/>{l}</span>
+              ))}
+            </div>
+          </>)}
+          <ResizeHandles keyName="margin" />
+        </section>
       </div>
-      <div id="dash-sec-orders" className="card rcard" data-card-key="orders" style={{scrollMarginTop:90, ...cardLayoutStyle("orders"), position: "relative", overflow: cardLayouts["orders"] ? "auto" : "visible" }}>
-        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:14,gap:6,flexWrap:"wrap"}}>
-          <div onClick={()=>setDetailView("orders")} title="클릭하여 상세 페이지 열기"
-            style={{fontSize:16,fontWeight:600,color:"var(--text1)",cursor:"pointer",display:"flex",alignItems:"center",gap:4}}>
-            <Icon name="clipboard" size={14} style={{marginRight:6}}/>제품별 판매 현황 <span style={{fontSize:13,color:"var(--text3)",fontWeight:500}}>›</span>
-          </div>
-          <div style={{display:"flex",gap:6,alignItems:"center",flexWrap:"wrap"}}>
+
+      {/* 제품별 판매 현황(판매 기록) */}
+      <section id="dash-sec-orders" className="card rcard" data-card-key="orders" aria-label="제품별 판매 현황" style={{scrollMarginTop:90, ...cardLayoutStyle("orders"), position: "relative", overflow: cardLayouts["orders"] ? "auto" : "visible" }}>
+        <div className="hm-head" style={{alignItems: "center"}}>
+          <button type="button" className="hm-titlebtn" onClick={()=>setDetailView("orders")} title="판매 기록 상세 화면 열기">
+            <h2 className="hm-h2">제품별 판매 현황</h2><Icon name="chevronRight" size={16}/>
+          </button>
+          <div className="hm-actions no-print">
             {orders.length > 0 && (
-              <button onClick={() => {
+              <button type="button" className="hm-btn danger" onClick={() => {
                 if (!window.confirm(`전체 판매 기록 ${orders.length}건을 삭제할까요?\n\n이 작업은 되돌릴 수 없습니다.`)) return;
-                if (!window.confirm(`⚠️ 한 번 더 확인합니다.\n\n전체 ${orders.length}건 삭제 후 복구 불가능합니다.\n정말 진행하시겠습니까?`)) return;
+                if (!window.confirm(`한 번 더 확인합니다.\n\n전체 ${orders.length}건 삭제 후 복구 불가능합니다.\n정말 진행하시겠습니까?`)) return;
                 setOrders([]); setSelectedOrderIds(new Set());
-              }}
-                style={{padding:"8px 12px",fontSize:12,fontWeight:600,color:"var(--negative-text)",background:"transparent",border:"1.5px solid rgba(240,68,82,0.4)",borderRadius:12,cursor:"pointer",fontFamily:"inherit",whiteSpace:"nowrap"}}
-                title="전체 삭제 (확인 2회)"><Icon name="trash" size={12} style={{marginRight:4,verticalAlign:"-2px"}}/>전체 삭제</button>
+              }} title="전체 삭제 (확인 2회)"><Icon name="trash" size={14}/>전체 삭제</button>
             )}
-            <button onClick={()=>setShowOrderForm(v=>!v)} className="btn-primary" style={{padding:"8px 16px",fontSize:13}}>{showOrderForm?"닫기":"+ 판매 추가"}</button>
+            <button type="button" onClick={()=>setShowOrderForm(v=>!v)} className={showOrderForm ? "hm-btn" : "btn-primary hm-fill"}>{showOrderForm?"닫기":"+ 판매 추가"}</button>
           </div>
         </div>
         {showOrderForm&&(
-          <div style={{background:"var(--surface2)",borderRadius:12,padding:16,marginBottom:16}}>
+          <div className="hm-form">
             <datalist id="frw-dash-prod-list">
               {products.map(p => <option key={p.id} value={p.name}/>)}
             </datalist>
-            <div style={{display:"grid",gridTemplateColumns:"130px 1fr 70px 110px",gap:8,marginBottom:8}}>
-              <input type="date" value={newOrder.date} onChange={e=>setNewOrder(o=>({...o,date:e.target.value}))}/>
+            <div className="f4">
+              <input type="date" aria-label="판매 날짜" value={newOrder.date} onChange={e=>setNewOrder(o=>({...o,date:e.target.value}))}/>
               <input list="frw-dash-prod-list" placeholder="제품 선택 또는 직접 입력 *" value={newOrder.productName} onChange={e=>setNewOrder(o=>({...o,productName:e.target.value}))}/>
               <input type="number" placeholder="수량" value={newOrder.qty} onChange={e=>setNewOrder(o=>({...o,qty:e.target.value}))}/>
               <input type="number" placeholder="단가(원) *" value={newOrder.unitPrice} onChange={e=>setNewOrder(o=>({...o,unitPrice:e.target.value}))}/>
             </div>
-            <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginBottom:8}}>
+            <div className="f2">
               {clients.length > 0 ? (
-                <select value={newOrder.clientId||""} onChange={e=>{ const id=e.target.value; const c=clients.find(x=>x.id===id); setNewOrder(o=>({...o, clientId:id, client: c?c.name:o.client})); }} style={{height:44}}>
+                <select aria-label="거래처" value={newOrder.clientId||""} onChange={e=>{ const id=e.target.value; const c=clients.find(x=>x.id===id); setNewOrder(o=>({...o, clientId:id, client: c?c.name:o.client})); }}>
                   <option value="">거래처 선택 (또는 직접입력)</option>
                   {clients.map(c=><option key={c.id} value={c.id}>{c.name}{c.contact?` - ${c.contact}`:""}</option>)}
                 </select>
@@ -9435,46 +9548,38 @@ function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, 
               )}
               <input placeholder={newOrder.clientId?"비고":"거래처명 직접입력 (선택)"} value={newOrder.clientId?(newOrder.note||""):(newOrder.client||"")} onChange={e=>setNewOrder(o=>o.clientId?({...o,note:e.target.value}):({...o,client:e.target.value}))}/>
             </div>
-            <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr auto",gap:8,alignItems:"end"}}>
+            <div className="f3">
               <div>
-                <div style={{fontSize:11,fontWeight:600,color:"var(--text3)",marginBottom:4,textTransform:"uppercase",letterSpacing:0.5}}><span style={{display:"inline-flex",alignItems:"center",gap:6,verticalAlign:"middle"}}><Icon name="treasury" size={14}/>결제 예정일</span></div>
-                <input type="date" value={newOrder.paymentDue||""} onChange={e=>setNewOrder(o=>({...o,paymentDue:e.target.value}))}/>
+                <label htmlFor="hm-pay-due">결제 예정일</label>
+                <input id="hm-pay-due" type="date" value={newOrder.paymentDue||""} onChange={e=>setNewOrder(o=>({...o,paymentDue:e.target.value}))}/>
               </div>
               <div>
-                <div style={{fontSize:11,fontWeight:600,color:"var(--text3)",marginBottom:4,textTransform:"uppercase",letterSpacing:0.5}}>✓ 결제 완료일</div>
-                <input type="date" value={newOrder.paidDate||""} onChange={e=>setNewOrder(o=>({...o,paidDate:e.target.value}))}/>
+                <label htmlFor="hm-pay-done">결제 완료일</label>
+                <input id="hm-pay-done" type="date" value={newOrder.paidDate||""} onChange={e=>setNewOrder(o=>({...o,paidDate:e.target.value}))}/>
               </div>
               <input placeholder="비고" value={newOrder.clientId?"":(newOrder.note||"")} onChange={e=>setNewOrder(o=>({...o,note:e.target.value}))} style={{display:newOrder.clientId?"none":"block"}}/>
               {newOrder.clientId && <div></div>}
-              <button className="btn-primary" onClick={addOrder} style={{padding:"0 22px",height:44,fontSize:13}}>저장</button>
+              <button type="button" className="btn-primary" onClick={addOrder} style={{padding:"0 22px",height:44,fontSize:13}}>저장</button>
             </div>
           </div>
         )}
         {orders.length===0?(
-          <div style={{textAlign:"center",padding:"40px 24px",color:"var(--text3)",fontSize:14,lineHeight:1.8}}>아직 판매 기록이 없습니다<br/>위 버튼으로 판매 내역을 추가하면 매출 지표가 쌓입니다</div>
+          <div className="hm-empty" style={{minHeight: 140}}>아직 판매 기록이 없습니다<br/>위 단추로 판매 내역을 추가하면 매출 지표가 쌓입니다</div>
         ):(<>
           {selectedOrderIds.size > 0 && (
-            <div style={{
-              marginBottom: 12, padding: "10px 14px", borderRadius: 12,
-              background: darkMode ? "rgba(219,107,46,0.16)" : "rgba(219,107,46,0.08)",
-              border: `1.5px solid ${darkMode ? "rgba(219,107,46,0.45)" : "rgba(219,107,46,0.30)"}`,
-              display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap",
-            }}>
-              <span style={{fontSize:13,fontWeight:600,color:"var(--text1)"}}><Icon name="check" size={12} style={{marginRight:4,verticalAlign:"-2px"}}/>{selectedOrderIds.size}건 선택됨</span>
-              <div style={{flex:1}}/>
-              <button onClick={()=>setSelectedOrderIds(new Set())}
-                style={{padding:"7px 12px",fontSize:12,fontWeight:500,color:"var(--text2)",background:"transparent",border:"1.5px solid var(--divider)",borderRadius:8,cursor:"pointer",fontFamily:"inherit",whiteSpace:"nowrap"}}>선택 해제</button>
-              <button onClick={() => {
+            <div className="hm-selbar">
+              <span style={{marginRight:"auto"}}>{selectedOrderIds.size}건 선택됨</span>
+              <button type="button" className="hm-btn" onClick={()=>setSelectedOrderIds(new Set())}>선택 해제</button>
+              <button type="button" className="hm-btn del" onClick={() => {
                 const cnt = selectedOrderIds.size;
                 if (!window.confirm(`선택한 ${cnt}건의 판매 기록을 삭제할까요?`)) return;
-                if (!window.confirm(`⚠️ 한 번 더 확인합니다.\n\n${cnt}건 삭제 후 복구 불가능합니다.\n정말 진행하시겠습니까?`)) return;
+                if (!window.confirm(`한 번 더 확인합니다.\n\n${cnt}건 삭제 후 복구 불가능합니다.\n정말 진행하시겠습니까?`)) return;
                 setOrders(prev => prev.filter(x => !selectedOrderIds.has(x.id)));
                 setSelectedOrderIds(new Set());
-              }}
-                style={{padding:"7px 14px",fontSize:12,fontWeight:600,color:"#fff",background:"var(--negative)",border:"none",borderRadius:8,cursor:"pointer",fontFamily:"inherit",whiteSpace:"nowrap",boxShadow:"var(--elev-2)"}}><Icon name="trash" size={12} style={{marginRight:4,verticalAlign:"-2px"}}/>선택 삭제 ({selectedOrderIds.size})</button>
+              }}><Icon name="trash" size={14}/>선택 삭제 ({selectedOrderIds.size})</button>
             </div>
           )}
-          <div style={{overflowX:"auto"}}>
+          <div className="hm-orders">
             <table><thead><tr>
               <th style={{width:40,textAlign:"center"}}>
                 {(() => {
@@ -9488,47 +9593,51 @@ function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, 
                         if (e.target.checked) setSelectedOrderIds(new Set(ids));
                         else setSelectedOrderIds(new Set());
                       }}
-                      title={all?"전체 해제":"전체 선택"}
-                      style={{width:16,height:16,accentColor:"var(--accent)",cursor:"pointer"}} />
+                      title={all?"전체 해제":"전체 선택"} aria-label={all?"전체 해제":"전체 선택"}
+                      style={{width:18,height:18,accentColor:"var(--accent)",cursor:"pointer"}} />
                   );
                 })()}
               </th>
               <th>날짜</th><th>제품명</th><th style={{textAlign:"right"}}>수량</th>
               <th style={{textAlign:"right"}}>단가</th><th style={{textAlign:"right"}}>합계</th>
-              <th>거래처</th><th style={{textAlign:"center"}}>결제</th><th>비고</th><th style={{textAlign:"center",minWidth:130}}>관리</th>
+              <th>거래처</th><th style={{textAlign:"center"}}>결제</th><th style={{textAlign:"center",minWidth:120}}>관리</th>
             </tr></thead>
             <tbody>
               {[...orders].sort((a,b)=>(b.date||"").localeCompare(a.date||"")).map(o=>{
                 const isEditing = editingOrderId === o.id;
                 if (isEditing && editOrderDraft) {
                   const editTotal = parseFloat(editOrderDraft.unitPrice||0) * parseInt(editOrderDraft.qty||1);
-                  return (<tr key={o.id} style={{background:"var(--surface2)"}}>
-                    <td style={{textAlign:"center"}}><input type="checkbox" disabled style={{width:16,height:16,opacity:0.4}}/></td>
-                    <td><input type="date" value={editOrderDraft.date||""} onChange={e=>setEditOrderDraft(d=>({...d,date:e.target.value}))} style={{height:34,fontSize:12,padding:"0 8px"}}/></td>
-                    <td><input value={editOrderDraft.productName||""} onChange={e=>setEditOrderDraft(d=>({...d,productName:e.target.value}))} placeholder="제품명 *" style={{height:34,fontSize:13,padding:"0 8px"}}/></td>
-                    <td><input type="number" value={editOrderDraft.qty||""} onChange={e=>setEditOrderDraft(d=>({...d,qty:e.target.value}))} style={{height:34,fontSize:13,padding:"0 8px",textAlign:"right"}}/></td>
-                    <td><input type="number" value={editOrderDraft.unitPrice||""} onChange={e=>setEditOrderDraft(d=>({...d,unitPrice:e.target.value}))} placeholder="단가 *" style={{height:34,fontSize:13,padding:"0 8px",textAlign:"right"}}/></td>
+                  return (<tr key={o.id} className="edit">
+                    <td style={{textAlign:"center"}}><input type="checkbox" disabled style={{width:18,height:18,opacity:0.4}}/></td>
+                    <td><input type="date" aria-label="판매 날짜" value={editOrderDraft.date||""} onChange={e=>setEditOrderDraft(d=>({...d,date:e.target.value}))}/></td>
+                    <td>
+                      <div style={{display:"flex",flexDirection:"column",gap:4}}>
+                        <input value={editOrderDraft.productName||""} onChange={e=>setEditOrderDraft(d=>({...d,productName:e.target.value}))} placeholder="제품명 *"/>
+                        <input value={editOrderDraft.note||""} onChange={e=>setEditOrderDraft(d=>({...d,note:e.target.value}))} placeholder="비고"/>
+                      </div>
+                    </td>
+                    <td><input type="number" aria-label="수량" value={editOrderDraft.qty||""} onChange={e=>setEditOrderDraft(d=>({...d,qty:e.target.value}))} style={{textAlign:"right"}}/></td>
+                    <td><input type="number" value={editOrderDraft.unitPrice||""} onChange={e=>setEditOrderDraft(d=>({...d,unitPrice:e.target.value}))} placeholder="단가 *" style={{textAlign:"right"}}/></td>
                     <td style={{textAlign:"right",fontWeight:600,fontSize:13,whiteSpace:"nowrap"}}>{Math.round(editTotal).toLocaleString()}원</td>
                     <td>
                       {clients.length > 0 ? (
-                        <select value={editOrderDraft.clientId||""} onChange={e=>{ const id=e.target.value; const c=clients.find(x=>x.id===id); setEditOrderDraft(d=>({...d, clientId:id, client: c?c.name:d.client})); }} style={{height:34,fontSize:12,padding:"0 6px"}}>
+                        <select aria-label="거래처" value={editOrderDraft.clientId||""} onChange={e=>{ const id=e.target.value; const c=clients.find(x=>x.id===id); setEditOrderDraft(d=>({...d, clientId:id, client: c?c.name:d.client})); }}>
                           <option value="">거래처 선택</option>
                           {clients.map(cl=><option key={cl.id} value={cl.id}>{cl.name}</option>)}
                         </select>
                       ) : (
-                        <input list="frw-clients" value={editOrderDraft.client||""} onChange={e=>setEditOrderDraft(d=>({...d,client:e.target.value}))} placeholder="거래처" style={{height:34,fontSize:13,padding:"0 8px"}}/>
+                        <input list="frw-clients" value={editOrderDraft.client||""} onChange={e=>setEditOrderDraft(d=>({...d,client:e.target.value}))} placeholder="거래처"/>
                       )}
                     </td>
                     <td style={{padding:"4px 8px"}}>
-                      <div style={{display:"flex",flexDirection:"column",gap:3}}>
-                        <input type="date" value={editOrderDraft.paymentDue||""} onChange={e=>setEditOrderDraft(d=>({...d,paymentDue:e.target.value}))} title="결제 예정일" style={{height:26,fontSize:11,padding:"0 6px"}}/>
-                        <input type="date" value={editOrderDraft.paidDate||""} onChange={e=>setEditOrderDraft(d=>({...d,paidDate:e.target.value}))} title="결제 완료일" style={{height:26,fontSize:11,padding:"0 6px"}}/>
+                      <div style={{display:"flex",flexDirection:"column",gap:4}}>
+                        <input type="date" value={editOrderDraft.paymentDue||""} onChange={e=>setEditOrderDraft(d=>({...d,paymentDue:e.target.value}))} title="결제 예정일" aria-label="결제 예정일"/>
+                        <input type="date" value={editOrderDraft.paidDate||""} onChange={e=>setEditOrderDraft(d=>({...d,paidDate:e.target.value}))} title="결제 완료일" aria-label="결제 완료일"/>
                       </div>
                     </td>
-                    <td><input value={editOrderDraft.note||""} onChange={e=>setEditOrderDraft(d=>({...d,note:e.target.value}))} placeholder="비고" style={{height:34,fontSize:12,padding:"0 8px"}}/></td>
                     <td style={{textAlign:"center",whiteSpace:"nowrap"}}>
-                      <button onClick={saveEditOrder} title="저장" style={{background:"var(--accent)",border:"none",cursor:"pointer",color:"#fff",fontSize:12,fontWeight:600,borderRadius:6,padding:"5px 9px",marginRight:4,fontFamily:"inherit"}}>저장</button>
-                      <button onClick={cancelEditOrder} title="취소" style={{background:"none",border:"1px solid var(--border)",cursor:"pointer",color:"var(--text2)",fontSize:12,fontWeight:500,borderRadius:6,padding:"4px 8px",fontFamily:"inherit"}}>취소</button>
+                      <button type="button" className="btn-primary hm-fill" onClick={saveEditOrder} title="저장" style={{marginRight:4}}>저장</button>
+                      <button type="button" className="hm-btn" onClick={cancelEditOrder} title="취소">취소</button>
                     </td>
                   </tr>);
                 }
@@ -9536,46 +9645,44 @@ function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, 
                 const isPaid = !!o.paidDate;
                 const isOverdue = !isPaid && o.paymentDue && o.paymentDue < todayStr;
                 const isPending = !isPaid && o.paymentDue && o.paymentDue >= todayStr;
-                const rowBg = isOverdue ? (darkMode?"rgba(240,68,82,0.06)":"rgba(240,68,82,0.04)") : "transparent";
                 const togglePaid = () => {
                   const today=new Date().toISOString().slice(0,10);
                   setOrders(prev=>prev.map(x=>x.id===o.id?{...x, paidDate: isPaid?"":today}:x));
                 };
                 const isSel = selectedOrderIds.has(o.id);
-                return (<tr key={o.id} style={{background: isSel ? (darkMode?"rgba(219,107,46,0.10)":"rgba(219,107,46,0.06)") : rowBg}}>
+                return (<tr key={o.id} className={isSel ? "sel" : ""}>
                   <td style={{textAlign:"center"}}>
-                    <input type="checkbox" checked={isSel} onChange={()=>{
+                    <input type="checkbox" checked={isSel} aria-label={`${o.date} ${o.productName} 선택`} onChange={()=>{
                       const next = new Set(selectedOrderIds);
                       if (next.has(o.id)) next.delete(o.id); else next.add(o.id);
                       setSelectedOrderIds(next);
-                    }} style={{width:16,height:16,accentColor:"var(--accent)",cursor:"pointer"}}/>
+                    }} style={{width:18,height:18,accentColor:"var(--accent)",cursor:"pointer"}}/>
                   </td>
-                  <td style={{whiteSpace:"nowrap",fontSize:13}}>{o.date}</td>
-                  <td style={{fontWeight:500}}>{o.productName}</td>
+                  <td style={{whiteSpace:"nowrap",fontSize:13,color:"var(--text2)"}}>{o.date}</td>
+                  <td><div style={{fontWeight:500,color:"var(--text1)"}}>{o.productName}</div>{o.note && <div className="hm-cap">{o.note}</div>}</td>
                   <td style={{textAlign:"right"}}>{parseInt(o.qty||1).toLocaleString()}</td>
                   <td style={{textAlign:"right"}}>{parseFloat(o.unitPrice||0).toLocaleString()}원</td>
-                  <td style={{textAlign:"right",fontWeight:600}}>{Math.round(total).toLocaleString()}원</td>
+                  <td style={{textAlign:"right",fontWeight:700,color:"var(--text1)"}}>{Math.round(total).toLocaleString()}원</td>
                   <td style={{fontSize:13}}>{o.client}</td>
                   <td style={{textAlign:"center",whiteSpace:"nowrap"}}>
                     {isPaid ? (
-                      <span style={{display:"inline-block",fontSize:11,padding:"3px 8px",borderRadius:6,background:"rgba(0,180,147,0.15)",color:"var(--positive-text)",fontWeight:600}} title={`결제일: ${o.paidDate}`}><Icon name="check" size={10} style={{marginRight:2,verticalAlign:"-1px"}}/>완납</span>
+                      <span className="hm-chip pos" title={`결제일: ${o.paidDate}`}>완납</span>
                     ) : isOverdue ? (
-                      <span style={{display:"inline-flex",alignItems:"center",gap:3,fontSize:11,padding:"3px 8px",borderRadius:6,background:"rgba(240,68,82,0.18)",color:"var(--negative-text)",fontWeight:600}} title={`예정일: ${o.paymentDue}`}><Icon name="alert" size={10}/>연체</span>
+                      <span className="hm-chip neg" title={`예정일: ${o.paymentDue}`}>연체</span>
                     ) : isPending ? (
-                      <span style={{display:"inline-block",fontSize:11,padding:"3px 8px",borderRadius:6,background:"rgba(255,149,0,0.15)",color:"var(--warning-text)",fontWeight:600}} title={`예정일: ${o.paymentDue}`}>⏰ 미수</span>
+                      <span className="hm-chip warn" title={`예정일: ${o.paymentDue}`}>미수</span>
                     ) : (
-                      <span style={{fontSize:11,color:"var(--text3)"}}>—</span>
+                      <span style={{fontSize:12,color:"var(--text3)"}}>—</span>
                     )}
                   </td>
-                  <td style={{fontSize:12,color:"var(--text2)"}}>{o.note}</td>
                   <td style={{textAlign:"center",whiteSpace:"nowrap"}}>
-                    <button onClick={togglePaid} title={isPaid?"결제 취소":"완납 처리"} style={{background:"none",border:"none",cursor:"pointer",color:isPaid?"var(--warning-text)":"var(--positive-text)",fontSize:14,marginRight:4}}>{isPaid?"↩":<Icon name="coins" size={14}/>}</button>
-                    <button onClick={()=>startEditOrder(o)} title="수정" style={{background:"none",border:"none",cursor:"pointer",color:"var(--accent-strong)",fontSize:16,marginRight:6}}><Icon name="edit" size={14}/></button>
-                    <button onClick={()=>{
+                    <button type="button" className="hm-ico" onClick={togglePaid} title={isPaid?"결제 취소":"완납 처리"} aria-label={isPaid?"결제 취소":"완납 처리"}><Icon name={isPaid?"undo":"coins"} size={16}/></button>
+                    <button type="button" className="hm-ico" onClick={()=>startEditOrder(o)} title="수정" aria-label="수정"><Icon name="edit" size={16}/></button>
+                    <button type="button" className="hm-ico neg" onClick={()=>{
                       if(!window.confirm(`이 판매 기록을 삭제할까요?\n\n${o.date} · ${o.productName} · ${Math.round(total).toLocaleString()}원`)) return;
-                      if(!window.confirm(`⚠️ 한 번 더 확인합니다.\n\n삭제 후 복구 불가능합니다. 정말 진행하시겠습니까?`)) return;
+                      if(!window.confirm(`한 번 더 확인합니다.\n\n삭제 후 복구 불가능합니다. 정말 진행하시겠습니까?`)) return;
                       setOrders(prev=>prev.filter(x=>x.id!==o.id));
-                    }} title="삭제" style={{background:"none",border:"none",cursor:"pointer",color:"var(--negative-text)",fontSize:16}}><Icon name="close" size={14} style={{verticalAlign:"middle"}}/></button>
+                    }} title="삭제" aria-label="삭제"><Icon name="close" size={16}/></button>
                   </td>
                 </tr>);
               })}
@@ -9583,7 +9690,7 @@ function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, 
           </div>
         </>)}
         <ResizeHandles keyName="orders" />
-      </div>
+      </section>
       {expandedChart && (
         <ChartExpandModal
           type={expandedChart}
@@ -9699,14 +9806,14 @@ const yearTotalOf = (d) => {
 };
 const yearHasMonthly = (d) => Array.isArray(d?.monthly) && d.monthly.some(v => Number(v) > 0);
 
-// CFO 스타일 통계 타일 — tabular-nums, 절제된 색상
+// 숫자 타일 — 라벨 · 숫자 · 설명. 색은 뜻이 있을 때만(좋음·나쁨·강조)
 function StatTile({ label, value, sub, valueColor, kind }) {
-  const color = valueColor || (kind === "pos" ? "#12A37F" : kind === "neg" ? "#F04452" : kind === "accent" ? "#DB6B2E" : "var(--text1)");
+  const color = valueColor || (kind === "pos" ? "var(--positive-text)" : kind === "neg" ? "var(--negative-text)" : kind === "accent" ? "var(--accent-strong)" : "var(--text1)");
   return (
-    <div className="card" style={{ padding: 14, minWidth: 0 }}>
-      <div style={{ fontSize: 11, fontWeight: 600, color: "var(--text3)", textTransform: "uppercase", letterSpacing: 0.8, marginBottom: 7 }}>{label}</div>
-      <div className="kpi-num" style={{ fontSize: 18, fontWeight: 700, color, letterSpacing: -0.4, lineHeight: 1.1, fontVariantNumeric: "tabular-nums" }}>{value}</div>
-      {sub && <div style={{ fontSize: 11, color: "var(--text3)", marginTop: 4, fontVariantNumeric: "tabular-nums" }}>{sub}</div>}
+    <div className="card" style={{ padding: 16, minWidth: 0 }}>
+      <div style={{ fontSize: 12, lineHeight: "18px", fontWeight: 500, color: "var(--text2)", marginBottom: 6 }}>{label}</div>
+      <div className="kpi-num" style={{ fontSize: 18, fontWeight: 700, color, lineHeight: "26px", fontVariantNumeric: "tabular-nums" }}>{value}</div>
+      {sub && <div style={{ fontSize: 12, lineHeight: "18px", color: "var(--text3)", marginTop: 4, fontVariantNumeric: "tabular-nums" }}>{sub}</div>}
     </div>
   );
 }
