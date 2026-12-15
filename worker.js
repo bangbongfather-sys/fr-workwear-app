@@ -545,6 +545,10 @@ async function handleFirebaseSync(request, env, url) {
       return new Response(JSON.stringify({ error: "Not found", path: url.pathname }), { status: 404, headers: corsHeaders });
     }
     fbPath = `/frw_backup_${m[1]}.json`;
+    // 자동 백업 슬롯(하루·4시간 = 분이 없는 이름)은 한 번만, 서버가 가진 값으로 만든다.
+    // 예전엔 기기마다 자기 로컬 값으로 같은 슬롯을 다시 써서, 오래된 기기 자료가 정상 백업을 덮었다.
+    // (분까지 있는 _HHMM 은 사람이 누른 백업·되돌리기 직전 안전 사본 — 보낸 값을 그대로 쓴다)
+    if (request.method === "PUT" && !/_\d{4}$/.test(m[1])) return syncBackupOnce(env, m[1]);
   }
 
   // 허용 메서드 화이트리스트
@@ -552,6 +556,8 @@ async function handleFirebaseSync(request, env, url) {
   if (!["GET", "PUT", "PATCH"].includes(method)) {
     return new Response(JSON.stringify({ error: `메서드 ${method} 미지원 (GET/PUT/PATCH만 허용)` }), { status: 405, headers: corsHeaders });
   }
+  // 메인 데이터 PATCH 에 판 번호(_revs/<섹션>)가 실려 있으면 조건부로 쓴다 — 두 기기가 같은 판 번호로 서로 덮는 것 방지
+  if (method === "PATCH" && fbPath === "/frw.json") return syncPatchGuarded(request, env);
 
   // Firebase 호출
   const fbUrl = `https://${FB_HOST}${fbPath}?auth=${encodeURIComponent(env.FIREBASE_DB_SECRET)}`;
@@ -570,6 +576,120 @@ async function handleFirebaseSync(request, env, url) {
     });
   } catch (e) {
     return new Response(JSON.stringify({ error: e.message || "Firebase 프록시 오류" }), { status: 502, headers: corsHeaders });
+  }
+}
+
+// ── 판 번호 조건부 저장 ──
+// 앱은 「서버 판 번호 확인 → 저장」 사이에 틈이 있다. 그 틈에 다른 기기가 저장하면 두 기기가 같은 판 번호(N+1)를 쓰고,
+// 먼저 쓴 쪽 변경이 아무 표시 없이 사라졌다. 그래서 서버가 판 번호를 「잡고(_wip_<섹션>)」 → 데이터를 쓰고 → 판 번호를 올린다.
+//  ① _revs 를 ETag 조건부(if-match)로 다시 써서 그 섹션을 잡는다. 잡는 조건: 올리려는 번호 = 서버 번호 + 1 (서버에 번호가 없으면 첫 저장),
+//     그리고 다른 저장이 그 섹션을 잡고 있지 않음. 하나라도 어긋나면 아무것도 쓰지 않고 409 → 앱은 다시 읽고 합친다.
+//  ② 데이터(+지문)를 PATCH.  ③ _revs 를 다시 조건부로 써서 번호를 올리고 잡은 표시를 푼다.
+// 번호는 데이터보다 늦게 올라가므로, 다른 기기가 「새 번호 + 옛 데이터」를 받는 일이 없다(반대로 「옛 번호 + 새 데이터」는 한 번 더 받을 뿐 무해).
+// 옛 앱도 같은 PATCH 를 보내므로 같은 보호를 받는다(거절되면 옛 앱도 다시 읽고 합치는 길로 간다).
+const SYNC_WIP_TTL = 60000;   // 잡은 채 서버가 멈췄을 때 이 시간이 지나면 풀린 것으로 본다
+const syncJson = (obj, status) => new Response(JSON.stringify(obj), { status, headers: corsHeaders });
+async function fbRevsTagged(env) {
+  const res = await fetch(`https://${FB_HOST}/frw/_revs.json?auth=${encodeURIComponent(env.FIREBASE_DB_SECRET)}`, { headers: { "X-Firebase-ETag": "true" } });
+  if (!res.ok) throw new Error(`Firebase ${res.status}`);
+  const v = await res.json();
+  return { etag: res.headers.get("ETag"), revs: v && typeof v === "object" && !Array.isArray(v) ? v : {} };
+}
+async function fbRevsPutIfMatch(env, revs, etag) {
+  const res = await fetch(`https://${FB_HOST}/frw/_revs.json?auth=${encodeURIComponent(env.FIREBASE_DB_SECRET)}`, {
+    method: "PUT", headers: { "Content-Type": "application/json", "if-match": etag || "" }, body: JSON.stringify(revs),
+  });
+  if (res.status === 412) return false;
+  if (!res.ok) throw new Error(`Firebase ${res.status}`);
+  return true;
+}
+const syncWipLive = (w, now) => !!w && typeof w === "object" && Number(w.at) > now - SYNC_WIP_TTL;
+async function syncPatchGuarded(request, env) {
+  const text = await request.text();
+  let body;
+  try { body = JSON.parse(text); } catch { return syncJson({ error: "JSON 이 아닙니다" }, 400); }
+  if (!body || typeof body !== "object" || Array.isArray(body)) return syncJson({ error: "객체만 됩니다" }, 400);
+  const claims = {}, data = {};
+  for (const [k, v] of Object.entries(body)) {
+    const mm = /^_revs\/([A-Za-z][A-Za-z0-9]{0,60})$/.exec(k);
+    if (mm) claims[mm[1]] = v; else data[k] = v;
+  }
+  const secs = Object.keys(claims);
+  const S = env.FIREBASE_DB_SECRET;
+  const patch = (obj) => fetch(`https://${FB_HOST}/frw.json?auth=${encodeURIComponent(S)}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(obj) });
+  try {
+    if (!secs.length) {   // 판 번호 없는 저장(지문만 심기 등) — 예전처럼 그대로
+      const res = await patch(data);
+      return new Response(await res.text(), { status: res.status, headers: corsHeaders });
+    }
+    for (const s of secs) if (typeof claims[s] !== "number" || !Number.isFinite(claims[s])) return syncJson({ error: `판 번호가 숫자가 아닙니다: ${s}` }, 400);
+    // ① 잡기
+    const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+    let held = false;
+    for (let i = 0; i < 8 && !held; i++) {
+      const now = Date.now();
+      const { etag, revs } = await fbRevsTagged(env);
+      const bad = secs.filter((s) => syncWipLive(revs[`_wip_${s}`], now) || (revs[s] != null && revs[s] !== claims[s] - 1));
+      if (bad.length) {
+        const shown = {}; for (const [k, v] of Object.entries(revs)) if (!k.startsWith("_wip_")) shown[k] = v;
+        return syncJson({ error: "rev_conflict", sections: bad, revs: shown }, 409);
+      }
+      const next = {};
+      for (const [k, v] of Object.entries(revs)) if (!(k.startsWith("_wip_") && !syncWipLive(v, now))) next[k] = v;   // 오래된 잡은 표시는 치운다
+      for (const s of secs) next[`_wip_${s}`] = { id, at: now, to: claims[s] };
+      held = await fbRevsPutIfMatch(env, next, etag);
+    }
+    if (!held) return syncJson({ error: "rev_busy", sections: secs }, 409);
+    // 잡은 표시 풀기 (+ 성공했으면 번호 올리기). 그 사이 MCP 가 번호를 올렸으면 그보다 하나 더 올린다(번호가 뒤로 가지 않게).
+    const release = async (bump) => {
+      for (let i = 0; i < 8; i++) {
+        const { etag, revs } = await fbRevsTagged(env);
+        const next = { ...revs };
+        for (const s of secs) {
+          const w = revs[`_wip_${s}`];
+          if (!w || w.id !== id) continue;   // 이미 남이 가져감(시간 초과) — 손대지 않는다
+          delete next[`_wip_${s}`];
+          if (bump) next[s] = (revs[s] == null || revs[s] === claims[s] - 1) ? claims[s] : Math.max(Number(revs[s]) || 0, claims[s] - 1) + 1;
+        }
+        if (await fbRevsPutIfMatch(env, next, etag)) return true;
+      }
+      return false;
+    };
+    // ② 데이터 쓰기
+    let res;
+    try { res = await patch(data); } catch (e) { await release(false).catch(() => {}); throw e; }
+    const out = await res.text();
+    if (!res.ok) { await release(false).catch(() => {}); return new Response(out, { status: res.status, headers: corsHeaders }); }
+    // ③ 번호 올리기 — 못 올리면 앱이 다시 시도하게 실패로 돌려준다(잡은 표시는 시간이 지나면 풀린다)
+    if (!(await release(true))) return syncJson({ error: "rev_release_failed" }, 503);
+    return new Response(out, { status: res.status, headers: corsHeaders });
+  } catch (e) {
+    return syncJson({ error: e.message || "Firebase 프록시 오류" }, 502);
+  }
+}
+
+// 자동 백업 슬롯 — 이미 있으면 쓰지 않고, 없으면 서버의 지금 값(/frw)을 그대로 복사한다. 앱이 보낸 본문은 쓰지 않는다.
+function syncBackupValid(d) {   // index.html 의 validateBackupData 와 같은 기준
+  if (!d || typeof d !== "object") return false;
+  if (!["materials", "products", "clients", "ledgers", "orders", "yearlyRevenue"].some((k) => d[k] !== undefined && d[k] !== null)) return false;
+  if (d.yearlyRevenue != null && !Array.isArray(d.yearlyRevenue)) return false;
+  return true;
+}
+async function syncBackupOnce(env, slot) {
+  const S = encodeURIComponent(env.FIREBASE_DB_SECRET);
+  try {
+    const ex = await fetch(`https://${FB_HOST}/frw_backup_${slot}.json?shallow=true&auth=${S}`);
+    if (!ex.ok) return syncJson({ error: `Firebase ${ex.status}` }, 502);
+    if ((await ex.json()) != null) return syncJson({ ok: true, skipped: "exists" }, 200);
+    const cur = await fetch(`https://${FB_HOST}/frw.json?auth=${S}`);
+    if (!cur.ok) return syncJson({ error: `Firebase ${cur.status}` }, 502);
+    const text = await cur.text();
+    let d = null; try { d = JSON.parse(text); } catch { /* 아래에서 거른다 */ }
+    if (!syncBackupValid(d)) return syncJson({ ok: false, skipped: "invalid" }, 200);
+    const res = await fetch(`https://${FB_HOST}/frw_backup_${slot}.json?auth=${S}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: text });
+    return syncJson({ ok: res.ok }, res.ok ? 200 : 502);
+  } catch (e) {
+    return syncJson({ error: e.message || "백업 실패" }, 502);
   }
 }
 
