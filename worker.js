@@ -350,7 +350,7 @@ export default {
     }
 
     // 은행 문자 → 입금함 (공개, 토큰 검증) / 문자 주소 발급·상태 (로그인)
-    if (url.pathname.startsWith("/api/bank/sms/")) return handleBankSmsPublic(request, env, url);
+    if (url.pathname.startsWith("/api/bank/sms/")) return handleBankSmsPublic(request, env, url, ctx);
     // 말로 묻는 회사 비서 — 단축어(토큰 주소) / 앱 마이크·관리(로그인)
     if (url.pathname.startsWith("/api/voice/ask/")) return handleVoicePublic(request, env, url);
     if (url.pathname.startsWith("/api/voice/")) return handleVoiceApp(request, env, url);

@@ -27377,13 +27377,21 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
   // ── 은행 자동수집 수집함 → 입금내역 병합 ──
   // 첫 클라우드 로드가 끝난 뒤에만 합친다 (옛 로컬 상태에 합쳐 올리면 서버 것과 부딪힌다).
   // 시작할 때 · 화면으로 돌아올 때 · 10분마다 · 「지금 수집」이 끝났을 때. 연동 전에는 404 → 조용히 넘어감.
+  // 그리고 화면을 보고 있는 동안 15초마다 「새 은행 문자가 왔나」만 가볍게 묻고(ping), 바뀌었으면 바로 가져온다.
+  //  - 표시(stamp)는 수집함을 받기 「전에」 읽어 둔다 → 그 사이 온 문자도 다음 ping 에서 표시가 달라 다시 가져온다(두 번 합쳐도 같다).
+  //  - 가져오는 중에 또 오면 끝난 뒤 한 번 더 돈다(놓치지 않게).
+  //  - 「문자 누락」 점검은 뒤 문자가 온 지 3분 뒤에 하므로, 새 문자 뒤 3분 20초에 한 번 더 본다.
   useEffect(() => {
-    let stop = false, busy = false, waitT = null;
+    let stop = false, busy = false, again = false, waitT = null, gapT = null, seen = null;
+    const stampNow = () => fetch("/api/bank/smskey/ping", { cache: "no-store" })
+      .then(r => r.ok ? r.json() : null).then(j => j ? `${j.lastAt || ""}|${j.seenAt || ""}` : null).catch(() => null);
     const run = async () => {
-      if (stop || busy) return;
+      if (stop) return;
+      if (busy) { again = true; return; }
       if (!initialized.current) { clearTimeout(waitT); waitT = setTimeout(run, 3000); return; }
       if (document.visibilityState !== "visible") return;
       busy = true;
+      const stampP = stampNow();
       try {
         const r = await fetch("/api/bank/inbox", { cache: "no-store" });
         if (!r.ok) return;
@@ -27414,15 +27422,27 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
             showToast(`⚠️ 은행 문자가 ${gr.added.length}통 빠졌어요 — 입금 ${sum.toLocaleString()}원을 잔액으로 찾아 입금내역에 「문자 누락」으로 넣었습니다. 입금자를 확인하세요`, "info");
           }, 0);
         }
-      } catch { /* 연동 전·오프라인 */ } finally { busy = false; }
+      } catch { /* 연동 전·오프라인 */ } finally {
+        const st = await stampP; if (st) seen = st;
+        busy = false;
+        if (again && !stop) { again = false; setTimeout(run, 0); }
+      }
+    };
+    const ping = async () => {
+      if (stop || busy || !initialized.current || document.visibilityState !== "visible") return;
+      const st = await stampNow();
+      if (!st || stop || st === seen) return;
+      run();
+      clearTimeout(gapT); gapT = setTimeout(run, 200 * 1000);
     };
     run();
     const iv = setInterval(run, 10 * 60 * 1000);
+    const pv = setInterval(ping, 15 * 1000);
     const onVis = () => { if (document.visibilityState === "visible") run(); };
     const onRefresh = () => run();
     document.addEventListener("visibilitychange", onVis);
     window.addEventListener("frw-bank-inbox-refresh", onRefresh);
-    return () => { stop = true; clearTimeout(waitT); clearInterval(iv); document.removeEventListener("visibilitychange", onVis); window.removeEventListener("frw-bank-inbox-refresh", onRefresh); };
+    return () => { stop = true; clearTimeout(waitT); clearTimeout(gapT); clearInterval(iv); clearInterval(pv); document.removeEventListener("visibilitychange", onVis); window.removeEventListener("frw-bank-inbox-refresh", onRefresh); };
   }, []);
 
   // visibility 핸들러: 백그라운드 → 포그라운드 복귀 시 cloud 재로드

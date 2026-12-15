@@ -21,6 +21,28 @@ const fbUrl = (env, path) => `https://${FB_HOST}${path}.json?auth=${encodeURICom
 async function fbGet(env, path) { const r = await fetch(fbUrl(env, path)); return r.ok ? r.json() : null; }
 async function fbPut(env, path, v) { const r = await fetch(fbUrl(env, path), { method: "PUT", body: JSON.stringify(v) }); if (!r.ok) throw new Error(`Firebase ${r.status}`); }
 async function fbPatch(env, path, v) { const r = await fetch(fbUrl(env, path), { method: "PATCH", body: JSON.stringify(v) }); if (!r.ok) throw new Error(`Firebase ${r.status}`); }
+// 여러 곳을 한 번에 — Firebase 다중 경로 쓰기는 한 번 오가고, 전부 되거나 전부 안 된다(입금함만 들어가고 잔액 기록이 빠지는 일이 없다).
+// 잠깐 끊겨도 놓치지 않게 짧게 세 번까지 다시 한다.
+async function fbMulti(env, updates) {
+  let last;
+  for (let k = 0; k < 3; k++) {
+    try { await fbPatch(env, "/", updates); return; } catch (e) { last = e; }
+    await new Promise(r => setTimeout(r, 150 * (k + 1)));
+  }
+  throw last;
+}
+
+// 문자 받을 설정(토큰·계좌 앞자리) — 연속으로 문자가 오면 매번 읽지 않게 잠깐 기억한다.
+// 앱에서 주소를 새로 만들거나 끄면 이 서버에서는 바로 잊고, 다른 서버에서도 길어야 CFG_TTL 안에 바뀐다.
+const CFG_TTL = 20000;
+let cfgCache = null;   // { cfg, exp }
+async function getCfg(env, fresh) {
+  if (!fresh && cfgCache && cfgCache.exp > Date.now()) return cfgCache.cfg;
+  const cfg = (await fbGet(env, SMS_CFG_PATH)) || {};
+  cfgCache = { cfg, exp: Date.now() + CFG_TTL };
+  return cfg;
+}
+export function forgetSmsCfg() { cfgCache = null; }
 
 const json = (data, status = 200) => new Response(JSON.stringify(data), {
   status, headers: { "Content-Type": "application/json; charset=utf-8", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store" },
@@ -84,11 +106,22 @@ const randomToken = () => [...crypto.getRandomValues(new Uint8Array(24))].map(x 
 const kstNow = () => new Date(Date.now() + 9 * 3600e3).toISOString();
 
 // 로그 — 최근 30통 (인식 실패를 앱에서 보고 고칠 수 있게). 계좌번호는 끝 4자리만 남긴다.
-async function pushLog(env, entry) {
-  const cur = (await fbGet(env, SMS_LOG_PATH)) || [];
-  const list = (Array.isArray(cur) ? cur : Object.values(cur)).filter(Boolean);
-  list.unshift(entry);
-  await fbPut(env, SMS_LOG_PATH, list.slice(0, 30));
+// 문자가 동시에 와도 서로 덮지 않게 한 통마다 자기 열쇠로 넣고(예전처럼 통째로 읽고 다시 쓰지 않는다), 30통 넘는 것은 나중에 정리한다.
+const LOG_KEEP = 30;
+let logSeq = 0;
+const logKey = (ms) => `l${String(9e15 - ms).padStart(16, "0")}${String(++logSeq % 1000).padStart(3, "0")}${Math.random().toString(36).slice(2, 6)}`;
+const logTs = (l) => Number(l && l.ts) || Date.parse(String((l && l.at) || "").replace(/Z?$/, "Z")) - 9 * 3600e3 || 0;
+export function smsLogList(raw) {
+  return (Array.isArray(raw) ? raw : raw && typeof raw === "object" ? Object.values(raw) : []).filter(Boolean).sort((a, b) => logTs(b) - logTs(a));
+}
+async function pruneLog(env) {
+  const raw = await fbGet(env, SMS_LOG_PATH);
+  if (!raw || typeof raw !== "object") return;
+  const ents = Object.entries(raw).filter(([, v]) => v).sort((a, b) => logTs(b[1]) - logTs(a[1]));
+  if (ents.length <= LOG_KEEP) return;
+  const del = {};
+  ents.slice(LOG_KEEP).forEach(([k]) => { del[k] = null; });
+  await fbPatch(env, SMS_LOG_PATH, del);
 }
 const maskText = (t) => String(t || "").replace(/(\d{2,8})[*Xx]{1,8}(\d{1,8})/g, (m, a, b) => `****${(a + b).slice(-4)}`).slice(0, 300);
 
@@ -111,46 +144,50 @@ export function splitBankSms(text, nowKst) {
   return ok ? segs : [raw];
 }
 
-// 문자 한 통 처리 → 결과 (계좌 조건·카드·출금·입금)
-async function handleOneSms(env, cfg, text, now, multi) {
+// 문자 한 통 → { result, put } — 여기서는 쓰지 않고 「어디에 무엇을 쓸지」만 만든다. 모아서 한 번에 쓴다.
+function planOneSms(cfg, text, now, multi, ms) {
   const tag = multi > 1 ? { multi } : {};
+  const put = {};
+  const log = (entry) => { put[`${SMS_LOG_PATH.slice(1)}/${logKey(ms)}`] = { at: now, ts: ms, ...entry, ...tag }; };
   // 계좌 앞자리를 정해 두면 그 숫자가 들어 있는 문자만 받는다 (다른 통장·카드 문자 차단)
   const hint = String(cfg.acctHint || "").replace(/\D/g, "");
   if (hint && !text.replace(/[\s-]/g, "").includes(hint)) {
-    await pushLog(env, { at: now, ok: true, kind: "other", text: "", ...tag });
-    return { ok: true, kind: "other", skipped: "다른 계좌 문자는 건너뜁니다" };
+    log({ ok: true, kind: "other", text: "" });
+    return { result: { ok: true, kind: "other", skipped: "다른 계좌 문자는 건너뜁니다" }, put };
   }
   const p = parseBankSms(text, now.slice(0, 10));
   if (p.kind === "card") {
-    await pushLog(env, { at: now, ok: true, kind: "card", text: "", ...tag });   // 카드 내용은 남기지 않는다
-    return { ok: true, kind: "card", skipped: "카드 문자는 건너뜁니다" };
+    log({ ok: true, kind: "card", text: "" });   // 카드 내용은 남기지 않는다
+    return { result: { ok: true, kind: "card", skipped: "카드 문자는 건너뜁니다" }, put };
   }
   if (p.error) {
-    await pushLog(env, { at: now, ok: false, error: p.error, text: maskText(text), ...tag });
-    return { ok: false, error: p.error };
+    log({ ok: false, error: p.error, text: maskText(text) });
+    return { result: { ok: false, error: p.error }, put };
   }
   const ext = `${p.last4 || "sms"}|${p.date.replace(/-/g, "")}${p.time.replace(":", "")}|${p.amount}|${p.bal ?? ""}`;
   const key = ext.replace(/[.#$/\[\]|]/g, "_");
   if (p.bal != null) {
-    try { await fbPatch(env, SMS_CHAIN_PATH, { [key]: { ext, last4: p.last4 || "", date: p.date, time: p.time, kind: p.kind === "in" ? "in" : "out", amount: p.amount, bal: p.bal, name: String(p.name || "").slice(0, 40), at: now } }); } catch {}
+    put[`${SMS_CHAIN_PATH.slice(1)}/${key}`] = { ext, last4: p.last4 || "", date: p.date, time: p.time, kind: p.kind === "in" ? "in" : "out", amount: p.amount, bal: p.bal, name: String(p.name || "").slice(0, 40), at: now };
   }
   if (p.kind !== "in") {
-    await pushLog(env, { at: now, ok: true, kind: "out", date: p.date, time: p.time, amount: p.amount, name: p.name, text: maskText(text), ...tag });
-    return { ok: true, kind: "out", skipped: "출금은 입금함에 넣지 않습니다", amount: p.amount };
+    log({ ok: true, kind: "out", date: p.date, time: p.time, amount: p.amount, name: p.name, text: maskText(text) });
+    return { result: { ok: true, kind: "out", skipped: "출금은 입금함에 넣지 않습니다", amount: p.amount }, put };
   }
-  const item = { ext, acct: p.last4, biz: cfg.biz || "nj", date: p.date, time: p.time, amount: p.amount,
-    ...(p.bal != null ? { bal: p.bal } : {}), name: p.name, memo: "", remarks: "문자", src: "sms", collectedAt: Date.now() };
-  await fbPatch(env, BANK_INBOX_PATH, { [key]: item });
-  await pushLog(env, { at: now, ok: true, kind: "in", date: p.date, time: p.time, amount: p.amount, name: p.name, text: maskText(text), ...tag });
-  return { ok: true, kind: "in", date: p.date, time: p.time, amount: p.amount, name: p.name };
+  put[`${BANK_INBOX_PATH.slice(1)}/${key}`] = { ext, acct: p.last4, biz: cfg.biz || "nj", date: p.date, time: p.time, amount: p.amount,
+    ...(p.bal != null ? { bal: p.bal } : {}), name: p.name, memo: "", remarks: "문자", src: "sms", collectedAt: ms };
+  log({ ok: true, kind: "in", date: p.date, time: p.time, amount: p.amount, name: p.name, text: maskText(text) });
+  return { result: { ok: true, kind: "in", date: p.date, time: p.time, amount: p.amount, name: p.name }, put };
 }
 
 // 공개 경로: POST /api/bank/sms/<토큰>   본문 = 문자 원문(text/plain) 또는 {"text": "..."}
-export async function handleBankSmsPublic(request, env, url) {
+// 빠르게: 설정은 잠깐 기억해 두고(getCfg), 입금함·잔액 기록·로그·마지막 받은 때를 한 번에 써서(fbMulti) 데이터베이스를 한 번만 오간다.
+// 저장이 끝난 뒤에 답한다 — 답이 「받았다」면 이미 입금함에 들어가 있다. 로그 30통 정리는 답한 뒤에 한다.
+export async function handleBankSmsPublic(request, env, url, ctx) {
   const m = /^\/api\/bank\/sms\/([a-f0-9]{16,64})\/?$/.exec(url.pathname);
   if (!m) return json({ error: "Not found" }, 404);
   if (request.method !== "POST") return json({ error: "POST 로 보내 주세요" }, 405);
-  const cfg = (await fbGet(env, SMS_CFG_PATH)) || {};
+  let cfg = await getCfg(env);
+  if (cfg.token !== m[1]) cfg = await getCfg(env, true);   // 기억한 것과 다르면 새로 읽어 다시 본다(방금 주소를 바꾼 경우)
   if (!cfg.token || cfg.token !== m[1]) return json({ error: "주소가 맞지 않습니다 — 앱에서 새 주소를 확인하세요" }, 403);
   let text = "";
   const ct = request.headers.get("content-type") || "";
@@ -164,31 +201,46 @@ export async function handleBankSmsPublic(request, env, url) {
   const auth = await websalesAuthFromSms(env, text);
   // 받은 때와 결과만 남긴다(번호·문자 내용은 남기지 않는다) — 앱에서 「자동 전달이 되고 있는지」 보여 주려고
   if (auth) { try { await fbPatch(env, SMS_CFG_PATH, { authAt: kstNow(), authOk: !!auth.ok, authNote: String(auth.note || "").slice(0, 60) }); } catch {} return json(auth); }
-  const now = kstNow();
+  const ms = Date.now(), now = kstNow();
   const segs = splitBankSms(text, now.slice(0, 10)).slice(0, 10);
-  const results = [];
-  for (const sg of segs) results.push(await handleOneSms(env, cfg, sg, now, segs.length));   // 기록이 서로 덮지 않게 차례로
-  if (results.some(r => r.kind === "in")) await fbPatch(env, SMS_CFG_PATH, { lastAt: now });
+  const plans = segs.map(sg => planOneSms(cfg, sg, now, segs.length, ms));
+  const results = plans.map(x => x.result);
+  const put = Object.assign({}, ...plans.map(x => x.put));
+  const cfgPath = SMS_CFG_PATH.slice(1);
+  if (results.some(r => r.kind === "in")) put[`${cfgPath}/lastAt`] = now;
+  // 앱이 「새 문자가 왔나」만 가볍게 묻는 표시 — 입금·출금(잔액 기록)이 바뀌면 같이 바뀐다
+  if (results.some(r => r.kind === "in" || r.kind === "out")) put[`${cfgPath}/seenAt`] = `${now}#${ms % 100000}`;
+  try { await fbMulti(env, put); }
+  catch (e) { return json({ ok: false, error: "저장하지 못했습니다 — 잠시 뒤 다시 보내 주세요", detail: String(e && e.message || e) }, 503); }
+  const tidy = pruneLog(env).catch(() => {});
+  if (ctx && ctx.waitUntil) ctx.waitUntil(tidy); else await tidy;
   return json(results.length === 1 ? results[0] : { ok: results.every(r => r.ok), count: results.length, items: results });
 }
 
 // 관리 경로 (로그인 필요): /api/bank/smskey/status | issue | disable
 export async function handleBankSmsAdmin(request, env, url) {
-  const cfg = (await fbGet(env, SMS_CFG_PATH)) || {};
   const p = url.pathname.replace(/\/+$/, "");
+  // 새 문자가 왔나 — 앱이 화면을 보고 있는 동안 자주 묻는다. 마지막 받은 때 두 개만 돌려준다(가볍게).
+  if (p === "/api/bank/smskey/ping") {
+    const [lastAt, seenAt] = await Promise.all([fbGet(env, `${SMS_CFG_PATH}/lastAt`), fbGet(env, `${SMS_CFG_PATH}/seenAt`)]);
+    return json({ lastAt: lastAt || null, seenAt: seenAt || null });
+  }
+  const cfg = (await fbGet(env, SMS_CFG_PATH)) || {};
   if (p === "/api/bank/smskey/status") {
     const log = (await fbGet(env, SMS_LOG_PATH)) || [];
     return json({ enabled: !!cfg.token, token: cfg.token || null, biz: cfg.biz || "nj", acctHint: cfg.acctHint || "", at: cfg.at || null, lastAt: cfg.lastAt || null, authAt: cfg.authAt || null, authOk: cfg.authOk !== false, authNote: cfg.authNote || "",
-      log: (Array.isArray(log) ? log : Object.values(log)).filter(Boolean).slice(0, 15) });
+      log: smsLogList(log).slice(0, 15) });
   }
   if (p === "/api/bank/smskey/issue" && request.method === "POST") {
     let b = {}; try { b = await request.json(); } catch {}
     const next = { token: randomToken(), biz: b.biz === "corp" ? "corp" : "nj", acctHint: cfg.acctHint || "", at: kstNow() };
     await fbPut(env, SMS_CFG_PATH, next);
+    forgetSmsCfg();
     return json({ ok: true, ...next });
   }
   if (p === "/api/bank/smskey/disable" && request.method === "POST") {
     await fbPut(env, SMS_CFG_PATH, { token: "", biz: cfg.biz || "nj", at: kstNow() });
+    forgetSmsCfg();
     return json({ ok: true, enabled: false });
   }
   // 계좌 앞자리 (숫자 3~8자리, 빈 값이면 해제)
@@ -197,6 +249,7 @@ export async function handleBankSmsAdmin(request, env, url) {
     const hint = String(b.hint || "").replace(/\D/g, "").slice(0, 8);
     if (hint && hint.length < 3) return json({ error: "3자리 이상 넣어 주세요" }, 400);
     await fbPatch(env, SMS_CFG_PATH, { acctHint: hint });
+    forgetSmsCfg();
     return json({ ok: true, acctHint: hint });
   }
   // 잔액 점검용 문자 묶음 — 최근 120일

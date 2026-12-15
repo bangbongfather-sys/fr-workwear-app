@@ -731,7 +731,7 @@ async function toolGetSection(args, env) {
   // 배포 확인용 마커 — 어떤 커밋이 라이브인지 원격에서 검증 (Claude가 배포 상태 점검에 사용)
   if (section === "_version") {
     // 배포 확인용 — 앱(index.html)만 바뀐 커밋은 자동 배포가 안 걸리는 경우가 있어, 앱을 고칠 때 이 값을 같이 올려 배포를 확실히 한다
-    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-14-write-tools1", note: "MCP 쓰기 도구 4종 추가 — 원단·공임 단가표, 세무, 회의록, 발주서" }) }] };
+    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-15-banksms-fast1", note: "은행 문자 빠르게 받기 — 한 번에 저장, 앱이 15초마다 새 문자 확인" }) }] };
   }
   // 회의 녹음 받아쓰기·요약이 서버에서 실제로 도는지 진단 (Workers AI 를 몇 번 부른다)
   if (section === "_meeting:selftest") return textContent(await meetingSelfTest(env));
@@ -872,7 +872,7 @@ async function toolGetSection(args, env) {
     return compact({ 연결: !!(cfg && cfg.token), 계좌앞자리: (cfg && cfg.acctHint) || "", 마지막입금문자: (cfg && cfg.lastAt) || "",
       이카운트인증문자: cfg && cfg.authAt ? { 받은때: cfg.authAt, 건넴: cfg.authOk !== false, 메모: cfg.authNote || "" } : "아직 없음", 문자수: list.length, 출금문자수: list.filter((x) => x.kind !== "in").length,
       첫날: list.length ? list[0].date : "", 문자: pick,
-      최근기록: asList(log).slice(0, 15).map((l) => ({ 때: l.at, 결과: l.ok ? (l.kind || "") : `실패: ${l.error || ""}`, 금액: l.amount, 이름: l.name, 묶음: l.multi })) });
+      최근기록: asList(log).sort((a, b) => smsLogTs(b) - smsLogTs(a)).slice(0, 30).map((l) => ({ 때: l.at, 결과: l.ok ? (l.kind || "") : `실패: ${l.error || ""}`, 금액: l.amount, 이름: l.name, 묶음: l.multi })) });
   }
   if (section === "_deposit_inbox" || section.startsWith("_deposit_inbox:")) {
     let o = {}; if (section.length > 15) { try { o = JSON.parse(section.slice(15)); } catch {} }
@@ -966,6 +966,8 @@ async function toolGetSection(args, env) {
 // 큰 섹션(장부·재고·매입·일정)을 서버에서 줄여서 한 번에 넘긴다. get_business_section 은
 // 60KB에서 잘리기 때문에 페이지가 원본을 직접 읽으면 최근 달이 빠진다.
 const asList = (v) => (Array.isArray(v) ? v : v ? Object.values(v) : []).filter(Boolean);
+// 은행 문자 기록의 때(ms) — 새 기록은 ts, 예전 기록은 at(한국 시각 ISO)
+const smsLogTs = (l) => Number(l && l.ts) || Date.parse(String((l && l.at) || "").replace(/Z?$/, "Z")) - 9 * 3600e3 || 0;
 function kstNow() {
   const d = new Date(Date.now() + 9 * 3600e3);
   return { ymd: d.toISOString().slice(0, 10), ym: d.toISOString().slice(0, 7), iso: d.toISOString().slice(0, 19) + "+09:00" };
