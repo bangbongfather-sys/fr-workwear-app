@@ -2527,7 +2527,11 @@ function fbEscapeKeys(v) {
   if (Array.isArray(v)) return v.map(fbEscapeKeys);
   if (v && typeof v === "object") {
     const o = {};
-    for (const k of Object.keys(v)) o[fbEscKey(k)] = fbEscapeKeys(v[k]);
+    for (const k of Object.keys(v)) {
+      // 빈 키는 Firebase 가 거부해 저장 전체가 실패한다 → 그 항목만 버리고 콘솔에 남긴다
+      if (k === "") { try { console.warn("[동기화] 빈 이름 키 항목을 저장에서 뺐습니다", v[k]); } catch {} continue; }
+      o[fbEscKey(k)] = fbEscapeKeys(v[k]);
+    }
     return o;
   }
   return v;
@@ -2557,7 +2561,30 @@ async function cloudSave(data) {
   const safe = {};
   for (const k of Object.keys(data)) safe[k] = (k.startsWith("_revs/") || k.startsWith("_sigs/")) ? data[k] : fbEscapeKeys(data[k]);
   const r = await fetch(FB_URL, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(safe) });
-  if (!r.ok) throw new Error("save failed");
+  // 409 = 서버가 판 번호가 어긋났다고 거절(그 사이 다른 기기가 저장함) → 부르는 쪽이 다시 읽고 합친다
+  if (!r.ok) { const e = new Error("save failed"); e.status = r.status; throw e; }
+}
+// 섹션이 비었을 때의 모양. Firebase 는 빈 목록·빈 객체를 저장하지 않고 키째 지우므로,
+// 서버 _revs 에 번호는 있는데 값이 없으면 「마지막 항목까지 지운 것」이다 → 이 빈 값으로 받아야 옛 목록이 되살아나지 않는다.
+const SECTION_EMPTY_OBJ = new Set(["monthlySales", "ledgers", "clientAR", "purchaseDateMemos", "payables", "dailyNotes", "weeklyGoals", "planner", "payrolls", "hrSettings", "finance"]);
+function emptySectionValue(s) {
+  if (s === "apiKey" || s === "companySeal") return "";
+  if (s === "stock") return { items: [], updatedAt: "", fileName: "" };
+  if (s === "bankDeposits") return { items: [], nameMap: {} };
+  return SECTION_EMPTY_OBJ.has(s) ? {} : [];
+}
+// 서버에서 통째로 받은 값 d 에서 secs 섹션만 골라 낸다 (값이 없고 번호만 있으면 빈 값). _revs 는 그대로 붙인다.
+function cloudPick(d, secs) {
+  if (!d || typeof d !== "object") return d;
+  const revs = d._revs && typeof d._revs === "object" ? d._revs : {};
+  const o = {};
+  if (d._rev !== undefined) o._rev = d._rev;
+  if (d._revs !== undefined) o._revs = d._revs;
+  for (const s of secs) {
+    if (d[s] !== undefined && d[s] !== null) o[s] = d[s];
+    else if (revs[s] != null) o[s] = emptySectionValue(s);
+  }
+  return o;
 }
 
 // 백업 스냅샷: 4시간 슬롯마다 1회(UTC 00/04/08/12/16/20), 별도 노드에 저장.
@@ -27464,6 +27491,15 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
   const mergeBase = useRef({});        // 충돌 자동 병합 기준 — 입금내역·미수금 원장을 이 기기가 마지막으로 서버와 맞춘 값
   const savingRef = useRef(false);     // 클라우드 저장 in-flight 여부 (동시 저장 경합 방지)
   const resaveRef = useRef(false);     // 저장 중에 또 바뀜 → 저장 끝나면 한 번 더 돌린다
+  // 합치지 못해 멈춘 섹션 — 자동 재시도와 「서버 값 다시 받기」에서 뺀다. 이 기기에서 그 섹션을 다시 고치거나 새로고침하면 풀린다.
+  // (예전엔 충돌 하나가 남으면 8초마다 저장을 끝없이 다시 시도했고, 그동안 다른 기기 변경도 받지 못했다)
+  const conflictSecs = useRef(new Set());
+  const activeDirty = () => [...dirtySections.current].filter(s => !conflictSecs.current.has(s));
+  // 받은 서버 값을 화면에 넣어도 되는지 — 저장 대기·저장 중·아직 안 올린 변경이 있으면 넣지 않는다 (받는 동안 한 입력·처리가 덮이지 않게)
+  const localBusy = () => !!syncTimer.current || savingRef.current || resaveRef.current || activeDirty().length > 0 || (conflictSecs.current.size === 0 && load("frw_dirty", false));
+  const receivableSecs = () => CLOUD_SECTIONS.filter(s => !conflictSecs.current.has(s));
+  const idleStatus = () => (conflictSecs.current.size ? "conflict" : "saved");
+  const busyStatus = () => (syncTimer.current || savingRef.current || activeDirty().length ? "syncing" : idleStatus());
   // dirty 플래그와 dirty 섹션 목록을 localStorage에 함께 보존 → 오프라인 작업 후 앱을 껐다 켜도
   // (특히 오프라인 상태로 재시작해 cloudLoad가 실패해도) 복원돼 재연결 시 정상 푸시됨.
   // dirty 표시와 함께 "그때 내가 알던 서버 rev" 도 남긴다. 재시작 후 서버 rev 가 이보다 앞서
@@ -27613,14 +27649,26 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
     if (d.prodTrash !== undefined && Array.isArray(d.prodTrash)) setProdTrash(d.prodTrash);
     if (d.companySeal !== undefined && typeof d.companySeal === "string") setCompanySeal(d.companySeal);
     if (d.monthlySales !== undefined) setMonthlySales(d.monthlySales);
-    if (d.yearlyRevenue !== undefined && Array.isArray(d.yearlyRevenue)) setYearlyRevenue(d.yearlyRevenue);
+    if (d.yearlyRevenue !== undefined && Array.isArray(d.yearlyRevenue) && d.yearlyRevenue.length > 0) setYearlyRevenue(d.yearlyRevenue);
     if (d.purchaseDateMemos !== undefined && d.purchaseDateMemos && typeof d.purchaseDateMemos === "object") setPurchaseDateMemos(d.purchaseDateMemos);
     if (d.stock !== undefined && d.stock && typeof d.stock === "object" && Array.isArray(d.stock.items)) setStock(d.stock);
     // 멀티기기 충돌 감지용 — 서버가 들고 있는 현재 리비전 번호 기억 (state엔 안 들어감)
     if (typeof d._rev === "number") lastKnownRev.current = d._rev;
-    // 섹션별 rev 동기화: 방금 받아온 데이터가 서버 최신본이므로, 내가 아는 섹션 rev를 서버 값으로 맞춤.
-    if (d._revs && typeof d._revs === "object") knownRevs.current = { ...d._revs };
+    // 섹션별 rev 동기화: 이번에 실제로 받아 넣은 섹션만 서버 번호로 맞춘다.
+    // (예전엔 일부 섹션만 넣어도 모든 섹션을 「최신」으로 표시해, 안 넣은 섹션의 옛 값이 나중에 서버를 덮었다)
+    if (d._revs && typeof d._revs === "object") {
+      const nk = { ...knownRevs.current };
+      for (const k of CLOUD_SECTIONS) if (d[k] !== undefined && d._revs[k] != null) nk[k] = d._revs[k];
+      knownRevs.current = nk;
+    }
   };
+  // 섹션 이름 → 화면 값 바꾸는 함수 (저장이 끝난 뒤 최신 값에 합쳐 넣을 때 쓴다)
+  const sectionSetter = (s) => ({ materials: setMaterials, laborItems: setLaborItems, apiKey: setApiKey, orders: setOrders, clients: setClients, suppliers: setSuppliers,
+    purchaseOrders: setPurchaseOrders, fabricIntakes: setFabricIntakes, monthlySales: setMonthlySales, bids: setBids, ledgers: setLedgers, clientAR: setClientAR,
+    accounts: setAccounts, investments: setInvestments, cashFlows: setCashFlows, scheduledExpenses: setScheduledExpenses, purchaseSubTabs: setPurchaseSubTabs,
+    todos: setTodos, notes: setNotes, recurringSchedules: setRecurringSchedules, yearlyRevenue: setYearlyRevenue, purchaseDateMemos: setPurchaseDateMemos,
+    stock: setStock, payables: setPayables, bankDeposits: setBankDeposits, taxes: setTaxes, meetings: setMeetings, dailyNotes: setDailyNotes,
+    weeklyGoals: setWeeklyGoals, planner: setPlanner, employees: setEmployees, payrolls: setPayrolls, leaves: setLeaves, hrSettings: setHrSettings, finance: setFinance })[s] || null;
 
   useEffect(() => {
     // 미동기화 로컬 변경(frw_dirty)이 있으면 클라우드 데이터를 적용하지 않는다 —
@@ -27638,9 +27686,15 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
       // 클라우드에 계획이 이미 있으면 절대 넣지 않는다 (이 기기에 미동기화 변경이 있어 클라우드 값을 안 받는 경우에도)
       plannerLoadOk = !!d && !plannerHasPlans(plannerNormalize(d.planner));
       if (hasUnsynced) {
-        // 충돌 감지용 서버 리비전만 기억하고 데이터는 로컬 유지
         if (d && typeof d._rev === "number") lastKnownRev.current = d._rev;
-        if (d && d._revs && typeof d._revs === "object") knownRevs.current = { ...d._revs };
+        // 아직 안 올린 섹션은 「고치기 시작할 때 알던 서버 번호」를 기준으로 둔다. 서버 최신 번호로 올리면 안 된다 — 내 값은 그 판이 아니다.
+        // (예전엔 여기서 모든 섹션 번호를 서버 최신으로 맞춰, 받지도 않은 섹션의 옛 값이 「최신」으로 표시됐다)
+        const dirtyRevs0 = load("frw_dirty_revs", null);
+        if (dirtyRevs0 && typeof dirtyRevs0 === "object") for (const sec of dirtySections.current) if (dirtyRevs0[sec] != null) knownRevs.current[sec] = dirtyRevs0[sec];
+        // 이 기기에서 고치지 않은 섹션은 서버 값을 그대로 받는다 (번호와 값이 함께 최신이 되게).
+        // 예전엔 고치지 않은 장부·입금내역이 기기의 옛 값인 채 「최신」으로 표시돼, 은행 자동수집 합치기 등으로 바뀌면 옛 값이 서버를 덮었다.
+        const partial = d ? cloudPick(d, CLOUD_SECTIONS.filter(sec => !dirtySections.current.has(sec))) : null;
+        const srvVal = (sec) => (d[sec] !== undefined && d[sec] !== null) ? d[sec] : emptySectionValue(sec);
         // ── 2026-09 요척서 유실 사고 재발 방지 ──
         // 예전엔 frw_dirty 가 켜진 채 다시 열면 dirty 섹션 전부를 "내 로컬이 최신"으로 보고
         // 통째로 밀어올렸다. 그 사이 다른 기기가 같은 섹션을 바꿨어도 방금 받은 rev 를
@@ -27652,8 +27706,8 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
           load("frw_dirty_revs", null),
           (d && d._revs && typeof d._revs === "object") ? d._revs : {}
         );
+        const mergedSecs = [];
         if (stale.length && d) {
-          const partial = {}, mergedSecs = [];
           const mine0 = latestSnapshot.current || {};
           const sigs = (d._sigs && typeof d._sigs === "object") ? d._sigs : {};
           stale.forEach(sec => {
@@ -27669,21 +27723,19 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
               } catch { g = null; }
             }
             if (g && g.ok) { partial[sec] = g.value; mergedSecs.push(sec); setSyncBase(sec, d[sec] === undefined ? null : d[sec]); }
-            else if (d[sec] !== undefined) partial[sec] = d[sec];
+            else partial[sec] = srvVal(sec);   // 서버에서 그 섹션을 다 지웠으면 빈 값으로 (stale = 서버에 번호가 있다)
           });
           const moneyLost = stale.filter(sec => MONEY_SECTIONS.includes(sec) && !mergedSecs.includes(sec));
           const moneyAlso = [];
           if (moneyLost.length) {
             MONEY_SECTIONS.forEach(sec => {
               if (!dirtySections.current.has(sec) || moneyLost.includes(sec)) return;
-              if (d[sec] !== undefined) partial[sec] = d[sec];
+              if (d[sec] !== undefined || (d._revs && d._revs[sec] != null)) partial[sec] = srvVal(sec);
               const i = mergedSecs.indexOf(sec); if (i >= 0) mergedSecs.splice(i, 1);
               moneyAlso.push(sec);
             });
             setTimeout(() => window.alert("⚠️ 장부·입금 처리 일부가 저장되지 못했습니다\n\n이 기기에서 한 장부·입금내역·미수금 변경이 다른 기기의 저장과 겹쳤는데, 안전하게 합칠 수 없었습니다.\n한쪽만 저장되면 장부와 입금내역이 어긋나므로, 이 기기의 해당 변경을 모두 취소하고 서버 자료로 맞췄습니다.\n\n마지막으로 처리한 입금·청구가 그대로인지 확인하고, 빠진 것은 다시 처리해 주세요."), 1500);
           }
-          partial._revs = d._revs;
-          applyCloudData(partial);
           const dropped = [...stale.filter(sec => !mergedSecs.includes(sec)), ...moneyAlso.filter(sec => !stale.includes(sec))];
           dropped.forEach(sec => { dirtySections.current.delete(sec); clearSyncBase(sec); });   // 합친 섹션은 「아직 안 올린 것」으로 남겨 곧 올린다
           if (dirtySections.current.size === 0) clearDirtyPersist(); else markDirtyPersist();
@@ -27691,9 +27743,14 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
           if (mergedSecs.length) setTimeout(() => showToast(`끊긴 동안 이 기기에서 고친 ${mergedSecs.length}개 항목(${nm(mergedSecs)})을 다른 기기에서 바뀐 내용과 합쳤습니다`, "success"), 800);
           if (dropped.length) setTimeout(() => showToast(`다른 기기에서 먼저 바뀐 ${dropped.length}개 항목(${nm(dropped)})은 서버 데이터를 따랐습니다 — 이 기기의 옛 복사본으로 덮어쓰지 않았습니다`, "info"), mergedSecs.length ? 4200 : 800);
         }
+        if (partial) {
+          applyCloudData(partial);
+          // 합친 입금내역·미수금·플래너의 합치기 기준은 「서버에 있는 값」이다 (합친 값을 기준으로 두면, 올리기 전에 또 겹칠 때 이 기기에서 넣은 줄이 빠진다)
+          mergedSecs.forEach(sec => { if (MERGE_SECTIONS.includes(sec)) mergeBase.current[sec] = JSON.parse(JSON.stringify(sec === "planner" ? plannerNormalize(d.planner) : srvVal(sec))); });
+        }
         setSyncStatus("syncing");
       } else {
-        applyCloudData(d);
+        applyCloudData(cloudPick(d, CLOUD_SECTIONS));
         setSyncStatus("saved");
         // 로드 직후 데이터 그대로 일일 백업 (하루 한 번). 오늘 작업하다 실수로 덮어쓰면 어제 백업으로 복구.
         cloudBackupDaily(d);
@@ -27792,9 +27849,10 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
       if (!initialized.current) return;
       // syncTimer 활성 = 로컬 변경분이 cloud 로 저장 대기 중 → reload 하면 덮어씀 → 스킵
       // frw_dirty = 동기화 실패(오프라인 등)로 클라우드 미반영 변경 있음 → 마찬가지로 스킵
-      if (syncTimer.current || load("frw_dirty", false)) return;
+      if (localBusy()) return;
       setSyncStatus("syncing");
-      cloudLoad().then(d => { applyCloudData(d); setSyncStatus("saved"); }).catch(() => setSyncStatus("error"));
+      // 받는 동안 입력·저장이 시작됐으면 받은 값을 넣지 않는다 (폴링과 같은 방식 — 받는 사이 한 입력이 덮이지 않게)
+      cloudLoad().then(d => { if (localBusy()) { setSyncStatus(busyStatus()); return; } applyCloudData(cloudPick(d, receivableSecs())); setSyncStatus(idleStatus()); }).catch(() => setSyncStatus("error"));
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => document.removeEventListener("visibilitychange", onVisible);
@@ -27811,38 +27869,39 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
       // 스턱 error 자동 복구: 저장이 실패해 error로 박혔는데 온라인이면 스스로 재시도.
       // (순간적 서버 hiccup은 online 이벤트가 안 떠서 onlineRetryTick 경로로는 안 풀림 → 여기서 주기적으로 복구)
       if (syncStatusRef.current === "error" && navigator.onLine && !syncTimer.current) {
-        if (dirtySections.current.size > 0) {
+        if (activeDirty().length > 0) {
           setOnlineRetryTick(t => t + 1); // 미저장 변경 재전송 트리거
         } else {
-          setSyncStatus("saved"); // 재전송할 것 없음 → 배지만 정상화
+          setSyncStatus(idleStatus()); // 재전송할 것 없음 → 배지만 정상화
         }
         return;
       }
       // 안전망: 저장할 게 남아 있는데 예약된 타이머도, 진행 중인 저장도 없으면 여기서 다시 민다.
       // (타이머가 어떤 경로로든 유실돼 변경분이 영영 안 올라가는 상황을 8초 안에 스스로 복구)
-      if (dirtySections.current.size > 0 && !syncTimer.current && !savingRef.current) {
+      // (합치지 못해 멈춘 섹션은 빼고 — 그건 다시 해도 같은 충돌이라 8초마다 끝없이 되풀이됐다)
+      if (activeDirty().length > 0 && !syncTimer.current && !savingRef.current) {
         setSyncStatus("syncing");
         runSave(0);
         return;
       }
-      if (syncTimer.current || load("frw_dirty", false) || dirtySections.current.size > 0) return;
+      if (localBusy()) return;
       try {
         const rr = await fetch(`${FB_URL}/revs`);
         if (!rr.ok) return;
         const serverRevs = await rr.json();
         if (!serverRevs || typeof serverRevs !== "object") return;
         // 내가 아는 것보다 더 최신인 섹션이 하나라도 있으면 받아오기 (없으면 네트워크/리렌더 없음)
-        const newer = CLOUD_SECTIONS.some(k => {
+        const newer = receivableSecs().some(k => {
           const srv = serverRevs[k], kn = knownRevs.current[k];
           return srv != null && (kn == null || srv > kn);
         });
         if (!newer) return;
         // 받아오는 사이 사용자가 입력을 시작했으면 중단 (로컬 우선)
-        if (syncTimer.current || load("frw_dirty", false) || dirtySections.current.size > 0) return;
+        if (localBusy()) return;
         const d = await cloudLoad();
-        if (syncTimer.current || load("frw_dirty", false) || dirtySections.current.size > 0) return;
-        applyCloudData(d); // skipPush·knownRevs 내부에서 갱신
-        setSyncStatus("saved");
+        if (localBusy()) return;
+        applyCloudData(cloudPick(d, receivableSecs())); // skipPush·knownRevs 내부에서 갱신 (멈춘 섹션은 받지 않는다)
+        setSyncStatus(idleStatus());
       } catch { /* 폴링 실패는 조용히 무시 — 다음 주기에 재시도 */ }
     };
     const id = setInterval(tick, POLL_MS);
@@ -27888,9 +27947,10 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
   //  3) 저장은 한 번에 하나만. 겹쳐 돌면 늦게 시작한 저장이 먼저 끝나며 옛 값이 최종본이 된다.
   const runSave = useCallback(async (attempt) => {
     if (savingRef.current) { resaveRef.current = true; return; }  // 진행 중 → 끝나고 다시
-    const sections = Array.from(dirtySections.current);
+    // 합치지 못해 멈춘 섹션은 빼고 올린다 (그 섹션을 다시 고치면 다시 시도한다)
+    const sections = activeDirty();
     // 바뀐 섹션이 없으면 그냥 정상. (예전엔 이 경우까지 "충돌"로 처리해 사용자를 놀라게 했다)
-    if (sections.length === 0) { clearDirtyPersist(); setSyncStatus("saved"); return; }
+    if (sections.length === 0) { if (dirtySections.current.size === 0) clearDirtyPersist(); setSyncStatus(idleStatus()); return; }
     const cur = latestSnapshot.current || {};
     // 서버의 섹션별 rev(_revs)와 내용 지문(_sig)을 읽어, 이 저장이 안전한지 판정한다.
     let serverRevs = null, serverSigs = null, revsOk = false;
@@ -27951,6 +28011,7 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
         pushable.push(s);
       } catch { /* 못 받으면 예전처럼 충돌로 둔다 */ }
     }
+    const takeServer = [];
     for (const s of plan.shrink) {
       const my = mySigs[s] || { n: 0, m: 0 }, srv = (serverSigs && serverSigs[s]) || { n: 0, m: 0 };
       const label = SECTION_LABELS[s] || s;
@@ -27962,7 +28023,27 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
         `[취소] = 서버 데이터를 받습니다 (권장)\n` +
         `[확인] = 그래도 이 기기 것으로 덮어씁니다`
       );
-      if (ok) pushable.push(s); else conflicts.push(s);
+      if (ok) pushable.push(s); else takeServer.push(s);
+    }
+    // [취소] = 서버 것을 받는다 — 그 섹션을 서버 값으로 넣고 「아직 안 올린 것」·합치기 기준을 지운다.
+    // (예전엔 받지 않고 충돌로만 남겨, 같은 확인창이 저장 때마다 되풀이해 떴다)
+    // 돈 묶음이면 세 묶음을 함께 서버 값으로 맞춘다 — 한쪽만 서버로 돌리면 장부와 입금내역이 어긋난다.
+    if (takeServer.length) {
+      const secsT = takeServer.some(s => MONEY_SECTIONS.includes(s)) ? [...new Set([...takeServer, ...MONEY_SECTIONS])] : takeServer;
+      let srvD = null;
+      try { srvD = await cloudLoad(); } catch { srvD = null; }
+      if (srvD && typeof srvD === "object") {
+        for (const s of secsT) {
+          let i = pushable.indexOf(s); if (i >= 0) pushable.splice(i, 1);
+          i = conflicts.indexOf(s); if (i >= 0) conflicts.splice(i, 1);
+          i = mergedGeneric.indexOf(s); if (i >= 0) mergedGeneric.splice(i, 1);
+          delete mergedVals[s];
+          dirtySections.current.delete(s); conflictSecs.current.delete(s); clearSyncBase(s);
+        }
+        applyCloudData(cloudPick(srvD, secsT));
+        if (dirtySections.current.size === 0) clearDirtyPersist(); else markDirtyPersist();
+        showToast(`${secsT.map(s => SECTION_LABELS[s] || s).join("·")} — 서버 자료로 맞췄습니다 (이 기기의 줄어든 자료는 올리지 않았습니다)`, "info");
+      } else conflicts.push(...takeServer);   // 서버를 못 읽었다 → 이번엔 올리지 않고 충돌로 둔다
     }
 
     // 돈 묶음 중 하나라도 못 합쳐 막혔으면, 같은 묶음의 나머지도 이번엔 올리지 않는다 (한쪽만 저장되는 것 방지)
@@ -27979,17 +28060,26 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
     const holdMoney = () => {
       markDirtyPersist();
       const st = moneyHold.current; const now = Date.now();
-      if (now - st.at > 120000) { st.n = 0; st.told = false; }
+      if (now - st.at > 120000) { st.n = 0; st.told = false; st.gaveUp = false; }
       st.at = now; st.n++;
       if (!st.told) { st.told = true; showToast("장부·입금 처리 저장이 다른 기기의 저장과 겹쳐 잠시 보류됐습니다 — 한쪽만 저장되지 않게 함께 다시 시도합니다", "info"); }
       if (st.n <= 6) { if (syncTimer.current) clearTimeout(syncTimer.current); syncTimer.current = setTimeout(() => { syncTimer.current = null; runSave(0); }, Math.min(60000, 3000 * Math.pow(2, st.n - 1))); }
+      else {
+        // 끝 — 더는 자동으로 다시 시도하지 않는다(예전엔 8초마다 끝없이 되풀이). 멈춘 섹션으로 두고 다른 기기 변경은 계속 받는다.
+        // 이 기기의 변경은 기기에 남겨 두어(frw_dirty), 새로고침하거나 다음에 열 때 서버 값과 다시 합친다. 그 섹션을 다시 고쳐도 한 번 더 시도한다.
+        MONEY_SECTIONS.forEach(k => { if (dirtySections.current.has(k)) conflictSecs.current.add(k); });
+        if (!st.gaveUp) { st.gaveUp = true; showToast("장부·입금 처리 저장이 계속 겹쳐 자동 재시도를 멈췄습니다 — 위의 「충돌」을 눌러 새로고침하면 서버 자료와 다시 합칩니다", "error"); }
+      }
     };
+    // 남은 저장 표시 정리 — 멈춘 돈 묶음이 있으면 기기에 남겨 둔다(다음에 열 때 합치게). 그 밖의 충돌은 새로고침 때 서버 것을 받게 지운다.
+    const settlePersist = () => { if ([...conflictSecs.current].some(k => MONEY_SECTIONS.includes(k) && dirtySections.current.has(k))) markDirtyPersist(); else clearDirtyPersist(); };
     if (pushable.length === 0) {
       // 올릴 게 없음 → 푸시 보류, 충돌 표시 (사용자가 새로고침으로 서버 것을 받게).
       // frw_dirty=false 로 두어 새로고침 시 서버 최신본을 정상 적용(=상대 버전 채택)하게 함.
       if (moneyStuck.length) { holdMoney(); setSyncStatus("conflict"); return; }
-      clearDirtyPersist();
-      setSyncStatus("conflict");
+      conflicts.forEach(k => conflictSecs.current.add(k));
+      if (activeDirty().length === 0) settlePersist();
+      setSyncStatus(conflicts.length ? "conflict" : idleStatus());
       return;
     }
     // 부분 PATCH 페이로드: 바꿀 섹션 데이터 + 그 섹션 rev만 deep-path("_revs/<섹션>")로 +1.
@@ -28015,19 +28105,32 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
         else setSyncBase(s, pushed[s]);   // 저장하는 사이 또 고쳤다 — 이제 서버에 있는 값(방금 올린 값)이 새 기준
       }
       save("frw_known_revs", knownRevs.current);
-      // 합친 값을 화면에도 반영 (저장한 값과 같아질 때까지 한 번 더 저장될 수 있다 — rev 가 맞아 그대로 통과)
-      if (mergedVals.bankDeposits !== undefined) setBankDeposits(mergedVals.bankDeposits);
-      if (mergedVals.clientAR !== undefined) setClientAR(mergedVals.clientAR);
-      if (mergedVals.planner !== undefined) setPlanner(mergedVals.planner);
-      // 그 밖의 합친 섹션 — 서버 자료를 반영할 때와 같은 길로 화면에 넣되, 「이 기기 변경」으로 남겨 한 번 더 맞춰 올린다
-      for (const s of mergedGeneric) { const keep = skipPush.current; applyCloudData({ [s]: mergedVals[s] }); skipPush.current = keep; }
+      // 합친 값을 화면에도 반영 (저장한 값과 같아질 때까지 한 번 더 저장될 수 있다 — rev 가 맞아 그대로 통과).
+      // 저장하는 사이 이 기기에서 그 섹션을 또 고쳤으면(은행 자동수집 합치기·입력) 그 변경을 합친 값 위에 다시 얹는다.
+      // (예전엔 합친 값을 통째로 넣어, 저장하는 사이의 변경이 지워졌다)
+      const lostDuringSave = [];
+      for (const s of Object.keys(mergedVals)) {
+        const setSec = sectionSetter(s); if (!setSec) continue;
+        const startV = cur[s], merged = mergedVals[s];
+        setSec(prev => {
+          if (prev === startV) return merged;
+          if (MERGE_SECTIONS.includes(s)) return mergeSection3(s, startV, prev, merged);
+          const g = syncMergeSafe(startV, prev, merged, null);
+          if (g.ok) return g.value;
+          if (!lostDuringSave.includes(s)) lostDuringSave.push(s);
+          return merged;   // 못 합침 → 서버에 올린 값(다른 기기 변경 포함)을 지키고, 사람에게 알린다
+        });
+      }
+      setTimeout(() => { if (lostDuringSave.length) showToast(`${lostDuringSave.map(s => SECTION_LABELS[s] || s).join("·")} — 저장하는 사이 고친 내용을 다른 기기 변경과 합치지 못했습니다. 방금 고친 것을 다시 확인해 주세요`, "error"); }, 800);
       if (Object.keys(mergedVals).length) showToast(`${Object.keys(mergedVals).map(s => SECTION_LABELS[s] || s).join("·")} — 다른 기기에서 바뀐 내용과 이 기기 변경을 합쳐 저장했습니다`, "success");
       cloudBackupDaily(cur); // 백업은 항상 전체 로컬 스냅샷으로 (부분 페이로드 아님)
-      if (!moneyStuck.length) { moneyHold.current.n = 0; moneyHold.current.told = false; }
+      if (!moneyStuck.length) { moneyHold.current.n = 0; moneyHold.current.told = false; moneyHold.current.gaveUp = false; }
       // 돈 묶음이 보류 중이면 300ms 마다 되풀이하지 않고, 정해 둔 간격으로 다시 시도한다
-      if (moneyStuck.length && !resaveRef.current && [...dirtySections.current].every(k => conflicts.includes(k))) { holdMoney(); setSyncStatus("conflict"); return; }
+      // 합치지 못한 충돌(돈 묶음 밖)은 멈춘 섹션으로 — 자동으로 되풀이하지 않는다 (그 섹션을 다시 고치면 다시 시도)
+      conflicts.filter(k => !MONEY_SECTIONS.includes(k)).forEach(k => conflictSecs.current.add(k));
+      if (moneyStuck.length && !resaveRef.current && activeDirty().every(k => conflicts.includes(k))) { holdMoney(); setSyncStatus("conflict"); return; }
       // 저장하는 사이 또 입력이 들어왔으면 바로 한 번 더 (짧게 묶어서).
-      if (dirtySections.current.size > 0 || resaveRef.current) {
+      if (activeDirty().length > 0 || resaveRef.current) {
         resaveRef.current = false;
         markDirtyPersist();
         setSyncStatus("syncing");
@@ -28035,16 +28138,21 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
         syncTimer.current = setTimeout(() => { syncTimer.current = null; runSave(0); }, 300);
         return;
       }
-      if (conflicts.length > 0) {
-        // 일부 섹션은 자동 병합 저장됐고, 같은-섹션 충돌만 남음 → 충돌 표시.
-        clearDirtyPersist();
-        setSyncStatus("conflict");
-      } else {
-        clearDirtyPersist();
-        setSyncStatus("saved");
-      }
-    } catch {
+      // 일부 섹션은 자동 병합 저장됐고, 같은-섹션 충돌만 남았으면 → 충돌 표시.
+      settlePersist();
+      setSyncStatus(idleStatus());
+    } catch (e) {
       savingRef.current = false;
+      // 서버가 판 번호가 어긋났다고 거절(409) — 확인과 저장 사이에 다른 기기가 저장했다. 아무것도 쓰이지 않았다.
+      // 곧 다시 읽어 지금의 충돌 처리(합치기·충돌 표시)로 간다. (예전 서버는 조건 없이 써서 한쪽 변경이 사라졌다)
+      if (e && e.status === 409) {
+        if (attempt < 6) {
+          if (syncTimer.current) clearTimeout(syncTimer.current);
+          syncTimer.current = setTimeout(() => { syncTimer.current = null; runSave(attempt + 1); }, 400 * (attempt + 1));
+          setSyncStatus("syncing");
+        } else setSyncStatus("error");
+        return;
+      }
       // 실패해도 frw_dirty는 true로 남는다 → 새로고침·재접속 시 자동 복구.
       if (attempt < 4) {
         if (syncTimer.current) clearTimeout(syncTimer.current);
@@ -28095,12 +28203,13 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
     if (!initialized.current) { prevSnapshot.current = cur; return; }
     // 폴링/포그라운드 복귀로 받아온 클라우드 데이터를 state에 반영하면 이 effect가 실행되는데,
     // 그건 사용자 입력이 아니므로 다시 푸시하면 안 됨(무한 왕복·불필요 쓰기 방지). baseline만 갱신하고 1회 억제.
-    if (skipPush.current) { skipPush.current = false; prevSnapshot.current = cur; setSyncStatus("saved"); return; }
+    if (skipPush.current) { skipPush.current = false; prevSnapshot.current = cur; setSyncStatus(busyStatus()); return; }
     // 직전 스냅샷과 참조 비교로 "바뀐 섹션"만 골라낸다 (setX는 항상 새 참조를 만들므로 신뢰 가능).
     if (prevSnapshot.current) {
       for (const k of CLOUD_SECTIONS) if (cur[k] !== prevSnapshot.current[k]) {
         if (!dirtySections.current.has(k)) setSyncBase(k, prevSnapshot.current[k]);   // 처음 고치는 순간의 직전 값 = 합치기 기준
         dirtySections.current.add(k);
+        conflictSecs.current.delete(k);   // 멈춘 섹션을 다시 고쳤다 → 한 번 더 저장해 본다
       }
     }
     prevSnapshot.current = cur;
@@ -29209,11 +29318,11 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
     // "동기화됨"도 눌러서 즉시 확인할 수 있게 — 저장 대기분이 있으면 바로 밀어올리고,
     // 없으면 클라우드 최신본을 다시 받아온다. (정말 저장됐는지 불안할 때 쓰는 수단)
     if (syncStatus === "saved") return withSafety(<div onClick={() => {
-      if (dirtySections.current.size > 0) { if (syncTimer.current) { clearTimeout(syncTimer.current); syncTimer.current = null; } setSyncStatus("syncing"); runSave(0); }
-      else { setSyncStatus("syncing"); cloudLoad().then(d => { applyCloudData(d); setSyncStatus("saved"); showToast("클라우드 최신본으로 맞췄습니다 ✓"); }).catch(() => setSyncStatus("error")); }
+      if (activeDirty().length > 0) { if (syncTimer.current) { clearTimeout(syncTimer.current); syncTimer.current = null; } setSyncStatus("syncing"); runSave(0); }
+      else if (!localBusy()) { setSyncStatus("syncing"); cloudLoad().then(d => { if (localBusy()) { setSyncStatus(busyStatus()); return; } applyCloudData(cloudPick(d, receivableSecs())); setSyncStatus(idleStatus()); showToast("클라우드 최신본으로 맞췄습니다 ✓"); }).catch(() => setSyncStatus("error")); }
     }} className="sync-badge" style={{ ...styles.wrap, cursor: "pointer" }} title="클릭하면 지금 바로 동기화합니다 (저장 대기분이 있으면 즉시 저장, 없으면 클라우드 최신본 확인)"><Icon name="check" size={13}/><span className="sb-label" style={styles.text}>동기화됨</span></div>);
     if (syncStatus === "conflict") return withSafety(<div onClick={() => window.location.reload()} className="sync-badge" style={{ ...styles.wrap, cursor: "pointer", borderColor: "#F04452", color: "#F04452" }} title="같은 항목을 다른 기기에서도 동시에 수정했어요. 다른 항목들은 자동으로 합쳐 저장됐습니다. 클릭하면 이 항목을 최신본으로 새로고침합니다 (지금 화면의 이 항목 수정은 사라질 수 있어요)."><Icon name="alert" size={13}/><span style={styles.text}><span className="sb-full">충돌 · 새로고침</span><span className="sb-short">충돌</span></span></div>);
-    return withSafety(<div onClick={() => { if (dirtySections.current.size > 0) { setOnlineRetryTick(t => t + 1); } else { setSyncStatus("syncing"); cloudLoad().then(d => { applyCloudData(d); setSyncStatus("saved"); }).catch(() => setSyncStatus("error")); } }} className="sync-badge" style={{ ...styles.wrap, cursor: "pointer", borderColor: "#F04452", color: "#F04452" }} title="클라우드 저장에 실패했어요. 클릭하면 즉시 재시도합니다. (자동으로도 8초마다 재시도돼요)"><Icon name="alert" size={13}/><span style={styles.text}><span className="sb-full">연결 오류 · 재시도</span><span className="sb-short">재시도</span></span></div>);
+    return withSafety(<div onClick={() => { if (activeDirty().length > 0) { setOnlineRetryTick(t => t + 1); } else if (!localBusy()) { setSyncStatus("syncing"); cloudLoad().then(d => { if (localBusy()) { setSyncStatus(busyStatus()); return; } applyCloudData(cloudPick(d, receivableSecs())); setSyncStatus(idleStatus()); }).catch(() => setSyncStatus("error")); } }} className="sync-badge" style={{ ...styles.wrap, cursor: "pointer", borderColor: "#F04452", color: "#F04452" }} title="클라우드 저장에 실패했어요. 클릭하면 즉시 재시도합니다. (자동으로도 8초마다 재시도돼요)"><Icon name="alert" size={13}/><span style={styles.text}><span className="sb-full">연결 오류 · 재시도</span><span className="sb-short">재시도</span></span></div>);
   };
 
   // 인라인 스타일용 테마 토큰
@@ -35145,36 +35254,53 @@ function DataSafetyPanel({ onClose, darkMode }) {
 
   const restore = async (row) => {
     if (!snapshot) return;
-    const val = snapshot.backup[row.sec];
-    if (val === undefined) { showToast("이 백업엔 해당 항목이 없습니다"); return; }
+    if (snapshot.backup[row.sec] === undefined) { showToast("이 백업엔 해당 항목이 없습니다"); return; }
+    // 돈 묶음(장부·입금내역·미수금 원장)은 한 몸이라 함께 되돌린다 — 하나만 옛 시점으로 돌리면 장부와 입금내역이 어긋난다
+    const secs = MONEY_SECTIONS.includes(row.sec) ? MONEY_SECTIONS : [row.sec];
+    const lab = secs.map(x => `「${SECTION_LABELS[x] || x}」`).join("·");
+    // 함께 되돌릴 묶음 중 백업에 없는 것이 있으면 멈춘다 (없는 것을 빈 값으로 되돌리면 지금 자료가 통째로 지워진다)
+    const missing = secs.filter(x => snapshot.backup[x] === undefined || snapshot.backup[x] === null);
+    if (missing.length) { window.alert(`이 백업엔 ${missing.map(x => `「${SECTION_LABELS[x] || x}」`).join("·")}가 없어 ${lab}를 함께 되돌릴 수 없습니다.\n한쪽만 되돌리면 장부와 입금내역이 어긋나므로 되돌리지 않았습니다.`); return; }
     const b = row.backup, l = row.live;
     if (!window.confirm(
-      `「${row.label}」을 ${sel} 시점으로 되돌립니다.\n\n` +
+      `${lab}${secs.length > 1 ? "를 함께" : "을"} ${sel} 시점으로 되돌립니다.\n\n` +
       `  지금:   항목 ${l.n}개 / 하위 ${l.m}개\n` +
       `  되돌린 뒤: 항목 ${b.n}개 / 하위 ${b.m}개\n\n` +
+      (secs.length > 1 ? `장부·입금내역·미수금 원장은 한 몸이라 셋을 같은 시점으로 함께 되돌립니다.\n` : "") +
       `되돌리기 전에 지금 값을 따로 저장해 두므로, 잘못되면 다시 되돌릴 수 있습니다.\n` +
       `끝나면 화면을 새로 불러옵니다.\n\n계속할까요?`
     )) return;
     setBusy("되돌리는 중");
     try {
-      // 1) 지금 서버 값을 안전 슬롯에 남긴다 (분 단위라 겹치지 않는다)
+      // 0) 판 번호를 먼저 읽는다 — 못 읽으면 멈춘다 (예전엔 0 으로 보고 번호를 1 로 내려, 다른 기기가 새 값을 못 받았다)
+      const rr = await fetch(`${FB_URL}/revs`, { cache: "no-store" });
+      if (!rr.ok) throw new Error("서버 판 번호를 읽지 못했습니다 (" + rr.status + ")");
+      const revs = await rr.json();
+      if (revs != null && typeof revs !== "object") throw new Error("서버 판 번호가 이상합니다");
+      // 1) 지금 서버 값을 안전 슬롯에 남긴다 (분 단위라 겹치지 않는다). 못 남기면 되돌리지 않는다.
       const now = new Date();
       const safe = `${now.toISOString().slice(0, 10)}_${String(now.getUTCHours()).padStart(2, "0")}${String(now.getUTCMinutes()).padStart(2, "0")}`;
-      await fetch(`${FB_URL}/backup/${safe}`, {
-        method: "PUT", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ [row.sec]: snapshot.live[row.sec] ?? null, _note: `${row.sec} 되돌리기 직전 (${now.toISOString()})` }),
-      });
-      // 2) 되돌린다 — 그 섹션만. rev 를 올려 다른 기기가 새 값을 받게 하고, 지문도 함께 맞춘다.
-      const revs = await fetch(`${FB_URL}/revs`).then(r => r.ok ? r.json() : {}).catch(() => ({}));
-      const base = (revs && revs[row.sec] != null) ? revs[row.sec] : 0;
-      await cloudSave({ [row.sec]: val, [`_revs/${row.sec}`]: base + 1, [`_sigs/${row.sec}`]: sectionSignature(val) });
+      const keep = { _note: `${secs.join(",")} 되돌리기 직전 (${now.toISOString()})` };
+      for (const x of secs) keep[x] = snapshot.live[x] ?? null;
+      const sr = await fetch(`${FB_URL}/backup/${safe}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(keep) });
+      if (!sr.ok) throw new Error("되돌리기 직전 안전 사본을 남기지 못했습니다 (" + sr.status + ")");
+      // 2) 되돌린다 — 백업 원본은 서버에 저장된 모양(키가 ~2F 처럼 바뀐 모양)이라 먼저 풀고 cloudSave 에 넘긴다.
+      //    (예전엔 그대로 넘겨 한 번 더 바뀌어, 「/」「.」가 든 이름이 깨졌다) rev 를 올려 다른 기기가 새 값을 받게 하고, 지문도 맞춘다.
+      const payload = {};
+      for (const x of secs) {
+        const raw = snapshot.backup[x];
+        const val = fbUnescapeKeys(raw);
+        const base = (revs && revs[x] != null) ? revs[x] : 0;
+        payload[x] = val; payload[`_revs/${x}`] = base + 1; payload[`_sigs/${x}`] = sectionSignature(val);
+      }
+      await cloudSave(payload);   // 돈 묶음은 한 번에 — 함께 쓰이거나 함께 거절된다
       // 3) 이 기기의 미동기화 표시를 지운다 — 안 그러면 새로고침 때 옛 값을 도로 밀어올린다
       save("frw_dirty", false); save("frw_dirty_sections", []); save("frw_dirty_revs", {});
-      showToast(`「${row.label}」을 ${sel} 시점으로 되돌렸습니다 — 안전 복사본 ${safe}`, "success");
+      showToast(`${lab}${secs.length > 1 ? "를 함께" : "을"} ${sel} 시점으로 되돌렸습니다 — 안전 복사본 ${safe}`, "success");
       setTimeout(() => window.location.reload(), 1200);
     } catch (e) {
       setBusy("");
-      showToast("되돌리기에 실패했습니다 — " + (e.message || ""), "error");
+      showToast("되돌리기에 실패했습니다 — " + (e && e.status === 409 ? "그 사이 다른 기기가 저장했습니다. 다시 열어 비교한 뒤 해 주세요" : (e.message || "")), "error");
     }
   };
 
