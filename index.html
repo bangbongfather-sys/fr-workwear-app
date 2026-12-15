@@ -26152,7 +26152,104 @@ function ClientsTab({ clients, setClients, orders, darkMode }) {
   );
 }
 
-function SuppliersTab({ suppliers, setSuppliers, materials, fabricIntakes, darkMode }) {
+// ── 공급처 관리 화면 모양 (테마 D — 목록 + 오른쪽에서 열리는 상세 창) ──
+// 모양만 다룬다. 등록·수정·삭제는 아래 SuppliersTab 의 같은 함수(addSupplier·saveEdit·deleteSupplier)를 부른다.
+const SUP_CSS = `
+.sup-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sup-search { box-sizing: border-box; display: flex; align-items: center; gap: 8px; flex: 1 1 240px; max-width: 360px; height: 40px; padding: 0 14px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface); color: var(--text3); }
+.sup-search:focus-within { border-color: var(--accent); }
+.sup-search input { flex: 1; min-width: 0; height: 36px !important; min-height: 0 !important; padding: 0 !important; border: 0 !important; background: transparent !important; box-shadow: none !important; font-size: 13px; color: var(--text1); }
+.sup-chip { box-sizing: border-box; height: 36px; padding: 0 14px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface); color: var(--text2); font-family: inherit; font-size: 13px; font-weight: 500; cursor: pointer; white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
+.sup-chip.on { background: var(--ink); border-color: var(--ink); color: var(--on-ink); font-weight: 600; }
+.sup-chip .n { font-size: 12px; color: var(--text3); }
+.sup-chip.on .n { color: inherit; opacity: 0.8; }
+.sup-pill { box-sizing: border-box; height: 40px; padding: 0 18px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface); color: var(--text1); font-family: inherit; font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.sup-pill:hover { background: var(--surface2); }
+.sup-pill.fill { border-color: transparent; background: var(--accent-fill); color: #fff; }
+.sup-pill.fill:hover { background: var(--accent-fill-hover, var(--accent-fill)); }
+.sup-pill.danger { color: var(--negative-text); }
+.sup-pill.ghost { border-color: transparent; background: transparent; }
+.sup-found { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; padding: 14px 16px; }
+.sup-found-t { font-size: 13px; font-weight: 600; color: var(--text1); display: inline-flex; align-items: center; gap: 6px; }
+.sup-found-s { font-size: 12px; color: var(--text3); }
+.sup-found-chips { display: flex; gap: 6px; flex-wrap: wrap; flex-basis: 100%; }
+.sup-list { padding: 0 !important; overflow: hidden; }
+.sup-tbl { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.sup-tbl th { height: 40px; padding: 0 12px; border-bottom: 1px solid var(--border); text-align: left; font-size: 12px; font-weight: 500; color: var(--text3); background: transparent; white-space: nowrap; }
+.sup-tbl td { height: 52px; padding: 8px 12px; border-bottom: 1px solid var(--divider); font-size: 13px; color: var(--text2); vertical-align: middle; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: transparent; }
+.sup-tbl tr:last-child td { border-bottom: 0; }
+.sup-tbl tbody tr { cursor: pointer; }
+.sup-tbl tbody tr:hover td { background: var(--surface2); }
+.sup-tbl tbody tr.on td { background: var(--accent-tonal); }
+.sup-tbl th:first-child, .sup-tbl td:first-child { padding-left: 20px; }
+.sup-tbl th:last-child, .sup-tbl td:last-child { padding-right: 16px; text-align: right; width: 44px; }
+.sup-nm { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.sup-nm b { font-size: 14px; font-weight: 600; color: var(--text1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sup-sub { display: block; margin-top: 2px; font-size: 12px; color: var(--text3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sup-av { flex: none; width: 32px; height: 32px; border-radius: 10px; background: var(--surface2); color: var(--text2); font-size: 13px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center; }
+.sup-badge { flex: none; display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 999px; font-size: 11px; font-weight: 600; white-space: nowrap; background: var(--surface2); color: var(--text2); }
+.sup-badge.on { background: var(--info-bg); color: var(--info-text); }
+.sup-badge.warn { background: var(--warning-bg); color: var(--warning-text); }
+.sup-empty { padding: 48px 24px; text-align: center; font-size: 13px; color: var(--text3); }
+/* 오른쪽 상세 창 */
+.sup-scrim { position: fixed; inset: 0; z-index: 1000; background: rgba(20,20,20,0.28); animation: supFade .15s ease; }
+.sup-panel { position: fixed; top: 0; right: 0; bottom: 0; z-index: 1001; width: min(540px, 100vw); display: flex; flex-direction: column; background: var(--surface); border-left: 1px solid var(--border); animation: supIn .2s ease; }
+body.glass .sup-panel { background: var(--surface-solid, var(--surface)); }
+@keyframes supIn { from { transform: translateX(24px); opacity: 0; } to { transform: none; opacity: 1; } }
+@keyframes supFade { from { opacity: 0; } to { opacity: 1; } }
+.sup-ph { display: flex; align-items: center; gap: 8px; height: 56px; padding: 0 12px 0 24px; border-bottom: 1px solid var(--divider); font-size: 13px; font-weight: 500; color: var(--text2); flex-shrink: 0; }
+.sup-x { box-sizing: border-box; margin-left: auto; width: 40px; height: 40px; border: 0; border-radius: 999px; background: transparent; color: var(--text2); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
+.sup-x:hover { background: var(--surface2); color: var(--text1); }
+.sup-pb { flex: 1; min-height: 0; overflow-y: auto; padding: 20px 24px 24px; display: flex; flex-direction: column; gap: 20px; }
+.sup-title { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.sup-title h2 { margin: 0; font-family: inherit; font-size: 22px; line-height: 30px; font-weight: 700; color: var(--text1); letter-spacing: -0.01em; overflow-wrap: anywhere; }
+.sup-tabs { display: flex; gap: 20px; border-bottom: 1px solid var(--border); margin-top: -4px; }
+.sup-tab { box-sizing: border-box; min-height: 40px; padding: 8px 2px; margin-bottom: -1px; border: 0; border-bottom: 2px solid transparent; background: none; color: var(--text2); font-family: inherit; font-size: 14px; font-weight: 500; cursor: pointer; white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; }
+.sup-tab.on { color: var(--text1); font-weight: 600; border-bottom-color: var(--accent); }
+.sup-tab .n { font-size: 12px; color: var(--text3); font-variant-numeric: tabular-nums; }
+.sup-sec { display: flex; flex-direction: column; gap: 12px; }
+.sup-sec-h { display: flex; align-items: center; gap: 8px; }
+.sup-sec-h h3 { margin: 0; font-family: inherit; font-size: 16px; font-weight: 600; color: var(--text1); }
+.sup-edit { margin-left: auto; box-sizing: border-box; width: 36px; height: 36px; border: 0; border-radius: 999px; background: transparent; color: var(--accent-strong); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
+.sup-edit:hover { background: var(--accent-tonal); }
+.sup-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 20px; }
+.sup-f { min-width: 0; }
+.sup-f.wide { grid-column: 1 / -1; }
+.sup-fl { font-size: 12px; color: var(--text3); margin-bottom: 4px; }
+.sup-fv { font-size: 14px; line-height: 20px; color: var(--text1); overflow-wrap: anywhere; }
+.sup-fv.none { color: var(--text3); }
+.sup-f input { width: 100%; box-sizing: border-box; height: 40px; font-size: 13px; }
+.sup-contact { display: flex; align-items: flex-start; gap: 12px; padding: 16px; border-radius: 12px; background: var(--surface2); }
+.sup-contact-n { font-size: 14px; font-weight: 600; color: var(--text1); }
+.sup-contact-l { margin-top: 4px; font-size: 13px; line-height: 20px; color: var(--text2); overflow-wrap: anywhere; }
+.sup-contact-l a { color: inherit; text-decoration: none; }
+.sup-rows { display: flex; flex-direction: column; }
+.sup-r { display: flex; align-items: center; gap: 12px; min-height: 52px; padding: 8px 0; border-bottom: 1px solid var(--divider); font-size: 13px; }
+.sup-r:last-child { border-bottom: 0; }
+.sup-r-m { flex: 1; min-width: 0; }
+.sup-r-t { font-weight: 500; color: var(--text1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sup-r-s { margin-top: 2px; font-size: 12px; color: var(--text3); font-variant-numeric: tabular-nums; }
+.sup-r-a { flex: none; text-align: right; font-weight: 600; color: var(--text1); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.sup-r-a small { font-size: 12px; font-weight: 500; color: var(--text2); }
+.sup-pf { display: flex; align-items: center; gap: 8px; padding: 12px 24px; border-top: 1px solid var(--divider); flex-shrink: 0; flex-wrap: wrap; }
+.sup-pf .sp { flex: 1; }
+.sup-form { display: flex; flex-direction: column; gap: 12px; }
+.sup-form input { width: 100%; box-sizing: border-box; height: 44px; font-size: 14px; }
+@media (max-width: 640px) {
+  .sup-ph { padding-left: 16px; }
+  .sup-pb { padding: 16px; }
+  .sup-pf { padding: 12px 16px; }
+  .sup-grid { grid-template-columns: minmax(0, 1fr); }
+  .sup-search { max-width: none; order: 1; }
+  .sup-bar > .sup-add { order: 2; width: 40px; padding: 0; }
+  .sup-bar > .sup-add span { display: none; }
+  .sup-bar > .sup-br { display: block; order: 3; flex-basis: 100%; height: 0; }
+  .sup-bar > .sup-chip { order: 4; }
+  .sup-bar > .sp { display: none; }
+}
+.sup-br { display: none; }
+`;
+function SuppliersTab({ suppliers, setSuppliers, materials, fabricIntakes, purchaseOrders = [], darkMode }) {
   const [newSupplier, setNewSupplier] = useState({ name: "", contact: "", phone: "", email: "", address: "", items: "", paymentTerms: "", note: "" });
   const [editId, setEditId] = useState(null);
   const [editDraft, setEditDraft] = useState(null);
@@ -26198,105 +26295,278 @@ function SuppliersTab({ suppliers, setSuppliers, materials, fabricIntakes, darkM
     setSuppliers(ss => ss.filter(s => s.id !== id));
   };
 
+  // ── 화면 상태(모양만) — 오른쪽 상세 창·창 안 탭·목록 거르기 ──
+  const [panel, setPanel] = useState(null); // { mode: "view", id } | { mode: "new" }
+  const [panelTab, setPanelTab] = useState("info"); // info | po | buy
+  const [supFilter, setSupFilter] = useViewState("suppliers.filter", "all"); // all | active | idle
+  const supNorm = (x) => payablesNameNorm(x);
+  const supStats = React.useMemo(() => {
+    const m = {};
+    const today = kstTodayYmd();
+    const since = addDaysYmd(today, -90);
+    suppliers.forEach(s => {
+      const k = supNorm(s.name);
+      const buys = (fabricIntakes || []).filter(r => k && supNorm(r.supplier) === k).sort((a, b) => (b.date || "").localeCompare(a.date || ""));
+      const pos = (purchaseOrders || []).filter(p => k && supNorm(p.supplier?.name) === k).sort((a, b) => (b.orderDate || b.dateStr || "").localeCompare(a.orderDate || a.dateStr || ""));
+      const last = [buys[0]?.date || "", (pos[0]?.orderDate || "")].sort().pop() || "";
+      m[s.id] = { buys, pos, last, active: !!last && last.slice(0, 10) >= since };
+    });
+    return m;
+  }, [suppliers, fabricIntakes, purchaseOrders]);
+  const statOf = (s) => supStats[s.id] || { buys: [], pos: [], last: "", active: false };
+  const badgeOf = (s) => {
+    const st = statOf(s);
+    if (st.active) return { cls: " on", label: "거래 중" };
+    if (st.last) return { cls: "", label: "최근 거래 없음" };
+    return { cls: "", label: "거래 기록 없음" };
+  };
+  const activeCnt = suppliers.filter(s => statOf(s).active).length;
+  const shown = filtered.filter(s => supFilter === "all" ? true : supFilter === "active" ? statOf(s).active : !statOf(s).active);
+  const cur = panel && panel.mode === "view" ? suppliers.find(s => s.id === panel.id) : null;
+  const openSup = (s) => { cancelEdit(); setPanelTab("info"); setPanel({ mode: "view", id: s.id }); };
+  const closePanel = () => { cancelEdit(); setPanel(null); };
+  useEffect(() => {
+    if (!panel) return;
+    const onKey = (e) => { if (e.key === "Escape") closePanel(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [panel]);
+  // 지워졌거나 이름이 사라진 공급처면 창을 닫는다
+  useEffect(() => { if (panel && panel.mode === "view" && !cur) setPanel(null); }, [cur, panel]);
+  const submitNew = () => {
+    const name = newSupplier.name.trim();
+    const ok = !!name && !registeredNames.has(name);
+    addSupplier();
+    if (ok) setPanel(null);
+  };
+  const fmtDay = (d) => (d || "").slice(0, 10).replace(/-/g, ".");
+  const field = (label, v, wide) => (
+    <div className={"sup-f" + (wide ? " wide" : "")}>
+      <div className="sup-fl">{label}</div>
+      <div className={"sup-fv" + (v ? "" : " none")}>{v || "—"}</div>
+    </div>
+  );
+  const editField = (label, key, wide, ph) => (
+    <div className={"sup-f" + (wide ? " wide" : "")}>
+      <div className="sup-fl">{label}</div>
+      <input value={editDraft?.[key] || ""} placeholder={ph || ""} onChange={e => setEditDraft({ ...editDraft, [key]: e.target.value })} />
+    </div>
+  );
+
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 28 }}>
-      {/* 신규 등록 */}
-      <div>
-        <div style={{ fontSize: 18, fontWeight: 700, color: "var(--text1)", marginBottom: 14, display: "inline-flex", alignItems: "center" }}><Icon name="factory" size={16} style={{marginRight:7}}/>공급처 등록</div>
-        <div className="card">
-          <div style={{ fontSize: 12, fontWeight: 500, color: "var(--text2)", marginBottom: 10 }}>새 공급처 추가</div>
-          <div style={{ display: "grid", gridTemplateColumns: "1.4fr 1fr 1fr 1.2fr", gap: 8, marginBottom: 8 }}>
-            <input list="frw-suppliers" placeholder="공급처명 * (예: ○○섬유)" value={newSupplier.name} onChange={e => setNewSupplier({ ...newSupplier, name: e.target.value })} onKeyDown={e => e.key === "Enter" && addSupplier()} />
-            <input placeholder="담당자" value={newSupplier.contact} onChange={e => setNewSupplier({ ...newSupplier, contact: e.target.value })} />
-            <input placeholder="전화번호" value={newSupplier.phone} onChange={e => setNewSupplier({ ...newSupplier, phone: e.target.value })} />
-            <input placeholder="이메일" value={newSupplier.email} onChange={e => setNewSupplier({ ...newSupplier, email: e.target.value })} />
-          </div>
-          <div style={{ display: "grid", gridTemplateColumns: "1.6fr 1.4fr 1fr auto", gap: 8 }}>
-            <input placeholder="주소" value={newSupplier.address} onChange={e => setNewSupplier({ ...newSupplier, address: e.target.value })} />
-            <input placeholder="공급 품목 (콤마 구분)" value={newSupplier.items} onChange={e => setNewSupplier({ ...newSupplier, items: e.target.value })} />
-            <input placeholder="결제 조건 (예: 월말 30일)" value={newSupplier.paymentTerms} onChange={e => setNewSupplier({ ...newSupplier, paymentTerms: e.target.value })} />
-            <button className="btn-primary" onClick={addSupplier} style={{ padding: "0 22px", height: 44, fontSize: 13, fontWeight: 600 }}>+ 등록</button>
-          </div>
-          {newSupplier.note !== undefined && (
-            <input style={{ marginTop: 8, width: "100%" }} placeholder="비고 / 메모" value={newSupplier.note} onChange={e => setNewSupplier({ ...newSupplier, note: e.target.value })} />
-          )}
-        </div>
+    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <style>{SUP_CSS}</style>
+      {/* 위 줄 — 검색 · 거래 상태 칩 · 공급처 추가 */}
+      <div className="sup-bar">
+        <label className="sup-search">
+          <Icon name="search" size={15}/>
+          <input placeholder="공급처·담당자·품목 검색" value={search} onChange={e => setSearch(e.target.value)} aria-label="공급처 검색" />
+        </label>
+        {[["all", "전체", suppliers.length], ["active", "거래 중", activeCnt], ["idle", "거래 없음", suppliers.length - activeCnt]].map(([v, l, n]) => (
+          <button key={v} className={"sup-chip" + (supFilter === v ? " on" : "")} aria-pressed={supFilter === v} onClick={() => setSupFilter(v)}>{l}<span className="n">{n}</span></button>
+        ))}
+        <div className="sp" style={{ flex: 1 }} />
+        <span className="sup-br" />
+        <button className="sup-pill fill sup-add" aria-label="공급처 추가" onClick={() => { cancelEdit(); setPanel({ mode: "new" }); }}><Icon name="plus" size={15}/><span>공급처 추가</span></button>
       </div>
 
-      {/* 자동 감지 */}
+      {/* 입고 기록에서 찾은 미등록 공급처 — 누르면 바로 등록 */}
       {detectedSuppliers.length > 0 && (
-        <div>
-          <div style={{ fontSize: 14, fontWeight: 600, color: "var(--warning-text)", marginBottom: 10 }}><span style={{display:"inline-flex",alignItems:"center",gap:6,verticalAlign:"middle"}}><Icon name="search" size={14}/>입고기록에서 발견된 미등록 공급처 ({detectedSuppliers.length})</span></div>
-          <div className="card" style={{ background: "rgba(255,149,0,0.05)" }}>
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-              {detectedSuppliers.map(name => (
-                <button key={name} onClick={() => registerDetected(name)} style={{ padding: "8px 14px", borderRadius: 999, border: "1.5px solid var(--warning)", background: "#fff", color: "var(--warning-text)", fontSize: 13, fontWeight: 500, cursor: "pointer", fontFamily: "inherit" }}>+ {name}</button>
-              ))}
-            </div>
+        <div className="card sup-found">
+          <span className="sup-found-t"><Icon name="search" size={14}/>입고 기록에서 찾은 미등록 공급처 {detectedSuppliers.length}곳</span>
+          <span className="sup-found-s">누르면 바로 공급처로 등록됩니다</span>
+          <div className="sup-found-chips">
+            {detectedSuppliers.map(name => (
+              <button key={name} className="sup-chip" onClick={() => registerDetected(name)}><Icon name="plus" size={13}/>{name}</button>
+            ))}
           </div>
         </div>
       )}
 
-      {/* 목록 */}
-      <div>
-        <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 14 }}>
-          <div style={{ fontSize: 18, fontWeight: 700, color: "var(--text1)" }}><span style={{display:"inline-flex",alignItems:"center",gap:6,verticalAlign:"middle"}}><Icon name="clipboard" size={14}/>공급처 목록 ({filtered.length}/{suppliers.length})</span></div>
-          <input placeholder="공급처/담당자/품목 검색" value={search} onChange={e => setSearch(e.target.value)} style={{ flex: 1, maxWidth: 320, height: 38, fontSize: 13 }} />
-        </div>
-        {filtered.length === 0 ? (
-          <div className="card" style={{ padding: 40, textAlign: "center", color: "var(--text3)" }}>
-            {suppliers.length === 0 ? "등록된 공급처가 없습니다" : "검색 결과가 없습니다"}
-          </div>
+      {/* 목록 — 줄을 누르면 오른쪽 상세 창 */}
+      <div className="card sup-list" ref={supListRef}>
+        {shown.length === 0 ? (
+          <div className="sup-empty">{suppliers.length === 0 ? "등록된 공급처가 없습니다 · 오른쪽 위 「공급처 추가」로 등록하세요" : "조건에 맞는 공급처가 없습니다"}</div>
         ) : (
-          <div className="card" ref={supListRef} style={{ overflowX: "auto" }}>
-            <table className={supNarrow ? "table-plain" : undefined}>
-              <thead><tr>
-                {supNarrow ? <><th>공급처명</th><th>품목</th><th>결제 조건 · 비고</th><th style={{ textAlign: "center", width: 76 }}>관리</th></>
-                  : <><th>공급처명</th><th>담당자</th><th>전화</th><th>이메일</th><th>품목</th><th>결제 조건</th><th>비고</th><th style={{ textAlign: "center", width: 100 }}>관리</th></>}
-              </tr></thead>
-              <tbody>
-                {filtered.map(s => editId === s.id ? (
-                  <tr key={s.id} style={{ background: "var(--surface2)" }}>
-                    <td><input value={editDraft.name} onChange={e => setEditDraft({ ...editDraft, name: e.target.value })} /></td>
-                    <td><input value={editDraft.contact || ""} onChange={e => setEditDraft({ ...editDraft, contact: e.target.value })} /></td>
-                    <td><input value={editDraft.phone || ""} onChange={e => setEditDraft({ ...editDraft, phone: e.target.value })} /></td>
-                    <td><input value={editDraft.email || ""} onChange={e => setEditDraft({ ...editDraft, email: e.target.value })} /></td>
-                    <td><input value={editDraft.items || ""} onChange={e => setEditDraft({ ...editDraft, items: e.target.value })} /></td>
-                    <td><input value={editDraft.paymentTerms || ""} onChange={e => setEditDraft({ ...editDraft, paymentTerms: e.target.value })} /></td>
-                    <td><input value={editDraft.note || ""} onChange={e => setEditDraft({ ...editDraft, note: e.target.value })} /></td>
-                    <td style={{ textAlign: "center" }}>
-                      <button onClick={saveEdit} style={{ padding: "4px 8px", marginRight: 4, border: "none", background: "var(--positive)", color: "#fff", borderRadius: 6, fontSize: 12, cursor: "pointer", fontFamily: "inherit" }}>저장</button>
-                      <button onClick={cancelEdit} style={{ padding: "4px 8px", border: "none", background: "var(--surface2)", color: "var(--text2)", borderRadius: 6, fontSize: 12, cursor: "pointer", fontFamily: "inherit" }}>취소</button>
-                    </td>
-                  </tr>
-                ) : (
-                  <tr key={s.id}>
-                    {supNarrow ? <>
-                    <td className="allow-wrap" style={{ fontWeight: 600, fontSize: 13 }}>{s.name}
-                      {(s.contact || s.phone || s.email) ? <div style={{ fontSize: 12, fontWeight: 500, color: "var(--text3)", marginTop: 2, overflowWrap: "anywhere" }}>{[s.contact, s.phone, s.email].filter(Boolean).join(" · ")}</div> : null}
-                    </td>
-                    <td className="allow-wrap" style={{ fontSize: 12, color: "var(--text2)" }}>{s.items}</td>
-                    <td className="allow-wrap" style={{ fontSize: 12, color: "var(--text2)" }}>{s.paymentTerms}{s.paymentTerms && s.note ? <br/> : null}{s.note ? <span style={{ color: "var(--text3)" }}>{s.note}</span> : null}</td>
+          <table className="table-plain sup-tbl">
+            <thead><tr>
+              {supListW < 720
+                ? <><th>공급처</th><th /></>
+                : <><th style={{ width: "30%" }}>공급처</th><th style={{ width: "13%" }}>담당자</th><th style={{ width: "17%" }}>연락처</th><th>공급 품목</th><th style={{ width: "14%" }}>결제 조건</th><th /></>}
+            </tr></thead>
+            <tbody>
+              {shown.map(s => {
+                const b = badgeOf(s);
+                const on = cur && cur.id === s.id;
+                const nameCell = (sub) => (
+                  <td>
+                    <div className="sup-nm">
+                      <span className="sup-av" aria-hidden="true">{(s.name || "?").slice(0, 1)}</span>
+                      <span style={{ minWidth: 0 }}>
+                        <span className="sup-nm"><b>{s.name}</b><span className={"sup-badge" + b.cls}>{b.label}</span></span>
+                        {sub ? <span className="sup-sub">{sub}</span> : null}
+                      </span>
+                    </div>
+                  </td>
+                );
+                return (
+                  <tr key={s.id} className={on ? "on" : ""} onClick={() => openSup(s)} tabIndex={0} onKeyDown={e => { if (e.key === "Enter") openSup(s); }}>
+                    {supListW < 720 ? <>
+                      {nameCell([s.contact, s.phone, s.items].filter(Boolean).join(" · "))}
                     </> : <>
-                    <td style={{ fontWeight: 600, fontSize: 13 }}>{s.name}</td>
-                    <td style={{ fontSize: 13 }}>{s.contact}</td>
-                    <td style={{ fontSize: 13, color: "var(--text2)" }}>{s.phone}</td>
-                    <td style={{ fontSize: 13, color: "var(--text2)" }}>{s.email}</td>
-                    <td style={{ fontSize: 12, color: "var(--text2)", maxWidth: 200 }}>{s.items}</td>
-                    <td style={{ fontSize: 12, color: "var(--text2)" }}>{s.paymentTerms}</td>
-                    <td style={{ fontSize: 12, color: "var(--text2)" }}>{s.note}</td>
+                      {nameCell(s.note || "")}
+                      <td>{s.contact || <span style={{ color: "var(--text3)" }}>—</span>}</td>
+                      <td style={{ fontVariantNumeric: "tabular-nums" }}>{s.phone || s.email || <span style={{ color: "var(--text3)" }}>—</span>}</td>
+                      <td title={s.items || ""}>{s.items || <span style={{ color: "var(--text3)" }}>—</span>}</td>
+                      <td>{s.paymentTerms || <span style={{ color: "var(--text3)" }}>—</span>}</td>
                     </>}
-                    <td style={{ textAlign: "center", whiteSpace: "nowrap" }}>
-                      <button onClick={() => startEdit(s)} style={{ background: "none", border: "none", cursor: "pointer", color: "var(--accent-strong)", fontSize: 14, marginRight: 6, fontFamily: "inherit" }}><Icon name="edit" size={14}/></button>
-                      <button onClick={() => deleteSupplier(s.id)} style={{ background: "none", border: "none", cursor: "pointer", color: "var(--negative-text)", fontSize: 14, fontFamily: "inherit" }}><Icon name="close" size={14} style={{verticalAlign:"middle"}}/></button>
-                    </td>
+                    <td style={{ color: "var(--text3)" }}><Icon name="chevronRight" size={16}/></td>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                );
+              })}
+            </tbody>
+          </table>
         )}
       </div>
+
+      {/* 오른쪽 상세 창 */}
+      {panel && (panel.mode === "new" || cur) && (<>
+        <div className="sup-scrim" onClick={closePanel} />
+        <aside className="sup-panel" role="dialog" aria-label={panel.mode === "new" ? "새 공급처" : "공급처 상세"}>
+          <div className="sup-ph"><Icon name="factory" size={16}/>{panel.mode === "new" ? "새 공급처" : "공급처"}
+            <button className="sup-x" onClick={closePanel} aria-label="닫기" title="닫기"><Icon name="close" size={16}/></button>
+          </div>
+          {panel.mode === "new" ? (<>
+            <div className="sup-pb">
+              <div className="sup-title"><h2>공급처 등록</h2></div>
+              <div className="sup-form">
+                <input list="frw-suppliers" autoFocus placeholder="공급처명 * (예: ○○섬유)" value={newSupplier.name} onChange={e => setNewSupplier({ ...newSupplier, name: e.target.value })} onKeyDown={e => e.key === "Enter" && submitNew()} />
+                <input placeholder="담당자" value={newSupplier.contact} onChange={e => setNewSupplier({ ...newSupplier, contact: e.target.value })} />
+                <input placeholder="전화번호" value={newSupplier.phone} onChange={e => setNewSupplier({ ...newSupplier, phone: e.target.value })} />
+                <input placeholder="이메일" value={newSupplier.email} onChange={e => setNewSupplier({ ...newSupplier, email: e.target.value })} />
+                <input placeholder="주소" value={newSupplier.address} onChange={e => setNewSupplier({ ...newSupplier, address: e.target.value })} />
+                <input placeholder="공급 품목 (콤마 구분)" value={newSupplier.items} onChange={e => setNewSupplier({ ...newSupplier, items: e.target.value })} />
+                <input placeholder="결제 조건 (예: 월말 30일)" value={newSupplier.paymentTerms} onChange={e => setNewSupplier({ ...newSupplier, paymentTerms: e.target.value })} />
+                <input placeholder="비고 / 메모" value={newSupplier.note} onChange={e => setNewSupplier({ ...newSupplier, note: e.target.value })} />
+              </div>
+            </div>
+            <div className="sup-pf">
+              <span className="sp" />
+              <button className="sup-pill" onClick={closePanel}>취소</button>
+              <button className="sup-pill fill" onClick={submitNew}>등록</button>
+            </div>
+          </>) : (() => {
+            const s = cur;
+            const st = statOf(s);
+            const b = badgeOf(s);
+            const editing = editId === s.id && editDraft;
+            return (<>
+              <div className="sup-pb">
+                <div className="sup-title"><h2>{s.name}</h2><span className={"sup-badge" + b.cls}>{b.label}</span></div>
+                <div className="sup-tabs" role="tablist">
+                  {[["info", "일반", null], ["po", "발주서", st.pos.length], ["buy", "매입 내역", st.buys.length]].map(([k, l, n]) => (
+                    <button key={k} role="tab" aria-selected={panelTab === k} className={"sup-tab" + (panelTab === k ? " on" : "")} onClick={() => setPanelTab(k)}>{l}{n != null && <span className="n">{n}</span>}</button>
+                  ))}
+                </div>
+                {panelTab === "info" && (<>
+                  <div className="sup-sec">
+                    <div className="sup-sec-h"><h3>기본 정보</h3>
+                      {!editing && <button className="sup-edit" onClick={() => startEdit(s)} title="수정" aria-label="기본 정보 수정"><Icon name="edit" size={16}/></button>}
+                    </div>
+                    {editing ? (
+                      <div className="sup-grid">
+                        {editField("공급처명", "name")}
+                        {editField("결제 조건", "paymentTerms", false, "예: 월말 30일")}
+                        {editField("주소", "address", true)}
+                        {editField("공급 품목", "items", true, "콤마로 구분")}
+                        {editField("비고", "note", true)}
+                      </div>
+                    ) : (
+                      <div className="sup-grid">
+                        {field("공급처명", s.name)}
+                        {field("결제 조건", s.paymentTerms)}
+                        {field("주소", s.address, true)}
+                        {field("공급 품목", s.items, true)}
+                        {field("비고", s.note, true)}
+                        {field("최근 거래", st.last ? fmtDay(st.last) : "")}
+                        {field("등록일", s.createdAt > 1e11 ? new Date(s.createdAt).toLocaleDateString("ko-KR") : "")}
+                      </div>
+                    )}
+                  </div>
+                  <div className="sup-sec">
+                    <div className="sup-sec-h"><h3>담당자</h3></div>
+                    {editing ? (
+                      <div className="sup-grid">
+                        {editField("담당자", "contact")}
+                        {editField("전화번호", "phone")}
+                        {editField("이메일", "email", true)}
+                      </div>
+                    ) : (s.contact || s.phone || s.email) ? (
+                      <div className="sup-contact">
+                        <span className="sup-av" aria-hidden="true" style={{ background: "var(--surface)" }}><Icon name="user" size={15}/></span>
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div className="sup-contact-n">{s.contact || "담당자 이름 없음"}</div>
+                          <div className="sup-contact-l">
+                            {s.phone && <div><a href={"tel:" + s.phone}>{s.phone}</a></div>}
+                            {s.email && <div><a href={"mailto:" + s.email}>{s.email}</a></div>}
+                          </div>
+                        </div>
+                        <button className="sup-edit" style={{ marginLeft: 0 }} onClick={() => startEdit(s)} title="담당자 수정" aria-label="담당자 수정"><Icon name="edit" size={15}/></button>
+                      </div>
+                    ) : (
+                      <div><button className="sup-pill" onClick={() => startEdit(s)}><Icon name="plus" size={14}/>담당자 추가</button></div>
+                    )}
+                  </div>
+                </>)}
+                {panelTab === "po" && (
+                  <div className="sup-rows">
+                    {st.pos.length === 0 ? <div className="sup-empty">이 공급처로 쓴 발주서가 없습니다</div> : st.pos.slice(0, 50).map(p => (
+                      <div key={p.id} className="sup-r">
+                        <span className="sup-av" aria-hidden="true"><Icon name="document" size={15}/></span>
+                        <div className="sup-r-m">
+                          <div className="sup-r-t" title={p.title || ""}>{(p.title || "발주서").replace(/\s*[·-]\s*\d{4}-\d{2}-\d{2}\s*$/, "")}</div>
+                          <div className="sup-r-s">발주 {fmtDay(p.orderDate || p.dateStr) || "—"}{p.deliveryDate ? ` · 납기 ${fmtDay(p.deliveryDate)}` : ""}</div>
+                        </div>
+                        <div className="sup-r-a">{(Number(p.totalAmount) || 0).toLocaleString()}<small> 원</small></div>
+                      </div>
+                    ))}
+                    {st.pos.length > 50 && <div className="sup-r-s" style={{ paddingTop: 8 }}>최근 50건만 보여 줍니다 · 전체는 발주 관리에서</div>}
+                  </div>
+                )}
+                {panelTab === "buy" && (
+                  <div className="sup-rows">
+                    {st.buys.length === 0 ? <div className="sup-empty">이 공급처의 매입(입고) 기록이 없습니다</div> : st.buys.slice(0, 50).map((r, i) => {
+                      const amt = (parseFloat(r.qty) || 0) * (parseFloat(r.unitPrice) || 0);
+                      return (
+                        <div key={r.id || i} className="sup-r">
+                          <div className="sup-r-m">
+                            <div className="sup-r-t">{r.materialName || r.customMaterial || "—"}</div>
+                            <div className="sup-r-s">{fmtDay(r.date) || "날짜 없음"} · {(parseFloat(r.qty) || 0).toLocaleString()}{r.unit ? " " + r.unit : ""}{r.status ? ` · ${r.status}` : ""}</div>
+                          </div>
+                          <div className="sup-r-a">{amt ? <>{Math.round(amt).toLocaleString()}<small> 원</small></> : <span style={{ color: "var(--text3)", fontWeight: 400 }}>—</span>}</div>
+                        </div>
+                      );
+                    })}
+                    {st.buys.length > 50 && <div className="sup-r-s" style={{ paddingTop: 8 }}>최근 50건만 보여 줍니다 · 전체는 매입 현황에서</div>}
+                    {st.buys.length > 0 && <div className="sup-r-s" style={{ paddingTop: 8 }}>금액은 수량 × 단가(부가세 별도)입니다</div>}
+                  </div>
+                )}
+              </div>
+              <div className="sup-pf">
+                {editing ? (<>
+                  <span className="sp" />
+                  <button className="sup-pill" onClick={cancelEdit}>취소</button>
+                  <button className="sup-pill fill" onClick={saveEdit}>저장</button>
+                </>) : (<>
+                  <button className="sup-pill ghost danger" onClick={() => deleteSupplier(s.id)}><Icon name="trash" size={14}/>삭제</button>
+                  <span className="sp" />
+                  <button className="sup-pill" onClick={() => { setPanelTab("info"); startEdit(s); }}><Icon name="edit" size={14}/>정보 수정</button>
+                </>)}
+              </div>
+            </>);
+          })()}
+        </aside>
+      </>)}
     </div>
   );
 }
@@ -30026,6 +30296,7 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
           setSuppliers={setSuppliers}
           materials={materials}
           fabricIntakes={fabricIntakes}
+          purchaseOrders={purchaseOrders}
           darkMode={darkMode}
         />
       );
