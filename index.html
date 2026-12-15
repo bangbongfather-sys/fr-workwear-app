@@ -16975,7 +16975,7 @@ const TM_GROUPS = {
 };
 const TM_MAX_ITEMS = 7; // 그룹마다 이보다 많으면 작은 것들을 「기타 N곳」 한 칸으로 묶는다
 
-function TreasuryMapDashboard({ accounts, investments, arList, ledgers, clientAR, cashFlows, totalBank, totalInvestment, totalInvestmentPrincipal, totalAR, monthlyAvgExpense, setSubTab, onDeposit }) {
+function TreasuryMapDashboard({ accounts, investments, arList, ledgers, clientAR, cashFlows, scheduledExpenses = [], totalBank, totalInvestment, totalInvestmentPrincipal, totalAR, monthlyAvgExpense, setSubTab, onDeposit }) {
   const boxRef = React.useRef(null);
   const [boxW, setBoxW] = React.useState(1100);
   React.useEffect(() => {
@@ -16987,7 +16987,7 @@ function TreasuryMapDashboard({ accounts, investments, arList, ledgers, clientAR
     return () => ro.disconnect();
   }, []);
   const narrow = boxW < 640;
-  const boxH = narrow ? 360 : 480;
+  const boxH = narrow ? 300 : 380; // 테마 D: 첫 화면은 잔액·통장 카드가 맡고, 돈의 지도는 아래에서 작게
 
   const totalAssets = totalBank + totalInvestment + totalAR;
   const pct = (v) => totalAssets > 0 ? (v / totalAssets) * 100 : 0;
@@ -17075,25 +17075,325 @@ function TreasuryMapDashboard({ accounts, investments, arList, ledgers, clientAR
   const idleRounded = Math.floor(idle / 1e6) * 1e6; // 백만원 단위로 내림 — 예치 금액 제안용
 
   const fmtWon = (n) => Math.round(n || 0).toLocaleString();
-  const cardTitle = { fontSize: 16, fontWeight: 700, color: "var(--text1)" };
+  // ── 머큐리형 첫 화면 (2026-12 테마 D) — 큰 잔액 + 30일 흐름 · 통장 목록 · 나갈 돈/받을 돈 요약 ──
+  // 화면에 보여 주기만 한다. 잔액·미수금·운영비 계산은 위(자금 운용)에서 넘겨받은 값을 그대로 쓴다.
+  const wrapRef = React.useRef(null);
+  const [wrapW, setWrapW] = React.useState(1100);
+  React.useEffect(() => {
+    const el = wrapRef.current; if (!el) return;
+    const measure = () => setWrapW(el.clientWidth || 1100);
+    measure();
+    if (typeof ResizeObserver === "undefined") { window.addEventListener("resize", measure); return () => window.removeEventListener("resize", measure); }
+    const ro = new ResizeObserver(measure); ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  const wide = wrapW >= 760;
+  const ymdOf = (d) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+  const cfSigned = (cf) => cf.type === "입금" ? (parseFloat(cf.amount) || 0) : -(parseFloat(cf.amount) || 0);
+  // 30일 잔액 흐름 — 통장 관리 화면의 곡선과 같은 방식: 지금 잔액에서 통장을 골라 기록한 거래를 하루씩 되돌린다
+  const bal30 = React.useMemo(() => {
+    const idSet = new Set(accounts.map(a => String(a.id)));
+    const byDay = {};
+    (cashFlows || []).forEach(cf => { if (cf.accountId != null && cf.accountId !== "" && idSet.has(String(cf.accountId)) && cf.date) byDay[cf.date] = (byDay[cf.date] || 0) + cfSigned(cf); });
+    const pts = []; let bal = totalBank;
+    for (let i = 0; i < 30; i++) {
+      const d = new Date(now.getTime() - i * 86400000);
+      pts.unshift({ date: ymdOf(d), v: bal });
+      bal -= (byDay[ymdOf(d)] || 0);
+    }
+    return pts;
+  }, [accounts, cashFlows, totalBank]);
+  const since30 = bal30[0].date, today30 = bal30[bal30.length - 1].date;
+  const flows30 = (cashFlows || []).filter(cf => cf.date && cf.date >= since30 && cf.date <= today30);
+  const in30 = flows30.filter(cf => cf.type === "입금").reduce((s, cf) => s + (parseFloat(cf.amount) || 0), 0);
+  const out30 = flows30.filter(cf => cf.type !== "입금").reduce((s, cf) => s + (parseFloat(cf.amount) || 0), 0);
+  const chart30 = (() => {
+    const vs = bal30.map(p => p.v);
+    const mn = Math.min(...vs), mx = Math.max(...vs), flat = mx === mn, span = mx - mn || 1;
+    const xy = bal30.map((p, i) => [(i / (bal30.length - 1)) * 1000, flat ? 80 : 14 + (1 - (p.v - mn) / span) * 122]);
+    const line = xy.map(([x, y], i) => `${i ? "L" : "M"}${x.toFixed(1)} ${y.toFixed(1)}`).join(" ");
+    return { line, area: `${line} L1000 150 L0 150Z`, flat };
+  })();
+  // 정기 지출 — 다음 지출일(이번 달 지났으면 다음 달)까지 남은 날
+  const schedRows = (scheduledExpenses || []).map(e => {
+    const dim = (y, m) => new Date(y, m + 1, 0).getDate();
+    const want = parseInt(e.dueDay) || 1;
+    let y = now.getFullYear(), m = now.getMonth();
+    let day = Math.min(Math.max(1, want), dim(y, m));
+    if (day < now.getDate()) { m += 1; if (m > 11) { m = 0; y += 1; } day = Math.min(Math.max(1, want), dim(y, m)); }
+    const due = new Date(y, m, day);
+    const left = Math.round((due - new Date(now.getFullYear(), now.getMonth(), now.getDate())) / 86400000);
+    return { ...e, amt: parseFloat(e.amount) || 0, due, left };
+  }).sort((a, b) => a.left - b.left);
+  const schedMonth = schedRows.reduce((s, e) => s + e.amt, 0);
+  const sched7 = schedRows.filter(e => e.left <= 7);
+  // 받을 돈 — 거래처별 경과일(장부 미입금 + 미수 원장, 보기 전용 계산)
+  const arAging = React.useMemo(() => arList.map(a => {
+    let ag = null;
+    try { ag = computeClientAging(a.name, ledgers, clientAR, now); } catch {}
+    return { ...a, oldest: ag ? ag.oldestDays || 0 : 0, over30: ag ? (ag.d60 + ag.d90 + ag.d90p) : 0 };
+  }), [arList, ledgers, clientAR]);
+  const arOver30 = Math.min(totalAR, arAging.reduce((s, a) => s + a.over30, 0));
+  const arOver30Cnt = arAging.filter(a => a.over30 > 0).length;
+
+  const trzLabel = { fontSize: 12, fontWeight: 500, color: "var(--text3)" };
+  const trzStat = (label, value, sub, tone) => (
+    <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
+      <span style={trzLabel}>{label}</span>
+      <span style={{ fontSize: wide ? 18 : 16, fontWeight: 600, color: tone || "var(--text1)", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{value}</span>
+      {sub && <span style={{ fontSize: 12, color: "var(--text3)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{sub}</span>}
+    </div>
+  );
+  const trzRound = { width: 32, height: 32, minHeight: 32, borderRadius: 999, border: "1px solid var(--border)", background: "var(--surface)", color: "var(--text2)", display: "inline-flex", alignItems: "center", justifyContent: "center", cursor: "pointer", padding: 0, flexShrink: 0 };
+  const trzLink = { display: "inline-flex", alignItems: "center", gap: 2, border: "none", background: "transparent", color: "var(--accent-strong)", fontSize: 13, fontWeight: 600, cursor: "pointer", fontFamily: "inherit", padding: 0, minHeight: 0 };
+  const trzRow = { display: "flex", alignItems: "center", gap: 12, width: "100%", minHeight: 48, padding: "6px 0", border: "none", borderTop: "1px solid var(--divider)", background: "transparent", cursor: "pointer", fontFamily: "inherit", textAlign: "left" };
+  const trzHead = (title, right) => (
+    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, minHeight: 32 }}>
+      <span style={{ fontSize: 14, fontWeight: 600, color: "var(--text1)" }}>{title}</span>
+      {right}
+    </div>
+  );
+  const cardTitle = { fontSize: 14, fontWeight: 600, color: "var(--text1)" };
   const miniTile = (label, value, sub, color) => (
     <div style={{ display: "flex", flexDirection: "column", gap: 3, padding: "12px 14px", background: "var(--surface2)", borderRadius: 12, minWidth: 0 }}>
       <div style={{ fontSize: 11, fontWeight: 600, color: "var(--text3)" }}>{label}</div>
-      <div style={{ fontSize: 18, fontWeight: 700, color: color || "var(--text1)", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>{value}</div>
+      <div style={{ fontSize: wide ? 18 : 16, fontWeight: 700, color: color || "var(--text1)", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>{value}</div>
       {sub && <div style={{ fontSize: 11, color: "var(--text3)" }}>{sub}</div>}
     </div>
   );
 
   return (
     <>
+      {/* ── 위: 큰 잔액 + 30일 흐름 카드 · 통장 목록 카드 ── */}
+      <div ref={wrapRef} style={{ display: "grid", gridTemplateColumns: wide ? "minmax(0, 1.7fr) minmax(0, 1fr)" : "minmax(0, 1fr)", gap: 16 }}>
+        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10, minWidth: 0 }}>
+          <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
+              <span style={{ fontSize: 13, fontWeight: 500, color: "var(--text2)" }}>통장 잔액 · {accounts.length}개 통장</span>
+              <span style={{ display: "flex", alignItems: "baseline", gap: 4, flexWrap: "wrap" }}>
+                <span style={{ fontSize: wide ? 32 : 26, fontWeight: 700, letterSpacing: -1, lineHeight: 1.1, color: "var(--text1)", fontVariantNumeric: "tabular-nums" }}>{fmtWon(totalBank)}</span>
+                <span style={{ fontSize: 16, fontWeight: 500, color: "var(--text2)" }}>원</span>
+              </span>
+            </div>
+            <button type="button" onClick={() => setSubTab("accounts")} style={{ ...trzLink, color: "var(--text2)", fontWeight: 500, height: 32 }}>통장 관리 <Icon name="chevronRight" size={14}/></button>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap", fontSize: 13 }}>
+            <span style={{ color: "var(--text2)", fontWeight: 500 }}>최근 30일</span>
+            <span style={{ display: "inline-flex", gap: 14, fontVariantNumeric: "tabular-nums" }}>
+              <span style={{ color: "var(--positive-text)", fontWeight: 600 }}>입금 +{tmShort(in30)}</span>
+              <span style={{ color: "var(--text1)", fontWeight: 600 }}>출금 −{tmShort(out30)}</span>
+            </span>
+          </div>
+          <svg viewBox="0 0 1000 150" preserveAspectRatio="none" role="img" aria-label={`최근 30일 통장 잔액 흐름 — ${fmtWon(bal30[0].v)}원에서 ${fmtWon(totalBank)}원`} style={{ display: "block", width: "100%", height: wide ? 170 : 130, flex: "1 1 auto", minHeight: wide ? 150 : 120 }}>
+            <path d="M0 14H1000M0 75H1000M0 136H1000" stroke="var(--divider)" strokeWidth="1" vectorEffect="non-scaling-stroke"/>
+            <path d={chart30.area} fill="var(--accent-tonal)" opacity="0.7"/>
+            <path d={chart30.line} fill="none" stroke="var(--accent)" strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke"/>
+          </svg>
+          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: "var(--text3)", fontVariantNumeric: "tabular-nums" }}>
+            {[0, 7, 14, 21, 29].map(i => <span key={i}>{Number(bal30[i].date.slice(5, 7))}/{Number(bal30[i].date.slice(8))}</span>)}
+          </div>
+          {!tracksAccounts && accounts.length > 0 && (
+            <div style={{ fontSize: 12, color: "var(--text3)" }}>통장 관리에서 통장을 골라 입출금을 기록하면 30일 흐름이 그려집니다.</div>
+          )}
+        </div>
+
+        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
+          {trzHead("통장", (
+            <button type="button" onClick={() => setSubTab("accounts")} title="통장 추가·관리" aria-label="통장 추가·관리" style={trzRound}><Icon name="plus" size={15}/></button>
+          ))}
+          {accounts.length === 0 ? (
+            <div style={{ padding: "18px 12px", textAlign: "center", color: "var(--text3)", fontSize: 13, background: "var(--surface2)", borderRadius: 12 }}>
+              등록된 통장이 없습니다
+              <div style={{ marginTop: 10 }}><button type="button" className="btn-primary" onClick={() => setSubTab("accounts")} style={{ padding: "8px 16px", fontSize: 13 }}>통장 등록</button></div>
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column" }}>
+              {accounts.slice(0, 6).map((a, i) => (
+                <button key={a.id} type="button" onClick={() => setSubTab("accounts")} style={{ ...trzRow, borderTop: i ? "1px solid var(--divider)" : "none" }}>
+                  <span aria-hidden="true" style={{ width: 28, height: 28, borderRadius: 999, background: "var(--surface2)", color: "var(--text2)", fontSize: 12, fontWeight: 600, display: "inline-flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>{String(a.bank || a.name || "?").trim().slice(0, 1)}</span>
+                  <span style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column" }}>
+                    <span style={{ fontSize: 13, fontWeight: 500, color: "var(--text1)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{a.name || "(이름 없음)"}</span>
+                    {a.bank && <span style={{ fontSize: 12, color: "var(--text3)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{a.bank}</span>}
+                  </span>
+                  <span style={{ fontSize: 13, fontWeight: 600, color: "var(--text1)", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>{fmtWon(a.balance)}<span style={{ fontSize: 12, fontWeight: 500, color: "var(--text2)", marginLeft: 2 }}>원</span></span>
+                </button>
+              ))}
+              {accounts.length > 6 && <button type="button" onClick={() => setSubTab("accounts")} style={{ ...trzLink, color: "var(--text3)", fontWeight: 500, fontSize: 12, padding: "6px 0" }}>외 {accounts.length - 6}개 통장 <Icon name="chevronRight" size={12}/></button>}
+            </div>
+          )}
+          <div style={{ marginTop: "auto", display: "flex", flexDirection: "column", gap: 0, paddingTop: 6, borderTop: "1px solid var(--border)" }}>
+            {[["투자 자산", totalInvestment, "investments"], ["받을 돈", totalAR, "ar"]].map(([l, v, tab]) => (
+              <button key={tab} type="button" onClick={() => setSubTab(tab)} style={{ ...trzRow, borderTop: "none", minHeight: 40 }}>
+                <span style={{ flex: 1, fontSize: 13, color: "var(--text2)" }}>{l}</span>
+                <span style={{ fontSize: 13, fontWeight: 600, color: "var(--text1)", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>{fmtWon(v)}<span style={{ fontSize: 12, fontWeight: 500, color: "var(--text2)", marginLeft: 2 }}>원</span></span>
+              </button>
+            ))}
+            <div style={{ display: "flex", alignItems: "center", gap: 12, minHeight: 40 }}>
+              <span style={{ flex: 1, fontSize: 13, fontWeight: 600, color: "var(--text1)" }}>전체 자산</span>
+              <span style={{ fontSize: 14, fontWeight: 700, color: "var(--text1)", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>{fmtWon(totalAssets)}<span style={{ fontSize: 12, fontWeight: 500, color: "var(--text2)", marginLeft: 2 }}>원</span></span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* ── 아래: 나갈 돈(정기 지출) · 받을 돈(미수) 요약 카드 ── */}
+      <div style={{ display: "grid", gridTemplateColumns: wide ? "repeat(2, minmax(0, 1fr))" : "minmax(0, 1fr)", gap: 16 }}>
+        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14, minWidth: 0 }}>
+          {trzHead("나갈 돈 · 정기 지출", (
+            <button type="button" onClick={() => setSubTab("schedule")} title="정기 지출 등록·관리" aria-label="정기 지출 등록·관리" style={trzRound}><Icon name="plus" size={15}/></button>
+          ))}
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 12 }}>
+            {trzStat("한 달 정기 지출", schedRows.length ? tmShort(schedMonth) : "—", `${schedRows.length}건`)}
+            {trzStat("7일 안에 나감", sched7.length ? tmShort(sched7.reduce((s, e) => s + e.amt, 0)) : "—", `${sched7.length}건`)}
+            {trzStat("월 평균 지출", monthlyAvgExpense > 0 ? tmShort(monthlyAvgExpense) : "—", monthlyAvgExpense > 0 ? "최근 60일 출금 + 정기" : "지출 자료 없음")}
+          </div>
+          <div style={{ display: "flex", flexDirection: "column" }}>
+            {schedRows.length === 0 ? (
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, padding: "12px 0 0", borderTop: "1px solid var(--divider)", fontSize: 13, color: "var(--text3)" }}>
+                정기 지출이 없습니다
+                <button type="button" onClick={() => setSubTab("schedule")} style={trzLink}>등록하기 <Icon name="chevronRight" size={14}/></button>
+              </div>
+            ) : schedRows.slice(0, 3).map(e => (
+              <button key={e.id} type="button" onClick={() => setSubTab("schedule")} style={trzRow}>
+                <span style={{ width: 52, flexShrink: 0, fontSize: 12, fontWeight: 500, color: "var(--text3)", fontVariantNumeric: "tabular-nums" }}>{e.due.getMonth() + 1}/{e.due.getDate()}</span>
+                <span style={{ flex: 1, minWidth: 0, fontSize: 13, color: "var(--text1)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{e.name}</span>
+                <span style={{ fontSize: 12, color: "var(--text3)", whiteSpace: "nowrap" }}>{e.left === 0 ? "오늘" : `${e.left}일 남음`}</span>
+                <span style={{ fontSize: 13, fontWeight: 600, color: "var(--text1)", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>{fmtWon(e.amt)}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14, minWidth: 0 }}>
+          {trzHead("받을 돈 · 미수금", (
+            <button type="button" onClick={() => setSubTab("ar")} style={trzLink}>회수 관리 <Icon name="chevronRight" size={14}/></button>
+          ))}
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 12 }}>
+            {trzStat("받을 돈", totalAR > 0 ? tmShort(totalAR) : "—", `${arList.length}곳`)}
+            {trzStat("30일 넘음", arOver30 > 0 ? tmShort(arOver30) : "—", `${arOver30Cnt}곳`, arOver30 > 0 ? "var(--accent-strong)" : null)}
+            {trzStat("통장 대비", totalBank > 0 && totalAR > 0 ? `${(Math.round(totalAR / totalBank * 10) / 10).toLocaleString()}배` : "—", "받을 돈 ÷ 통장 잔액")}
+          </div>
+          <div style={{ display: "flex", flexDirection: "column" }}>
+            {arAging.length === 0 ? (
+              <div style={{ padding: "12px 0 0", borderTop: "1px solid var(--divider)", fontSize: 13, color: "var(--text3)" }}>받을 돈이 없습니다</div>
+            ) : arAging.slice(0, 3).map(a => (
+              <button key={a.name} type="button" onClick={() => setSubTab("ar")} style={trzRow}>
+                <span style={{ flex: 1, minWidth: 0, fontSize: 13, color: "var(--text1)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{a.name}</span>
+                {a.oldest > 0 && <span style={{ fontSize: 12, fontWeight: a.oldest > 30 ? 600 : 400, color: a.oldest > 30 ? "var(--accent-strong)" : "var(--text3)", whiteSpace: "nowrap" }}>{a.oldest}일 경과</span>}
+                <span style={{ fontSize: 13, fontWeight: 600, color: "var(--text1)", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>{fmtWon(a.balance)}</span>
+              </button>
+            ))}
+            {arAging.length > 3 && <div style={{ fontSize: 12, color: "var(--text3)", paddingTop: 6 }}>외 {arAging.length - 3}곳</div>}
+          </div>
+        </div>
+      </div>
+      {/* ── 투자 현황 · 놀고 있는 돈 ── */}
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(340px, 1fr))", gap: 16 }}>
+
+        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+            <div style={cardTitle}>투자 현황</div>
+            {investments.length > 0 && (
+              <div style={{ display: "flex", alignItems: "baseline", gap: 6, flexWrap: "wrap", fontVariantNumeric: "tabular-nums" }}>
+                <span style={{ fontSize: 12, color: "var(--text3)" }}>원금 {tmShort(totalInvestmentPrincipal)} →</span>
+                <span style={{ fontSize: 18, fontWeight: 700, color: "var(--text1)" }}>{tmShort(totalInvestment)}</span>
+                <span style={{ fontSize: 13, fontWeight: 700, color: invReturn >= 0 ? "var(--positive-text)" : "var(--negative-text)" }}>
+                  {invReturn >= 0 ? "+" : "−"}{tmShort(Math.abs(invReturn))} ({invRoi >= 0 ? "+" : "−"}{Math.abs(invRoi).toFixed(1)}%)
+                </span>
+              </div>
+            )}
+          </div>
+          {investments.length === 0 ? (
+            <div style={{ padding: "22px 12px", textAlign: "center", color: "var(--text3)", fontSize: 13, border: "1.5px dashed var(--border)", borderRadius: 12 }}>
+              등록된 투자가 없습니다
+              <div style={{ marginTop: 10 }}><button type="button" className="btn-primary" onClick={() => setSubTab("investments")} style={{ padding: "7px 14px", fontSize: 13 }}>+ 투자 등록</button></div>
+            </div>
+          ) : invRows.slice(0, 5).map(i => {
+            const pr = parseFloat(i.principal) || 0;
+            const cur = parseFloat(i.currentValue) || pr;
+            const diff = cur - pr;
+            const roi = pr > 0 ? (diff / pr) * 100 : 0;
+            const mat = i.maturityDate ? Math.ceil((new Date(i.maturityDate) - now) / 86400000) : null;
+            const gainPct = pr > 0 && diff > 0 ? Math.min(100, (diff / cur) * 100) : 0;
+            return (
+              <button key={i.id} type="button" onClick={() => setSubTab("investments")}
+                style={{ display: "flex", flexDirection: "column", gap: 7, padding: "12px 0 4px", border: "none", borderTop: "1px solid var(--divider)", background: "transparent", cursor: "pointer", fontFamily: "inherit", textAlign: "left", minHeight: 0, width: "100%" }}>
+                <span style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, width: "100%" }}>
+                  <span style={{ minWidth: 0, fontSize: 14, fontWeight: 600, color: "var(--text1)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                    {i.name}<span style={{ fontSize: 12, fontWeight: 500, color: "var(--text3)", marginLeft: 6 }}>{[i.type, i.expectedRate ? `${i.expectedRate}%` : ""].filter(Boolean).join(" · ")}</span>
+                  </span>
+                  <span style={{ fontSize: 14, fontWeight: 700, color: "var(--text1)", whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" }}>
+                    {fmtWon(cur)} <span style={{ color: diff >= 0 ? "var(--positive-text)" : "var(--negative-text)" }}>{diff >= 0 ? "+" : "−"}{fmtWon(Math.abs(diff))}</span>
+                  </span>
+                </span>
+                <span style={{ display: "flex", height: 9, borderRadius: 4, overflow: "hidden", width: "100%", background: diff < 0 ? "rgba(240,68,82,0.18)" : "var(--surface2)" }}>
+                  <span style={{ width: `${diff < 0 ? (cur / pr) * 100 : 100 - gainPct}%`, background: "var(--info)" }} />
+                  {gainPct > 0 && <span style={{ width: `${gainPct}%`, background: "var(--positive)" }} />}
+                </span>
+                <span style={{ display: "flex", justifyContent: "space-between", gap: 10, fontSize: 12, color: "var(--text3)", width: "100%", flexWrap: "wrap" }}>
+                  <span>원금 {fmtWon(pr)}</span>
+                  <span>
+                    {mat == null ? "만기 없음" : mat < 0 ? <b style={{ color: "var(--negative-text)" }}>만기 지남 · {i.maturityDate}</b> : <><b style={{ color: "var(--text1)" }}>만기 {i.maturityDate}</b> · {mat}일 남음</>}
+                    {pr > 0 && <> · {roi >= 0 ? "+" : "−"}{Math.abs(roi).toFixed(1)}%</>}
+                  </span>
+                </span>
+              </button>
+            );
+          })}
+          {invRows.length > 5 && <div style={{ fontSize: 12, color: "var(--text3)" }}>외 {invRows.length - 5}건</div>}
+          {investments.length > 0 && (
+            <button type="button" onClick={() => setSubTab("investments")}
+              style={{ alignSelf: "flex-start", display: "inline-flex", alignItems: "center", gap: 4, border: "none", background: "transparent", color: "var(--accent-strong)", fontSize: 13, fontWeight: 600, cursor: "pointer", fontFamily: "inherit", padding: 0, minHeight: 0 }}>
+              투자 현황 자세히 <Icon name="chevronRight" size={14}/>
+            </button>
+          )}
+        </div>
+
+        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div style={cardTitle}>놀고 있는 돈</div>
+          {monthlyAvgExpense <= 0 ? (
+            <div style={{ padding: "18px 14px", borderRadius: 12, background: "var(--surface2)", fontSize: 13, color: "var(--text2)", lineHeight: 1.6 }}>
+              운영비를 아직 계산할 수 없습니다. <b>정기 지출</b>이나 통장 <b>출금 내역</b>을 넣으면, 통장에 남겨 둘 돈(3개월 운영비)과 그 위로 쌓인 여유 자금을 계산해 드립니다.
+              <div style={{ marginTop: 10 }}><button type="button" onClick={() => setSubTab("schedule")} style={{ padding: "7px 16px", fontSize: 13, borderRadius: 999, border: "1px solid var(--border)", background: "var(--surface)", color: "var(--text1)", fontWeight: 600, cursor: "pointer", fontFamily: "inherit" }}>정기 지출 등록</button></div>
+            </div>
+          ) : idle <= 0 ? (
+            <div style={{ padding: "18px 16px", borderRadius: 12, background: "var(--surface2)", fontSize: 13, color: "var(--text2)", lineHeight: 1.6 }}>
+              여유 자금이 없습니다 — 통장 잔액 <b style={{ color: "var(--text1)" }}>{tmShort(totalBank)}</b>이 3개월 운영비 <b style={{ color: "var(--text1)" }}>{tmShort(reserve)}</b>보다 적거나 같습니다.
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: "16px 18px", background: "var(--accent-tonal)", borderRadius: 12 }}>
+              <div style={{ fontSize: 13, fontWeight: 600, color: "var(--accent-strong)" }}>3개월 운영비를 빼고 통장에 남는 돈</div>
+              <div style={{ display: "flex", alignItems: "baseline", gap: 6 }}>
+                <span style={{ fontSize: 26, fontWeight: 700, letterSpacing: -0.8, lineHeight: 1, color: "var(--text1)", fontVariantNumeric: "tabular-nums" }}>{fmtWon(idle)}</span>
+                <span style={{ fontSize: 14, fontWeight: 600, color: "var(--text3)" }}>원</span>
+              </div>
+              <div style={{ fontSize: 13, color: "var(--text2)", lineHeight: 1.6 }}>
+                연 {depRate.toFixed(1)}%{rateAssumed ? " (가정)" : " (등록된 예금 평균)"}로 예치하면 <b style={{ color: "var(--text1)" }}>월 약 {tmShort(idleMonthly)}원, 1년 {tmShort(idleMonthly * 12)}원</b>이 더 생깁니다.
+              </div>
+            </div>
+          )}
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(112px, 1fr))", gap: 10 }}>
+            {miniTile("현금 비율", `${Math.round(pct(totalBank))}%`, "총자산 중 통장")}
+            {miniTile("3개월 운영비", monthlyAvgExpense > 0 ? tmShort(reserve) : "—", monthlyAvgExpense > 0 ? `월 ${tmShort(monthlyAvgExpense)} × 3` : "지출 데이터 없음")}
+            {miniTile("투자 수익", totalInvestmentPrincipal > 0 ? `${invRoi >= 0 ? "+" : "−"}${Math.abs(invRoi).toFixed(1)}%` : "—", totalInvestmentPrincipal > 0 ? `${invReturn >= 0 ? "+" : "−"}${tmShort(Math.abs(invReturn))}` : "투자 없음", totalInvestmentPrincipal > 0 ? (invRoi >= 0 ? "var(--positive-text)" : "var(--negative-text)") : null)}
+          </div>
+          {idleRounded > 0 && (
+            <button type="button" className="btn-primary" onClick={() => onDeposit(idleRounded, depRate)}
+              style={{ height: 40, fontSize: 14, fontWeight: 700 }}>
+              {tmShort(idleRounded)}원 예금으로 등록하기
+            </button>
+          )}
+        </div>
+      </div>
+
       {/* ── 돈의 지도 ── */}
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
         <div style={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between", gap: 14, flexWrap: "wrap" }}>
           <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
-            <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text2)" }}>우리 돈이 어디에 있나</div>
+            <div style={{ fontSize: 14, fontWeight: 600, color: "var(--text1)" }}>돈의 지도 · 우리 돈이 어디에 있나</div>
             <div style={{ display: "flex", alignItems: "baseline", gap: 6, flexWrap: "wrap" }}>
-              <span style={{ fontSize: narrow ? 26 : 32, fontWeight: 700, letterSpacing: -1, lineHeight: 1, color: "var(--text1)", fontVariantNumeric: "tabular-nums" }}>{fmtWon(totalAssets)}</span>
-              <span style={{ fontSize: 14, fontWeight: 600, color: "var(--text3)" }}>원 · 칸 크기 = 금액</span>
+              <span style={{ fontSize: 22, fontWeight: 700, letterSpacing: -0.5, lineHeight: 1.1, color: "var(--text1)", fontVariantNumeric: "tabular-nums" }}>{fmtWon(totalAssets)}</span>
+              <span style={{ fontSize: 13, fontWeight: 500, color: "var(--text2)" }}>원 · 칸 크기 = 금액</span>
             </div>
           </div>
           <div style={{ display: "flex", gap: 14, flexWrap: "wrap", fontSize: 13, color: "var(--text2)" }}>
@@ -17114,7 +17414,7 @@ function TreasuryMapDashboard({ accounts, investments, arList, ledgers, clientAR
               통장·투자·미수금을 등록하면 여기에 돈의 지도가 그려집니다
               <span style={{ display: "inline-flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
                 <button type="button" className="btn-primary" onClick={() => setSubTab("accounts")} style={{ padding: "8px 14px", fontSize: 13 }}>통장 등록</button>
-                <button type="button" onClick={() => setSubTab("investments")} style={{ padding: "8px 14px", fontSize: 13, borderRadius: 8, border: "1px solid var(--border)", background: "var(--surface)", color: "var(--text2)", fontWeight: 600, cursor: "pointer", fontFamily: "inherit" }}>투자 등록</button>
+                <button type="button" onClick={() => setSubTab("investments")} style={{ padding: "8px 16px", fontSize: 13, borderRadius: 999, border: "1px solid var(--border)", background: "var(--surface)", color: "var(--text1)", fontWeight: 600, cursor: "pointer", fontFamily: "inherit" }}>투자 등록</button>
               </span>
             </div>
           ) : tiles.map(t => {
@@ -17185,104 +17485,6 @@ function TreasuryMapDashboard({ accounts, investments, arList, ledgers, clientAR
         )}
       </div>
 
-      {/* ── 투자 현황 · 놀고 있는 돈 ── */}
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(340px, 1fr))", gap: 16 }}>
-
-        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-            <div style={cardTitle}>투자 현황</div>
-            {investments.length > 0 && (
-              <div style={{ display: "flex", alignItems: "baseline", gap: 6, flexWrap: "wrap", fontVariantNumeric: "tabular-nums" }}>
-                <span style={{ fontSize: 12, color: "var(--text3)" }}>원금 {tmShort(totalInvestmentPrincipal)} →</span>
-                <span style={{ fontSize: 18, fontWeight: 700, color: "var(--text1)" }}>{tmShort(totalInvestment)}</span>
-                <span style={{ fontSize: 13, fontWeight: 700, color: invReturn >= 0 ? "var(--positive-text)" : "var(--negative-text)" }}>
-                  {invReturn >= 0 ? "+" : "−"}{tmShort(Math.abs(invReturn))} ({invRoi >= 0 ? "+" : "−"}{Math.abs(invRoi).toFixed(1)}%)
-                </span>
-              </div>
-            )}
-          </div>
-          {investments.length === 0 ? (
-            <div style={{ padding: "22px 12px", textAlign: "center", color: "var(--text3)", fontSize: 13, border: "1.5px dashed var(--border)", borderRadius: 12 }}>
-              등록된 투자가 없습니다
-              <div style={{ marginTop: 10 }}><button type="button" className="btn-primary" onClick={() => setSubTab("investments")} style={{ padding: "7px 14px", fontSize: 13 }}>+ 투자 등록</button></div>
-            </div>
-          ) : invRows.slice(0, 5).map(i => {
-            const pr = parseFloat(i.principal) || 0;
-            const cur = parseFloat(i.currentValue) || pr;
-            const diff = cur - pr;
-            const roi = pr > 0 ? (diff / pr) * 100 : 0;
-            const mat = i.maturityDate ? Math.ceil((new Date(i.maturityDate) - now) / 86400000) : null;
-            const gainPct = pr > 0 && diff > 0 ? Math.min(100, (diff / cur) * 100) : 0;
-            return (
-              <button key={i.id} type="button" onClick={() => setSubTab("investments")}
-                style={{ display: "flex", flexDirection: "column", gap: 7, padding: "12px 0 4px", border: "none", borderTop: "1px solid var(--divider)", background: "transparent", cursor: "pointer", fontFamily: "inherit", textAlign: "left", minHeight: 0, width: "100%" }}>
-                <span style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, width: "100%" }}>
-                  <span style={{ minWidth: 0, fontSize: 14, fontWeight: 600, color: "var(--text1)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                    {i.name}<span style={{ fontSize: 12, fontWeight: 500, color: "var(--text3)", marginLeft: 6 }}>{[i.type, i.expectedRate ? `${i.expectedRate}%` : ""].filter(Boolean).join(" · ")}</span>
-                  </span>
-                  <span style={{ fontSize: 14, fontWeight: 700, color: "var(--text1)", whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" }}>
-                    {fmtWon(cur)} <span style={{ color: diff >= 0 ? "var(--positive-text)" : "var(--negative-text)" }}>{diff >= 0 ? "+" : "−"}{fmtWon(Math.abs(diff))}</span>
-                  </span>
-                </span>
-                <span style={{ display: "flex", height: 9, borderRadius: 4, overflow: "hidden", width: "100%", background: diff < 0 ? "rgba(240,68,82,0.18)" : "var(--surface2)" }}>
-                  <span style={{ width: `${diff < 0 ? (cur / pr) * 100 : 100 - gainPct}%`, background: "var(--info)" }} />
-                  {gainPct > 0 && <span style={{ width: `${gainPct}%`, background: "var(--positive)" }} />}
-                </span>
-                <span style={{ display: "flex", justifyContent: "space-between", gap: 10, fontSize: 12, color: "var(--text3)", width: "100%", flexWrap: "wrap" }}>
-                  <span>원금 {fmtWon(pr)}</span>
-                  <span>
-                    {mat == null ? "만기 없음" : mat < 0 ? <b style={{ color: "var(--negative-text)" }}>만기 지남 · {i.maturityDate}</b> : <><b style={{ color: "var(--text1)" }}>만기 {i.maturityDate}</b> · {mat}일 남음</>}
-                    {pr > 0 && <> · {roi >= 0 ? "+" : "−"}{Math.abs(roi).toFixed(1)}%</>}
-                  </span>
-                </span>
-              </button>
-            );
-          })}
-          {invRows.length > 5 && <div style={{ fontSize: 12, color: "var(--text3)" }}>외 {invRows.length - 5}건</div>}
-          {investments.length > 0 && (
-            <button type="button" onClick={() => setSubTab("investments")}
-              style={{ alignSelf: "flex-start", display: "inline-flex", alignItems: "center", gap: 4, border: "none", background: "transparent", color: "var(--accent-strong)", fontSize: 13, fontWeight: 600, cursor: "pointer", fontFamily: "inherit", padding: 0, minHeight: 0 }}>
-              투자 현황 자세히 <Icon name="chevronRight" size={14}/>
-            </button>
-          )}
-        </div>
-
-        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <div style={cardTitle}>놀고 있는 돈</div>
-          {monthlyAvgExpense <= 0 ? (
-            <div style={{ padding: "18px 14px", borderRadius: 12, background: "var(--surface2)", fontSize: 13, color: "var(--text2)", lineHeight: 1.6 }}>
-              운영비를 아직 계산할 수 없습니다. <b>정기 지출</b>이나 통장 <b>출금 내역</b>을 넣으면, 통장에 남겨 둘 돈(3개월 운영비)과 그 위로 쌓인 여유 자금을 계산해 드립니다.
-              <div style={{ marginTop: 10 }}><button type="button" onClick={() => setSubTab("schedule")} style={{ padding: "7px 14px", fontSize: 13, borderRadius: 8, border: "1px solid var(--border)", background: "var(--surface)", color: "var(--text2)", fontWeight: 600, cursor: "pointer", fontFamily: "inherit" }}>정기 지출 등록</button></div>
-            </div>
-          ) : idle <= 0 ? (
-            <div style={{ padding: "18px 16px", borderRadius: 12, background: "var(--surface2)", fontSize: 13, color: "var(--text2)", lineHeight: 1.6 }}>
-              여유 자금이 없습니다 — 통장 잔액 <b style={{ color: "var(--text1)" }}>{tmShort(totalBank)}</b>이 3개월 운영비 <b style={{ color: "var(--text1)" }}>{tmShort(reserve)}</b>보다 적거나 같습니다.
-            </div>
-          ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: "16px 18px", background: "var(--accent-tonal)", border: "1px solid var(--border)", borderRadius: 16 }}>
-              <div style={{ fontSize: 13, fontWeight: 600, color: "var(--accent-strong)" }}>3개월 운영비를 빼고 통장에 남는 돈</div>
-              <div style={{ display: "flex", alignItems: "baseline", gap: 6 }}>
-                <span style={{ fontSize: 26, fontWeight: 700, letterSpacing: -0.8, lineHeight: 1, color: "var(--text1)", fontVariantNumeric: "tabular-nums" }}>{fmtWon(idle)}</span>
-                <span style={{ fontSize: 14, fontWeight: 600, color: "var(--text3)" }}>원</span>
-              </div>
-              <div style={{ fontSize: 13, color: "var(--text2)", lineHeight: 1.6 }}>
-                연 {depRate.toFixed(1)}%{rateAssumed ? " (가정)" : " (등록된 예금 평균)"}로 예치하면 <b style={{ color: "var(--text1)" }}>월 약 {tmShort(idleMonthly)}원, 1년 {tmShort(idleMonthly * 12)}원</b>이 더 생깁니다.
-              </div>
-            </div>
-          )}
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 10 }}>
-            {miniTile("현금 비율", `${Math.round(pct(totalBank))}%`, "총자산 중 통장")}
-            {miniTile("3개월 운영비", monthlyAvgExpense > 0 ? tmShort(reserve) : "—", monthlyAvgExpense > 0 ? `월 ${tmShort(monthlyAvgExpense)} × 3` : "지출 데이터 없음")}
-            {miniTile("투자 수익", totalInvestmentPrincipal > 0 ? `${invRoi >= 0 ? "+" : "−"}${Math.abs(invRoi).toFixed(1)}%` : "—", totalInvestmentPrincipal > 0 ? `${invReturn >= 0 ? "+" : "−"}${tmShort(Math.abs(invReturn))}` : "투자 없음", totalInvestmentPrincipal > 0 ? (invRoi >= 0 ? "var(--positive-text)" : "var(--negative-text)") : null)}
-          </div>
-          {idleRounded > 0 && (
-            <button type="button" className="btn-primary" onClick={() => onDeposit(idleRounded, depRate)}
-              style={{ height: 40, fontSize: 14, fontWeight: 700 }}>
-              {tmShort(idleRounded)}원 예금으로 등록하기
-            </button>
-          )}
-        </div>
-      </div>
       <style>{`.tm-tile > span { transition: filter .15s ease, transform .15s ease; } .tm-tile:hover > span { filter: brightness(1.06); } .tm-tile:focus-visible > span { outline: 3px solid var(--text1); outline-offset: -3px; }`}</style>
     </>
   );
@@ -17931,8 +18133,8 @@ function TreasuryTab({ accounts, setAccounts, investments, setInvestments, cashF
       </div>
         <a href="https://business.toss.im/dashboard/home" target="_blank" rel="noopener noreferrer" className="no-print"
           title="토스 비즈니스 열기 (새 창)"
-          style={{ marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: 6, height: 40, padding: "0 16px", borderRadius: 12,
-            background: "#1B64DA", color: "#fff", fontSize: 13, fontWeight: 700, textDecoration: "none", whiteSpace: "nowrap" }}>
+          style={{ marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: 6, height: 40, padding: "0 16px", borderRadius: 999,
+            background: "var(--surface)", border: "1px solid var(--border)", color: "var(--text1)", fontSize: 13, fontWeight: 600, textDecoration: "none", whiteSpace: "nowrap" }}>
           토스 비즈니스 ↗
         </a>
       </div>
@@ -17940,7 +18142,7 @@ function TreasuryTab({ accounts, setAccounts, investments, setInvestments, cashF
       {/* 1) 대시보드 */}
       {subTab === "dashboard" && (
         <TreasuryMapDashboard accounts={accounts} investments={liveInv} arList={arList}
-          ledgers={ledgers} clientAR={clientAR} cashFlows={cashFlows}
+          ledgers={ledgers} clientAR={clientAR} cashFlows={cashFlows} scheduledExpenses={scheduledExpenses}
           totalBank={totalBank} totalInvestment={totalInvestment} totalInvestmentPrincipal={totalInvestmentPrincipal} totalAR={totalAR}
           monthlyAvgExpense={monthlyAvgExpense} setSubTab={setSubTab}
           onDeposit={(amount, rate) => {
@@ -23632,23 +23834,28 @@ function InventoryTab({ fabricIntakes, setFabricIntakes, purchaseOrders = [], se
 
   return (
     <div style={{display:"flex",flexDirection:"column",gap:16}}>
-      {/* 서브탭 바 */}
-      <div className="no-print scroll-x" style={{display:"flex",gap:6,flexWrap:"wrap",alignItems:"center",padding:6,background:"var(--surface2)",borderRadius:12}}>
-        <button onClick={()=>setActiveSubTab("dashboard")} style={{
-          padding:"9px 16px",border:"none",borderRadius:8,cursor:"pointer",fontWeight:600,fontSize:13,fontFamily:"inherit",display:"inline-flex",alignItems:"center",gap:8,
-          background:activeSubTab==="dashboard"?"var(--surface)":"transparent",
-          color:activeSubTab==="dashboard"?"var(--accent-strong)":"var(--text2)",
-          boxShadow:activeSubTab==="dashboard"?"0 1px 3px rgba(0,0,0,0.08)":"none",
-        }}><Icon name="dashboard" size={15}/>종합 대시보드</button>
-        <button onClick={()=>setActiveSubTab("all")} style={{
-          padding:"9px 16px",border:"none",borderRadius:8,cursor:"pointer",fontWeight:600,fontSize:13,fontFamily:"inherit",display:"inline-flex",alignItems:"center",gap:8,
-          background:activeSubTab==="all"?(darkMode?"var(--accent-tonal)":"#fff"):"transparent",
-          color:activeSubTab==="all"?(darkMode?"#F2F4F6":"#AB4F1F"):"var(--text2)",
-          boxShadow:activeSubTab==="all"?"0 1px 3px rgba(0,0,0,0.08)":"none",
-        }}><Icon name="inventory" size={15}/>전체</button>
+      {/* 서브탭 — 테마 D(머큐리형): 밑줄 탭 + 개수 꼬리표, 오른쪽에 명세서 찍어 입고 */}
+      {(() => {
+        // 개수는 각 탭 목록이 거르는 규칙과 똑같이 센다 (PurchaseListView 의 filterSupplier 규칙)
+        const supCount = (name) => fabricIntakes.filter(r => (r.supplier||"").trim().includes(name) || name.includes((r.supplier||"").trim())).length;
+        const tabBtn = (on) => ({
+          display:"inline-flex",alignItems:"center",gap:6,height:42,padding:"0 12px",marginBottom:-1,border:"none",
+          borderBottom:`2px solid ${on?"var(--text1)":"transparent"}`,borderRadius:0,background:"transparent",cursor:"pointer",
+          fontFamily:"inherit",fontSize:13,fontWeight:on?600:500,color:on?"var(--text1)":"var(--text3)",whiteSpace:"nowrap",flexShrink:0,
+        });
+        const countTag = (n, on) => (
+          <span style={{minWidth:20,height:20,padding:"0 6px",borderRadius:999,fontSize:11,fontWeight:600,display:"inline-flex",alignItems:"center",justifyContent:"center",
+            background:on?"var(--td-nav-on, var(--surface2))":"var(--surface2)",color:"var(--text2)",fontVariantNumeric:"tabular-nums"}}>{n.toLocaleString()}</span>
+        );
+        return (
+      <div className="no-print" style={{display:"flex",gap:10,flexWrap:"wrap",alignItems:"flex-end",borderBottom:"1px solid var(--border)"}}>
+        <div className="scroll-x" role="tablist" aria-label="매입 보기" style={{display:"flex",gap:2,alignItems:"flex-end",flex:"1 1 320px",minWidth:0,overflowX:"auto"}}>
+        <button role="tab" aria-selected={activeSubTab==="dashboard"} onClick={()=>setActiveSubTab("dashboard")} style={tabBtn(activeSubTab==="dashboard")}><Icon name="dashboard" size={14}/>종합 대시보드</button>
+        <button role="tab" aria-selected={activeSubTab==="all"} onClick={()=>setActiveSubTab("all")} style={tabBtn(activeSubTab==="all")}>전체{countTag(fabricIntakes.length, activeSubTab==="all")}</button>
         {purchaseSubTabs.map(t => {
           const isDragging = dragSubId === t.id;
           const isDragOver = dragOverSubId === t.id && dragSubId && dragSubId !== t.id;
+          const on = activeSubTab === t.name;
           return (
           <div key={t.id} data-purchase-sub-id={t.id} draggable
             onDragStart={(e) => { setDragSubId(t.id); try { e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", t.id); } catch {} }}
@@ -23661,58 +23868,48 @@ function InventoryTab({ fabricIntakes, setFabricIntakes, purchaseOrders = [], se
             onTouchEnd={onTouchEndSub}
             onTouchCancel={onTouchEndSub}
             style={{
-              display:"inline-flex",alignItems:"center",
+              display:"inline-flex",alignItems:"center",flexShrink:0,
               cursor: isDragging ? "grabbing" : "grab",
               opacity: isDragging ? 0.4 : 1,
-              outline: isDragOver ? "2px dashed #DB6B2E" : "none",
-              outlineOffset: 1,
+              outline: isDragOver ? "2px dashed var(--accent)" : "none",
+              outlineOffset: -2,
               borderRadius: 8,
               transition: "opacity 0.15s",
               touchAction: dragSubId ? "none" : "manipulation",
+              marginBottom: -1, borderBottom: `2px solid ${on?"var(--text1)":"transparent"}`,
             }}>
-            <button onClick={()=>setActiveSubTab(t.name)} style={{
-              padding:"9px 12px 9px 16px",border:"none",borderRadius:"9px 0 0 9px",cursor:"inherit",fontWeight:600,fontSize:13,fontFamily:"inherit",display:"inline-flex",alignItems:"center",gap:8,
-              background:activeSubTab===t.name?(darkMode?"var(--accent-tonal)":"#fff"):"transparent",
-              color:activeSubTab===t.name?(darkMode?"#F2F4F6":"#AB4F1F"):"var(--text2)",
-              boxShadow:activeSubTab===t.name?"0 1px 3px rgba(0,0,0,0.08)":"none",
-            }}><Icon name="suppliers" size={15}/>{t.name}</button>
-            <button onClick={(e)=>{e.stopPropagation();removeSubTab(t.name);}} title="탭 삭제" style={{
-              padding:"9px 8px",border:"none",borderRadius:"0 9px 9px 0",cursor:"pointer",fontFamily:"inherit",display:"inline-flex",alignItems:"center",
-              background:activeSubTab===t.name?(darkMode?"var(--accent-tonal)":"#fff"):"transparent",
-              color:"#F04452",boxShadow:activeSubTab===t.name?"0 1px 3px rgba(0,0,0,0.08)":"none",
+            <button role="tab" aria-selected={on} onClick={()=>setActiveSubTab(t.name)} style={{ ...tabBtn(on), cursor:"inherit", marginBottom:0, borderBottom:"none", paddingRight:4 }}>{t.name}{countTag(supCount(t.name), on)}</button>
+            <button onClick={(e)=>{e.stopPropagation();removeSubTab(t.name);}} title="탭 삭제" aria-label={`${t.name} 탭 삭제`} style={{
+              width:28,height:28,minHeight:28,padding:0,marginRight:4,border:"none",borderRadius:999,cursor:"pointer",fontFamily:"inherit",display:"inline-flex",alignItems:"center",justifyContent:"center",
+              background:"transparent",color:"var(--text3)",
             }}><Icon name="close" size={13}/></button>
           </div>
           );
         })}
+        <button role="tab" aria-selected={activeSubTab==="summary"} onClick={()=>setActiveSubTab("summary")} style={tabBtn(activeSubTab==="summary")}><Icon name="barChart" size={14}/>매입 총합계</button>
         {showAddTabForm ? (
-          <div style={{display:"inline-flex",alignItems:"center",gap:4,background:"#fff",borderRadius:8,padding:"3px"}}>
+          <div style={{display:"inline-flex",alignItems:"center",gap:4,background:"var(--surface)",border:"1px solid var(--border)",borderRadius:999,padding:"3px 3px 3px 10px",marginBottom:4,flexShrink:0}}>
             <input autoFocus placeholder="거래처명 입력" value={newTabName} onChange={e=>setNewTabName(e.target.value)} onKeyDown={e=>{if(e.key==="Enter")addSubTab();if(e.key==="Escape"){setShowAddTabForm(false);setNewTabName("");}}}
-              style={{height:34,fontSize:13,padding:"0 10px",border:"none",outline:"none",minWidth:140,color:"var(--text1)"}}/>
-            <button onClick={addSubTab} style={{padding:"6px 12px",border:"none",borderRadius:6,background:"var(--accent-fill)",color:"#fff",fontWeight:600,fontSize:12,cursor:"pointer",fontFamily:"inherit"}}>추가</button>
-            <button onClick={()=>{setShowAddTabForm(false);setNewTabName("");}} style={{padding:"6px 8px",border:"none",background:"none",color:"#888",cursor:"pointer",fontFamily:"inherit",display:"inline-flex",alignItems:"center"}}><Icon name="close" size={13}/></button>
+              style={{height:30,fontSize:13,padding:"0 4px",border:"none",outline:"none",minWidth:120,width:140,color:"var(--text1)",background:"transparent"}}/>
+            <button onClick={addSubTab} className="btn-primary" style={{height:30,padding:"0 12px",fontSize:12}}>추가</button>
+            <button onClick={()=>{setShowAddTabForm(false);setNewTabName("");}} aria-label="취소" style={{width:30,height:30,minHeight:30,padding:0,border:"none",borderRadius:999,background:"none",color:"var(--text3)",cursor:"pointer",fontFamily:"inherit",display:"inline-flex",alignItems:"center",justifyContent:"center"}}><Icon name="close" size={13}/></button>
           </div>
         ) : (
-          <button onClick={()=>setShowAddTabForm(true)} title="거래처별 탭 추가" style={{
-            padding:"9px 14px",border:"1.5px dashed var(--divider)",borderRadius:8,cursor:"pointer",fontWeight:500,fontSize:12,fontFamily:"inherit",
-            background:"transparent",color:"var(--text2)",
-          }}>+ 거래처 탭 추가</button>
+          <button onClick={()=>setShowAddTabForm(true)} title="거래처별 탭 추가" style={{ ...tabBtn(false), fontSize:12 }}><Icon name="plus" size={13}/>거래처 탭 추가</button>
         )}
-        <div style={{flex:1}}/>
+        </div>
+        <div style={{display:"flex",gap:8,alignItems:"center",paddingBottom:8,marginLeft:"auto"}}>
         <button onClick={openInvoice} title={ocrServer ? "공장·업체 거래명세서(송장)를 찍으면 AI가 읽어 매입 현황에 입고로 등록해요" : "NJ 캠퍼스에서 명세서를 찍어 등록해요 (API 요금 없음) — 등록하면 여기 바로 반영"}
-          style={{padding:"9px 14px",borderRadius:8,border:"1.5px solid var(--accent)",background:"var(--accent-tonal)",color:"var(--accent-strong)",fontSize:13,fontWeight:700,cursor:"pointer",fontFamily:"inherit",display:"inline-flex",alignItems:"center",gap:6,whiteSpace:"nowrap"}}><Icon name="camera" size={15}/>명세서 찍어 입고{ocrServer === false ? <span style={{fontSize:11,fontWeight:600,opacity:0.8}}>· 캠퍼스</span> : null}</button>
+          className="btn-primary" style={{height:36,padding:"0 16px",fontSize:13,display:"inline-flex",alignItems:"center",gap:6,whiteSpace:"nowrap"}}><Icon name="camera" size={15}/>명세서 찍어 입고{ocrServer === false ? <span style={{fontSize:11,fontWeight:500,opacity:0.85}}>· 캠퍼스</span> : null}</button>
         {invoiceOpen && (() => {
           const sups = Array.from(new Set(fabricIntakes.map(r => (r.supplier || "").trim()).filter(Boolean))).sort((a, b) => a.localeCompare(b, "ko"));
           const cur = activeSubTab !== "dashboard" && activeSubTab !== "all" && activeSubTab !== "summary" ? activeSubTab : "";
           return <InvoiceIntakeModal onClose={()=>setInvoiceOpen(false)} fabricIntakes={fabricIntakes} setFabricIntakes={setFabricIntakes} supplierOptions={sups} defaultSupplier={cur} laborItems={laborItems} apiKey={apiKey}/>;
         })()}
-        <button onClick={()=>setActiveSubTab("summary")} style={{
-          padding:"9px 16px",border:"none",borderRadius:8,cursor:"pointer",fontWeight:600,fontSize:13,fontFamily:"inherit",display:"inline-flex",alignItems:"center",gap:8,
-          background:activeSubTab==="summary"?"var(--surface)":"transparent",
-          color:activeSubTab==="summary"?"var(--accent-strong)":"var(--text2)",
-          boxShadow:activeSubTab==="summary"?"0 1px 3px rgba(0,0,0,0.08)":"none",
-        }}><Icon name="barChart" size={15}/>매입 총합계</button>
+        </div>
       </div>
-
+        );
+      })()}
       {activeSubTab === "dashboard"
         ? <PurchaseDashboardView fabricIntakes={fabricIntakes} dashStatusRef={dashStatusRef} dashMonthlyRef={dashMonthlyRef} dashSupTopRef={dashSupTopRef} dashItemTopRef={dashItemTopRef} darkMode={darkMode} setActiveSubTab={setActiveSubTab} />
         : activeSubTab === "summary"
@@ -23768,68 +23965,67 @@ function PurchaseDashboardView({ fabricIntakes, dashStatusRef, dashMonthlyRef, d
   // 최근 매입 5건
   const recent = [...fabricIntakes].sort((a,b)=>(b.date||"").localeCompare(a.date||"")).slice(0,5);
 
+  // 테마 D(머큐리형) — 위 요약 카드 3개(처리 대기만 주황 숫자) + 누적 숫자 한 줄. 보여 주기만 한다.
+  const pendingAmt = fabricIntakes.filter(r=>["주문완료","운송중","검수중"].includes(r.status)).reduce((s,r)=>s+parseFloat(r.unitPrice||0)*parseFloat(r.qty||0), 0);
+  const won = (n) => Math.round(n||0).toLocaleString();
+  const sumCard = (value, unit, label, sub, tone, onClick) => (
+    <button type="button" onClick={onClick} className="card pdv-sum"
+      style={{display:"flex",flexDirection:"column",alignItems:"flex-start",gap:4,textAlign:"left",fontFamily:"inherit",cursor:"pointer",minWidth:0,width:"100%",background:"var(--surface)"}}>
+      <span style={{display:"flex",alignItems:"baseline",gap:3,maxWidth:"100%"}}>
+        <span style={{fontSize:26,fontWeight:600,letterSpacing:-0.5,lineHeight:1.15,color:tone||"var(--text1)",fontVariantNumeric:"tabular-nums",whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{value}</span>
+        <span style={{fontSize:13,fontWeight:500,color:"var(--text2)"}}>{unit}</span>
+      </span>
+      <span style={{fontSize:14,fontWeight:500,color:"var(--text1)"}}>{label}</span>
+      <span style={{fontSize:12,color:"var(--text3)",fontVariantNumeric:"tabular-nums",maxWidth:"100%",whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{sub}</span>
+    </button>
+  );
+  const miniStat = (label, value, sub) => (
+    <div style={{display:"flex",flexDirection:"column",gap:2,minWidth:0}}>
+      <span style={{fontSize:12,fontWeight:500,color:"var(--text3)"}}>{label}</span>
+      <span style={{fontSize:16,fontWeight:600,color:"var(--text1)",fontVariantNumeric:"tabular-nums",whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{value}</span>
+      {sub && <span style={{fontSize:12,color:"var(--text3)",fontVariantNumeric:"tabular-nums",whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{sub}</span>}
+    </div>
+  );
+  const cardHead = (icon, title, right) => (
+    <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:10,marginBottom:14}}>
+      <div style={{fontSize:14,fontWeight:600,color:"var(--text1)",display:"inline-flex",alignItems:"center",gap:6,minWidth:0}}><Icon name={icon} size={14} style={{color:"var(--text3)"}}/>{title}</div>
+      {right}
+    </div>
+  );
+  const linkBtn = (label, onClick) => (
+    <button onClick={onClick} style={{fontSize:13,color:"var(--accent-strong)",background:"none",border:"none",cursor:"pointer",fontWeight:600,fontFamily:"inherit",display:"inline-flex",alignItems:"center",gap:2,padding:0,minHeight:0,whiteSpace:"nowrap"}}>{label}<Icon name="chevronRight" size={14}/></button>
+  );
+  // 상태 꼬리표 — 연한 바탕 + 진한 글자, 완료에만 초록
+  const ST_TONE = {"주문완료":["var(--info-bg)","var(--info-text)"],"운송중":["var(--warning-bg)","var(--warning-text)"],"검수중":["var(--purple-bg)","var(--purple-text)"],"입고완료":["var(--positive-bg)","var(--positive-text)"],"검수완료":["var(--positive-bg)","var(--positive-text)"],"반품":["var(--negative-bg)","var(--negative-text)"]};
+
   return (
-    <div style={{display:"flex",flexDirection:"column",gap:16}}>
-      {/* 헤더 인사 */}
-      <div className="card">
-        <div style={{display:"flex",alignItems:"center",gap:14,flexWrap:"wrap"}}>
-          <div style={{width:44,height:44,borderRadius:12,background:"var(--accent-tonal)",display:"flex",alignItems:"center",justifyContent:"center",color:"var(--accent-strong)"}}><Icon name="target" size={22}/></div>
-          <div style={{flex:1,minWidth:200}}>
-            <div style={{fontSize:18,fontWeight:700,color:"var(--text1)",letterSpacing:-0.3}}>매입 종합 대시보드</div>
-            <div style={{fontSize:12,color:"var(--text2)",marginTop:2}}>원단·임가공·소모품 등 모든 매입 내역의 핵심 지표를 한눈에</div>
-          </div>
-          <div style={{textAlign:"right"}}>
-            <div style={{fontSize:11,color:"var(--text3)",fontWeight:600,letterSpacing:0.5,textTransform:"uppercase"}}>이번달 매입 (공급가)</div>
-            <div style={{fontSize:"clamp(13px, 11cqi, 22px)",fontWeight:700,whiteSpace:"nowrap",fontVariantNumeric:"tabular-nums",color:"var(--text1)",letterSpacing:-0.5}}>{Math.round(thisMoAmt).toLocaleString()}<span style={{fontSize:13,fontWeight:500,color:"var(--text2)",marginLeft:2}}>원</span></div>
-            <div style={{fontSize:11,marginTop:2,color:moDiff>=0?"var(--negative-text)":"var(--positive-text)",fontWeight:600}}>{lastMoAmt>0?(moDiff>=0?"▲ +":"▼ ")+Math.abs(moDiff).toFixed(1)+"% 전월대비":"전월 데이터 없음"}</div>
-          </div>
-        </div>
+    <div className="pdv" style={{display:"flex",flexDirection:"column",gap:16}}>
+      {/* 위 요약 카드 3개 — 처리 대기 · 이번 달 · 올해 누계 */}
+      <div className="pdv-sums">
+        {sumCard(pendingCnt.toLocaleString(), "건", "처리 대기", pendingCnt>0 ? `${won(pendingAmt)}원 · 주문완료·운송중·검수중` : "기다리는 매입 없음", pendingCnt>0 ? "var(--accent-strong)" : null, ()=>setActiveSubTab("all"))}
+        {sumCard(won(thisMoAmt), "원", "이번 달 매입 (공급가)", lastMoAmt>0 ? `전월 대비 ${moDiff>=0?"+":"−"}${Math.abs(moDiff).toFixed(1)}%` : "전월 데이터 없음", null, ()=>setActiveSubTab("summary"))}
+        {sumCard(won(thisYearAmt), "원", `${thisYearStr}년 누계 (공급가)`, `VAT 포함 ${won(thisYearAmt*1.1)}원`, null, ()=>setActiveSubTab("summary"))}
       </div>
 
-      {/* KPI 그리드 */}
-      <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit, minmax(170px, 1fr))",gap:12}}>
-        <div className="card" style={{containerType:"inline-size"}}>
-          <div style={{fontSize:11,fontWeight:600,color:"var(--text3)",textTransform:"uppercase",letterSpacing:0.5,marginBottom:6}}>총 매입 (공급가)</div>
-          <div style={{fontSize:"clamp(13px, 11cqi, 22px)",fontWeight:700,whiteSpace:"nowrap",fontVariantNumeric:"tabular-nums",color:"var(--text1)"}}>{Math.round(totalAmount).toLocaleString()}<span style={{fontSize:12,marginLeft:2,color:"var(--text2)"}}>원</span></div>
-          <div style={{fontSize:11,color:"var(--text3)",marginTop:3}}>{recordCount}건 누적</div>
-        </div>
-        <div className="card" style={{containerType:"inline-size"}}>
-          <div style={{fontSize:11,fontWeight:600,color:"var(--text3)",textTransform:"uppercase",letterSpacing:0.5,marginBottom:6}}>VAT 포함 총액</div>
-          <div style={{fontSize:"clamp(13px, 11cqi, 22px)",fontWeight:700,whiteSpace:"nowrap",fontVariantNumeric:"tabular-nums",color:"var(--text1)"}}>{Math.round(totalAmount*1.1).toLocaleString()}<span style={{fontSize:12,marginLeft:2,color:"var(--text2)"}}>원</span></div>
-          <div style={{fontSize:11,color:"var(--text3)",marginTop:3}}>VAT {Math.round(totalAmount*0.1).toLocaleString()}원</div>
-        </div>
-        <div className="card" style={{containerType:"inline-size"}}>
-          <div style={{fontSize:11,fontWeight:600,color:"var(--text3)",textTransform:"uppercase",letterSpacing:0.5,marginBottom:6}}>{thisYearStr}년 누계</div>
-          <div style={{fontSize:"clamp(13px, 11cqi, 22px)",fontWeight:700,whiteSpace:"nowrap",fontVariantNumeric:"tabular-nums",color:"var(--text1)"}}>{Math.round(thisYearAmt).toLocaleString()}<span style={{fontSize:12,marginLeft:2,color:"var(--text2)"}}>원</span></div>
-          <div style={{fontSize:11,color:"var(--text3)",marginTop:3}}>VAT 포함 {Math.round(thisYearAmt*1.1).toLocaleString()}원</div>
-        </div>
-        <div className="card" style={{containerType:"inline-size"}}>
-          <div style={{fontSize:11,fontWeight:600,color:"var(--text3)",textTransform:"uppercase",letterSpacing:0.5,marginBottom:6}}>처리 대기</div>
-          <div style={{fontSize:"clamp(13px, 11cqi, 22px)",fontWeight:700,whiteSpace:"nowrap",fontVariantNumeric:"tabular-nums",color:pendingCnt>0?"var(--warning-text)":"var(--positive-text)"}}>{pendingCnt}<span style={{fontSize:12,marginLeft:2,color:"var(--text2)"}}>건</span></div>
-          <div style={{fontSize:11,color:"var(--text3)",marginTop:3}}>완료 {completedCnt}건 · 반품 {returnCnt}건</div>
-        </div>
-        <div className="card" style={{containerType:"inline-size"}}>
-          <div style={{fontSize:11,fontWeight:600,color:"var(--text3)",textTransform:"uppercase",letterSpacing:0.5,marginBottom:6}}>거래처</div>
-          <div style={{fontSize:"clamp(13px, 11cqi, 22px)",fontWeight:700,whiteSpace:"nowrap",fontVariantNumeric:"tabular-nums",color:"var(--text1)"}}>{supSet.size}<span style={{fontSize:12,marginLeft:4,color:"var(--text2)"}}>곳</span></div>
-          <div style={{fontSize:11,color:"var(--text3)",marginTop:3}}>품목 {matSet.size}종류</div>
-        </div>
-        <div className="card" style={{containerType:"inline-size"}}>
-          <div style={{fontSize:11,fontWeight:600,color:"var(--text3)",textTransform:"uppercase",letterSpacing:0.5,marginBottom:6}}>총 매입 수량</div>
-          <div style={{fontSize:"clamp(13px, 11cqi, 22px)",fontWeight:700,whiteSpace:"nowrap",fontVariantNumeric:"tabular-nums",color:"var(--text1)"}}>{Math.round(totalQty).toLocaleString()}</div>
-          <div style={{fontSize:11,color:"var(--text3)",marginTop:3}}>건당 평균 {recordCount>0?Math.round(totalAmount/recordCount).toLocaleString():0}원</div>
-        </div>
+      {/* 누적 숫자 한 줄 */}
+      <div className="card pdv-stats">
+        {miniStat("총 매입 (공급가)", `${won(totalAmount)}원`, `${recordCount}건 누적`)}
+        {miniStat("VAT 포함 총액", `${won(totalAmount*1.1)}원`, `VAT ${won(totalAmount*0.1)}원`)}
+        {miniStat("처리 현황", `완료 ${completedCnt}건`, `반품 ${returnCnt}건`)}
+        {miniStat("거래처", `${supSet.size}곳`, `품목 ${matSet.size}종류`)}
+        {miniStat("총 매입 수량", Math.round(totalQty).toLocaleString(), `건당 평균 ${recordCount>0?won(totalAmount/recordCount):0}원`)}
       </div>
 
       {/* 차트 행 1: 상태별 + 월별 */}
-      <div style={{display:"grid",gridTemplateColumns:"1fr 2fr",gap:16}}>
+      <div className="pdv-r1">
         <div className="card">
-          <div style={{fontSize:13,fontWeight:600,color:"var(--text1)",marginBottom:14}}><span style={{display:"inline-flex",alignItems:"center",gap:6,verticalAlign:"middle"}}><Icon name="barChart" size={14}/>매입 상태 분포</span></div>
+          {cardHead("barChart", "매입 상태 분포")}
           <div style={{height:240,position:"relative"}}>
             {recordCount>0?<canvas ref={dashStatusRef}/>:<div style={{display:"flex",alignItems:"center",justifyContent:"center",height:"100%",color:"var(--text3)",fontSize:13}}>매입 데이터 없음</div>}
           </div>
         </div>
         <div className="card">
-          <div style={{fontSize:13,fontWeight:600,color:"var(--text1)",marginBottom:14}}><span style={{display:"inline-flex",alignItems:"center",gap:6,verticalAlign:"middle"}}><Icon name="trendingUp" size={14}/>최근 12개월 매입 (공급가 / VAT 포함)</span></div>
+          {cardHead("trendingUp", "최근 12개월 매입 (공급가 / VAT 포함)")}
           <div style={{height:240,position:"relative"}}>
             {recordCount>0?<canvas ref={dashMonthlyRef}/>:<div style={{display:"flex",alignItems:"center",justifyContent:"center",height:"100%",color:"var(--text3)",fontSize:13}}>매입 데이터 없음</div>}
           </div>
@@ -23837,56 +24033,70 @@ function PurchaseDashboardView({ fabricIntakes, dashStatusRef, dashMonthlyRef, d
       </div>
 
       {/* 차트 행 2: Top 거래처 + Top 품목 */}
-      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:16}}>
+      <div className="pdv-r2">
         <div className="card">
-          <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:14}}>
-            <div style={{fontSize:13,fontWeight:600,color:"var(--text1)"}}><Icon name="factory" size={14} style={{marginRight:6}}/>Top 5 거래처</div>
-            <button onClick={()=>setActiveSubTab("summary")} style={{fontSize:11,color:"var(--accent-strong)",background:"none",border:"none",cursor:"pointer",fontWeight:600,fontFamily:"inherit"}}>전체 보기 →</button>
-          </div>
+          {cardHead("factory", "Top 5 거래처", linkBtn("전체 보기", ()=>setActiveSubTab("summary")))}
           <div style={{height:220,position:"relative"}}>
             {recordCount>0?<canvas ref={dashSupTopRef}/>:<div style={{display:"flex",alignItems:"center",justifyContent:"center",height:"100%",color:"var(--text3)",fontSize:13}}>매입 데이터 없음</div>}
           </div>
         </div>
         <div className="card">
-          <div style={{fontSize:13,fontWeight:600,color:"var(--text1)",marginBottom:14}}><span style={{display:"inline-flex",alignItems:"center",gap:6,verticalAlign:"middle"}}><Icon name="pricedb" size={14}/>Top 5 품목</span></div>
+          {cardHead("pricedb", "Top 5 품목")}
           <div style={{height:220,position:"relative"}}>
             {recordCount>0?<canvas ref={dashItemTopRef}/>:<div style={{display:"flex",alignItems:"center",justifyContent:"center",height:"100%",color:"var(--text3)",fontSize:13}}>매입 데이터 없음</div>}
           </div>
         </div>
       </div>
 
-      {/* 최근 매입 */}
-      <div className="card">
-        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:14}}>
-          <div style={{fontSize:13,fontWeight:600,color:"var(--text1)",display:"inline-flex",alignItems:"center",gap:6}}><Icon name="clock" size={14}/>최근 매입 5건</div>
-          <button onClick={()=>setActiveSubTab("all")} style={{fontSize:11,color:"var(--accent-strong)",background:"none",border:"none",cursor:"pointer",fontWeight:600,fontFamily:"inherit"}}>전체 매입 →</button>
-        </div>
+      {/* 최근 매입 — 줄 사이 얇은 선 표 */}
+      <div className="card" style={{paddingBottom:8}}>
+        {cardHead("clock", "최근 매입 5건", linkBtn("전체 매입", ()=>setActiveSubTab("all")))}
         {recent.length === 0 ? (
           <div style={{textAlign:"center",padding:"30px 16px",color:"var(--text3)",fontSize:13}}>매입 기록이 없습니다.</div>
         ) : (
-          <div style={{display:"flex",flexDirection:"column",gap:8}}>
+          <div style={{display:"flex",flexDirection:"column"}}>
             {recent.map(r => {
               const total = parseFloat(r.unitPrice||0)*parseFloat(r.qty||0);
-              const SC = {"주문완료":"#4E5968","운송중":"#FE9800","입고완료":"#DB6B2E","검수중":"#6366F1","검수완료":"#03B26C","반품":"#F04452"};
-              const sc = SC[r.status]||"#8B95A1";
+              const tone = ST_TONE[r.status] || ["var(--surface2)","var(--text2)"];
               return (
-                <div key={r.id} style={{display:"flex",alignItems:"center",gap:12,padding:"10px 12px",borderRadius:12,background:"var(--surface2)",border:"1px solid var(--divider)"}}>
-                  <div style={{fontSize:11,color:"var(--text3)",fontWeight:500,minWidth:80}}>{r.date}</div>
-                  <div style={{flex:1,minWidth:0}}>
-                    <div style={{fontSize:13,fontWeight:600,color:"var(--text1)",whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{r.materialName||"(품목 미지정)"}</div>
-                    <div style={{fontSize:11,color:"var(--text2)",marginTop:1}}>{r.supplier||"(거래처 미지정)"} · {parseFloat(r.qty||0).toLocaleString()} {r.unit}</div>
-                  </div>
-                  <span style={{padding:"3px 8px",borderRadius:999,fontSize:11,fontWeight:600,background:sc+"22",color:sc,whiteSpace:"nowrap"}}>{r.status}</span>
-                  <div style={{textAlign:"right",minWidth:120}}>
-                    <div style={{fontSize:13,fontWeight:600,color:"var(--accent-strong)"}}>{Math.round(total).toLocaleString()}원</div>
-                    <div style={{fontSize:11,color:"var(--text3)"}}>VAT {Math.round(total*1.1).toLocaleString()}원</div>
-                  </div>
+                <div key={r.id} className="pdv-rec">
+                  <span className="pdv-rec-d">{r.date}</span>
+                  <span className="pdv-rec-n" style={{minWidth:0}}>
+                    <span style={{display:"block",fontSize:13,fontWeight:500,color:"var(--text1)",whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{r.materialName||"(품목 미지정)"}</span>
+                    <span style={{display:"block",fontSize:12,color:"var(--text3)",whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{r.supplier||"(거래처 미지정)"} · {parseFloat(r.qty||0).toLocaleString()} {r.unit}</span>
+                  </span>
+                  <span className="pdv-rec-s"><span style={{padding:"3px 10px",borderRadius:999,fontSize:12,fontWeight:600,background:tone[0],color:tone[1],whiteSpace:"nowrap"}}>{r.status||"—"}</span></span>
+                  <span className="pdv-rec-a">
+                    <span style={{display:"block",fontSize:13,fontWeight:600,color:"var(--text1)"}}>{won(total)}원</span>
+                    <span style={{display:"block",fontSize:12,color:"var(--text3)"}}>VAT {won(total*1.1)}원</span>
+                  </span>
                 </div>
               );
             })}
           </div>
         )}
       </div>
+      <style>{`
+        .pdv { container-type: inline-size; }
+        .pdv-sums { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+        .pdv-sum { border: 1px solid var(--border); }
+        .pdv-stats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 16px; padding-top: 16px; padding-bottom: 16px; }
+        .pdv-r1 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 16px; }
+        .pdv-r2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+        .pdv-rec { display: grid; grid-template-columns: 92px minmax(0, 1fr) auto 140px; column-gap: 12px; align-items: center; min-height: 52px; padding: 6px 0; border-top: 1px solid var(--divider); font-variant-numeric: tabular-nums; }
+        .pdv-rec-d { font-size: 12px; color: var(--text3); }
+        .pdv-rec-a { text-align: right; white-space: nowrap; }
+        @container (max-width: 820px) {
+          .pdv-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+          .pdv-r1, .pdv-r2 { grid-template-columns: minmax(0, 1fr); }
+        }
+        @container (max-width: 560px) {
+          .pdv-sums { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+          .pdv-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+          .pdv-rec { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "n a" "d s"; row-gap: 4px; padding: 10px 0; }
+          .pdv-rec-n { grid-area: n; } .pdv-rec-a { grid-area: a; } .pdv-rec-d { grid-area: d; } .pdv-rec-s { grid-area: s; justify-self: end; }
+        }
+      `}</style>
     </div>
   );
 }
@@ -44199,7 +44409,6 @@ function TaxTab({ taxes = [], setTaxes, setTodos, darkMode, apiKey = "" }) {
   // D-day: 음수면 경과. paidDate 있으면 완납.
   const dday = (due) => Math.ceil((new Date(due) - new Date(todayYmd)) / 86400000);
   const statusOf = (r) => r.paidDate ? "완납" : (dday(r.dueDate) < 0 ? "기한 경과" : "예정");
-  const statusColor = { "완납": "#12A37F", "기한 경과": "#F04452", "예정": "#DB6B2E" };
 
   const years = [...new Set([thisYear, ...taxes.map(r => (r.dueDate || "").slice(0, 4)).filter(Boolean)])].sort().reverse();
   const filtered = taxes
@@ -44485,102 +44694,218 @@ JSON 외 텍스트 금지.
       "success");
   };
 
-  const card = { background: "var(--surface)", borderRadius: 20, padding: "18px 20px" };
-  const inp = { height: 38, padding: "0 10px", fontSize: 13, borderRadius: 8, border: "1.5px solid var(--divider)", background: "var(--surface)", color: "var(--text1)", fontFamily: "inherit" };
+  // 테마 D — 흰 면 + 얇은 선 카드(둥글기 14), 입력칸 둥글기 10
+  const card = { background: "var(--surface)", border: "1px solid var(--border)", borderRadius: 14, padding: "18px 20px" };
+  const inp = { height: 38, padding: "0 10px", fontSize: 13, borderRadius: 10, border: "1px solid var(--border)", background: "var(--surface)", color: "var(--text1)", fontFamily: "inherit" };
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      {/* 미납 총액 히어로 — 탭을 열면 "앞으로 내야 할 돈"이 가장 먼저 보인다 */}
-      <div style={{ ...card, display: "flex", alignItems: "center", gap: 16, flexWrap: "wrap" }}>
-        {unpaidAll.length === 0 ? (
-          <>
-            <div>
-              <div style={{ fontSize: 12, fontWeight: 600, color: "var(--positive-text)", marginBottom: 3 }}>미납 세금 없음</div>
-              <div style={{ fontSize: 26, fontWeight: 700, color: "var(--text1)", letterSpacing: -0.5 }}>모두 완납 ✓</div>
+      {/* ── 위: 낼 세금 계산식 카드 (테마 D · 퀵북스형) ──
+          왼쪽 큰 숫자 = 안 낸 세금 전부(연도와 무관 — 미납은 해가 바뀌어도 미납),
+          그 아래 계산식 = 고른 연도·사업장의 「낼 세금 − 낸 세금 = 남은 세금」, 오른쪽 = 상태와 다음 납부 */}
+      {(() => {
+        const scope = yearRecs.filter(r => !filterBiz || r.biz === filterBiz);
+        const sTotal = scope.reduce((s, r) => s + Number(r.amount || 0), 0);
+        const sPaid = scope.filter(r => r.paidDate).reduce((s, r) => s + Number(r.amount || 0), 0);
+        const scopeLabel = `${filterYear === "all" ? "전체 연도" : `${filterYear}년`}${filterBiz ? ` · ${filterBiz}` : ""}`;
+        const term = (label, v, tone) => (
+          <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 3, minWidth: 0 }}>
+            <span style={{ fontSize: 16, fontWeight: 600, color: tone || "var(--text1)", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>{fmtCompact(v)}<span style={{ fontSize: 12, fontWeight: 500, color: "var(--text2)", marginLeft: 1 }}>원</span></span>
+            <span style={{ fontSize: 11, fontWeight: 500, color: "var(--text3)", whiteSpace: "nowrap" }}>{label}</span>
+          </div>
+        );
+        const op = (t) => <span aria-hidden="true" style={{ fontSize: 16, fontWeight: 500, color: "var(--text3)", paddingBottom: 16 }}>{t}</span>;
+        return (
+          <div className="tx-hero" style={{ ...card, padding: 0 }}>
+            <div className="tx-hero-main">
+              <span style={{ fontSize: 13, fontWeight: 500, color: "var(--text2)" }}>낼 세금 · 미납 {unpaidAll.length}건</span>
+              <span style={{ display: "flex", alignItems: "baseline", gap: 4 }}>
+                <span style={{ fontSize: 32, fontWeight: 700, letterSpacing: -1, lineHeight: 1.1, color: "var(--text1)", fontVariantNumeric: "tabular-nums" }}>{fmt(unpaidSum)}</span>
+                <span style={{ fontSize: 16, fontWeight: 500, color: "var(--text2)" }}>원</span>
+              </span>
+              <span style={{ fontSize: 12, color: "var(--text3)" }}>연도와 상관없이 아직 안 낸 세금 전부</span>
+              <div style={{ display: "flex", alignItems: "flex-end", justifyContent: "center", gap: 14, flexWrap: "wrap", marginTop: 14, paddingTop: 14, borderTop: "1px solid var(--divider)", width: "100%" }}>
+                {term(`${scopeLabel} 낼 세금`, sTotal)}
+                {op("−")}
+                {term("낸 세금", sPaid, "var(--positive-text)")}
+                {op("=")}
+                {term("남은 세금", sTotal - sPaid, sTotal - sPaid > 0 ? "var(--accent-strong)" : null)}
+              </div>
             </div>
-            <div style={{ marginLeft: "auto", fontSize: 12, color: "var(--text3)" }}>등록된 세금 {taxes.length}건이 전부 납부 완료 상태입니다</div>
-          </>
+            <div className="tx-hero-side">
+              {unpaidAll.length === 0 ? (
+                <>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: 14, fontWeight: 600, color: "var(--text1)" }}>
+                    <span style={{ width: 22, height: 22, borderRadius: 999, background: "var(--positive-bg)", color: "var(--positive-text)", display: "inline-flex", alignItems: "center", justifyContent: "center" }}><Icon name="check" size={13} strokeWidth={2.4}/></span>
+                    모두 완납
+                  </span>
+                  <span style={{ fontSize: 13, color: "var(--text2)", lineHeight: 1.6 }}>등록된 세금 {taxes.length}건이 전부 납부 완료 상태입니다.</span>
+                </>
+              ) : (
+                <>
+                  <span style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <span style={{ fontSize: 14, fontWeight: 600, color: "var(--text1)" }}>다음 납부</span>
+                    {overdueAll.length > 0 && (
+                      <span style={{ fontSize: 12, fontWeight: 600, color: "var(--negative-text)", background: "var(--negative-bg)", padding: "2px 10px", borderRadius: 999 }}>
+                        기한 경과 {overdueAll.length}건 · {fmtCompact(overdueAll.reduce((s, r) => s + Number(r.amount || 0), 0))}원
+                      </span>
+                    )}
+                  </span>
+                  {upcoming.map(r => {
+                    const d = dday(r.dueDate);
+                    return (
+                      <button key={r.id} type="button" onClick={() => setEditing({ ...r })}
+                        style={{ display: "flex", alignItems: "center", gap: 10, width: "100%", minHeight: 44, padding: "4px 0", border: "none", borderTop: "1px solid var(--divider)", background: "transparent", cursor: "pointer", fontFamily: "inherit", textAlign: "left" }}>
+                        <span style={{ width: 58, flexShrink: 0, fontSize: 12, fontWeight: 600, color: d < 0 ? "var(--negative-text)" : d <= 7 ? "var(--accent-strong)" : "var(--text2)", whiteSpace: "nowrap" }}>{d < 0 ? `${-d}일 경과` : d === 0 ? "오늘" : `D-${d}`}</span>
+                        <span style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column" }}>
+                          <span style={{ fontSize: 13, fontWeight: 500, color: "var(--text1)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{r.taxType}</span>
+                          <span style={{ fontSize: 12, color: "var(--text3)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{r.biz} · {(r.dueDate || "").slice(5).replace("-", "/")}</span>
+                        </span>
+                        <span style={{ fontSize: 13, fontWeight: 600, color: "var(--text1)", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>{fmt(r.amount)}</span>
+                      </button>
+                    );
+                  })}
+                </>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ── 상태 탭(개수 꼬리표) + 처리 단추 ── */}
+      {(() => {
+        const scopeAll = taxes.filter(r => (filterYear === "all" || (r.dueDate || "").startsWith(filterYear)) && (!filterBiz || r.biz === filterBiz));
+        const cnt = { "": scopeAll.length, unpaid: scopeAll.filter(r => !r.paidDate).length, paid: scopeAll.filter(r => r.paidDate).length };
+        return (
+          <div style={{ display: "flex", alignItems: "flex-end", gap: 10, flexWrap: "wrap", borderBottom: "1px solid var(--border)" }}>
+            <div role="tablist" aria-label="납부 상태" style={{ display: "flex", gap: 4 }}>
+              {[["", "전체"], ["unpaid", "미납"], ["paid", "완납"]].map(([v, label]) => {
+                const on = filterStatus === v;
+                return (
+                  <button key={v} role="tab" aria-selected={on} onClick={() => setFilterStatus(v)}
+                    style={{ display: "inline-flex", alignItems: "center", gap: 6, height: 42, padding: "0 12px", marginBottom: -1, border: "none", borderBottom: `2px solid ${on ? "var(--text1)" : "transparent"}`, borderRadius: 0, background: "transparent", cursor: "pointer", fontFamily: "inherit", fontSize: 13, fontWeight: on ? 600 : 500, color: on ? "var(--text1)" : "var(--text3)" }}>
+                    {label}
+                    <span style={{ minWidth: 20, height: 20, padding: "0 6px", borderRadius: 999, fontSize: 11, fontWeight: 600, display: "inline-flex", alignItems: "center", justifyContent: "center", background: v === "unpaid" && cnt.unpaid > 0 ? "var(--accent-tonal)" : "var(--surface2)", color: v === "unpaid" && cnt.unpaid > 0 ? "var(--accent-strong)" : "var(--text2)", fontVariantNumeric: "tabular-nums" }}>{cnt[v]}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <div style={{ flex: 1 }} />
+            <div style={{ display: "flex", gap: 8, paddingBottom: 8, flexWrap: "wrap" }}>
+              <button onClick={openMailImport} title="세무법인 안내 메일에서 납부 정보를 자동으로 읽어옵니다"
+                style={{ height: 36, padding: "0 14px", fontSize: 13, fontWeight: 600, borderRadius: 999, border: "1px solid var(--border)", background: "var(--surface)", color: "var(--text1)", cursor: "pointer", fontFamily: "inherit", display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <Icon name="mail" size={14}/>메일에서 가져오기</button>
+              <button className="btn-primary" onClick={openNew} style={{ height: 36, padding: "0 16px", fontSize: 13, display: "inline-flex", alignItems: "center", gap: 4 }}><Icon name="plus" size={14}/>세무 기록 추가</button>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* 필터 줄 — 연도·사업장 + 추려진 결과 합계 */}
+      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+        <select value={filterYear} onChange={e => setFilterYear(e.target.value)} aria-label="연도" style={{ ...inp, width: "auto", minWidth: 110 }}>
+          <option value="all">전체 연도</option>
+          {years.map(y => <option key={y} value={y}>{y}년</option>)}
+        </select>
+        <select value={filterBiz} onChange={e => setFilterBiz(e.target.value)} aria-label="사업장" style={{ ...inp, width: "auto", minWidth: 150, maxWidth: "100%" }}>
+          <option value="">전체 사업장</option>
+          {TAX_BIZ.map(b => <option key={b} value={b}>{b}</option>)}
+        </select>
+        {filtered.length > 0 && (() => {
+          const sum = filtered.reduce((s, r) => s + Number(r.amount || 0), 0);
+          const overdue = filtered.filter(r => !r.paidDate && dday(r.dueDate) < 0);
+          const label = filterStatus === "unpaid" ? "미납" : filterStatus === "paid" ? "완납" : "전체";
+          return (
+            <span style={{ marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 13, color: "var(--text2)" }}>
+              {label} {filtered.length}건 · <b style={{ color: "var(--text1)", fontVariantNumeric: "tabular-nums" }}>{fmt(sum)}원</b>
+              {filterStatus !== "paid" && overdue.length > 0 && (
+                <span style={{ fontSize: 12, fontWeight: 600, color: "var(--negative-text)", background: "var(--negative-bg)", padding: "2px 10px", borderRadius: 999 }}>
+                  기한 경과 {overdue.length}건 · {fmt(overdue.reduce((s, r) => s + Number(r.amount || 0), 0))}원
+                </span>
+              )}
+            </span>
+          );
+        })()}
+      </div>
+
+      {/* ── 신고 기간·납부 기한·납부액·상태·처리 표 (월별로 묶음) ── */}
+      <div className="tx-table" style={{ ...card, padding: 0, overflow: "hidden" }}>
+        {filtered.length === 0 ? (
+          <div style={{ padding: 32, textAlign: "center", color: "var(--text3)", fontSize: 13, lineHeight: 1.7 }}>
+            {taxes.length === 0 ? (
+              <>기록이 없습니다. [세무 기록 추가]로 시작하세요.<br/>
+              <span style={{ fontSize: 12 }}>예: 세무법인 안내 메일의 부가세 납부액·기한을 그대로 옮겨 적으면 됩니다.</span></>
+            ) : (
+              <>{filterStatus === "unpaid" ? "미납 건이 없습니다 — 모두 완납되었습니다"
+               : filterStatus === "paid" ? "완납 처리된 건이 없습니다"
+               : "조건에 맞는 기록이 없습니다"}<br/>
+              <span style={{ fontSize: 12 }}>전체 {taxes.length}건 중 조건에 걸린 건이 없습니다 — 필터를 바꿔보세요.</span></>
+            )}
+          </div>
         ) : (
           <>
-            <div style={{ minWidth: 180 }}>
-              <div style={{ fontSize: 12, fontWeight: 600, color: "var(--accent-strong)", marginBottom: 3 }}>미납 세금 · {unpaidAll.length}건</div>
-              <div style={{ fontSize: 26, fontWeight: 700, color: "var(--text1)", letterSpacing: -0.5, fontVariantNumeric: "tabular-nums" }}>{fmt(unpaidSum)}원</div>
+            <div className="tx-row tx-th" aria-hidden="true">
+              <span className="tx-c-period">신고 기간</span><span className="tx-c-name">세목 · 사업장</span><span className="tx-c-due">납부 기한</span>
+              <span className="tx-c-amt">납부액</span><span className="tx-c-paid">납부일</span><span className="tx-c-st">상태</span><span className="tx-c-act">처리</span>
             </div>
-            {overdueAll.length > 0 && (
-              <span style={{ fontSize: 12, fontWeight: 600, color: "var(--negative-text)", background: "rgba(239,68,68,0.10)", padding: "5px 11px", borderRadius: 999 }}>
-                기한 경과 {overdueAll.length}건 · {fmtCompact(overdueAll.reduce((s, r) => s + Number(r.amount || 0), 0))}원
-              </span>
-            )}
-            <div style={{ marginLeft: "auto", textAlign: "right" }}>
-              <div style={{ fontSize: 11, color: "var(--text3)", marginBottom: 2 }}>다음 납부</div>
-              <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text1)" }}>
-                {(() => { const d = dday(unpaidAll[0].dueDate); return d < 0 ? `${-d}일 경과` : d === 0 ? "오늘" : `D-${d}`; })()} · {unpaidAll[0].dueDate.slice(5).replace("-", "/")} {fmtCompact(unpaidAll[0].amount)}원
-              </div>
-              <div style={{ fontSize: 11, color: "var(--text3)", marginTop: 1 }}>{unpaidAll[0].taxType} — {unpaidAll[0].biz}</div>
-            </div>
+            {monthGroups.map((g) => {
+              // 월 묶음 머리 줄 + 그 달의 건들. 머리 줄 id 는 월별 막대를 눌렀을 때 내려갈 자리.
+              const gSum = g.recs.reduce((s, r) => s + Number(r.amount || 0), 0);
+              const gUnpaid = g.recs.filter(r => !r.paidDate).reduce((s, r) => s + Number(r.amount || 0), 0);
+              const [gy, gm] = g.key.split("-");
+              return (
+                <div key={g.key} id={`tax-mg-${g.key}`}>
+                  <div style={{ display: "flex", alignItems: "center", gap: "2px 10px", flexWrap: "wrap", minHeight: 36, padding: "6px 20px", background: "var(--surface2)", borderTop: "1px solid var(--divider)", whiteSpace: "nowrap" }}>
+                    <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text1)" }}>{gm ? `${Number(gy)}년 ${Number(gm)}월 기한` : "날짜 미지정"}</span>
+                    <span style={{ fontSize: 12, color: "var(--text3)", fontVariantNumeric: "tabular-nums" }}>{g.recs.length}건 · {fmt(gSum)}원</span>
+                    {gUnpaid > 0 && <span style={{ marginLeft: "auto", fontSize: 12, fontWeight: 600, color: "var(--accent-strong)", fontVariantNumeric: "tabular-nums" }}>미납 {fmt(gUnpaid)}원</span>}
+                  </div>
+                  {g.recs.map((r) => {
+                    const st = statusOf(r);
+                    const d = dday(r.dueDate);
+                    const badge = st === "완납" ? ["var(--positive-bg)", "var(--positive-text)"] : st === "기한 경과" ? ["var(--negative-bg)", "var(--negative-text)"] : ["var(--accent-tonal)", "var(--accent-strong)"];
+                    return (
+                      <div key={r.id} className="tx-row tx-tr" onClick={() => setEditing({ ...r })}>
+                        <span className="tx-c-period" style={{ color: r.period ? "var(--text2)" : "var(--text3)" }}>{r.period || "—"}</span>
+                        <span className="tx-c-name" style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
+                          <span style={{ fontWeight: 600, color: "var(--text1)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{r.taxType}</span>
+                          <span style={{ fontSize: 12, color: "var(--text3)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{r.biz}</span>
+                        </span>
+                        <span className="tx-c-due" style={{ display: "flex", flexDirection: "column" }}>
+                          <span style={{ color: "var(--text1)" }}>{r.dueDate}</span>
+                          {!r.paidDate && <span style={{ fontSize: 11, fontWeight: 600, color: d < 0 ? "var(--negative-text)" : d <= 7 ? "var(--accent-strong)" : "var(--text3)" }}>{d < 0 ? `${-d}일 경과` : d === 0 ? "오늘 마감" : `D-${d}`}</span>}
+                        </span>
+                        <span className="tx-c-amt" style={{ fontWeight: 600, color: "var(--text1)" }}>{fmt(r.amount)}<span style={{ fontSize: 12, fontWeight: 500, color: "var(--text2)", marginLeft: 1 }}>원</span></span>
+                        <span className="tx-c-paid" style={{ color: r.paidDate ? "var(--text2)" : "var(--text3)" }}>{r.paidDate || "—"}</span>
+                        <span className="tx-c-st"><span style={{ fontSize: 12, fontWeight: 600, padding: "3px 10px", borderRadius: 999, background: badge[0], color: badge[1], whiteSpace: "nowrap" }}>{st}</span></span>
+                        <span className="tx-c-act" onClick={e => e.stopPropagation()}>
+                          <button onClick={() => togglePaid(r.id)} title={r.paidDate ? "완납 취소" : "완납 처리"}
+                            style={{ height: 32, padding: "0 12px", fontSize: 12, fontWeight: 600, borderRadius: 999, border: "1px solid var(--border)", background: "var(--surface)", color: r.paidDate ? "var(--text2)" : "var(--accent-strong)", cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap" }}>{r.paidDate ? "완납 취소" : "완납 처리"}</button>
+                          {!r.paidDate && (
+                            <button onClick={() => addToSchedule(r)} title="납부기한을 일정 캘린더에 추가"
+                              style={{ height: 32, padding: "0 12px", fontSize: 12, fontWeight: 600, borderRadius: 999, border: "1px solid var(--border)", background: "var(--surface)", color: "var(--text1)", cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap" }}>일정 추가</button>
+                          )}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })}
           </>
         )}
       </div>
 
-      {/* 다가오는 납부 */}
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 10 }}>
-        {upcoming.length === 0 ? (
-          <div style={{ ...card, color: "var(--text3)", fontSize: 13 }}>미납 항목이 없습니다 ✓</div>
-        ) : upcoming.map(r => {
-          const d = dday(r.dueDate);
-          return (
-            <div key={r.id} style={{ ...card }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
-                <span style={{ fontSize: 12, fontWeight: 700, color: d < 0 ? "var(--negative-text)" : "var(--accent-strong)" }}>{d < 0 ? `${-d}일 경과` : d === 0 ? "오늘 마감" : `D-${d}`}</span>
-                <span style={{ fontSize: 11, color: "var(--text3)" }}>{r.dueDate}</span>
-              </div>
-              <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text1)", marginBottom: 2 }}>{r.taxType} — {r.biz}</div>
-              <div style={{ fontSize: 16, fontWeight: 700, color: "var(--text1)" }}>{fmt(r.amount)}원</div>
-              {r.period && <div style={{ fontSize: 11, color: "var(--text3)", marginTop: 2 }}>{r.period}</div>}
-            </div>
-          );
-        })}
-      </div>
-
-      {/* 필터 + 추가 */}
-      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-        <select value={filterYear} onChange={e => setFilterYear(e.target.value)} style={{ ...inp, width: "auto", minWidth: 110 }}>
-          <option value="all">전체 연도</option>
-          {years.map(y => <option key={y} value={y}>{y}년</option>)}
-        </select>
-        <select value={filterBiz} onChange={e => setFilterBiz(e.target.value)} style={{ ...inp, width: "auto", minWidth: 150, maxWidth: "100%" }}>
-          <option value="">전체 사업장</option>
-          {TAX_BIZ.map(b => <option key={b} value={b}>{b}</option>)}
-        </select>
-        {/* 납부 상태 필터 — 미납분만 추려 합계를 보는 용도 */}
-        <div style={{ display: "inline-flex", background: "var(--surface2)", border: "1px solid var(--divider)", borderRadius: 12, padding: 2, height: 38 }}>
-          {[["", "전체"], ["unpaid", "미납"], ["paid", "완납"]].map(([v, label]) => (
-            <button key={v} onClick={() => setFilterStatus(v)}
-              style={{
-                padding: "0 13px", border: "none", borderRadius: 8, cursor: "pointer", fontFamily: "inherit",
-                fontSize: 12, fontWeight: filterStatus === v ? 700 : 500,
-                background: filterStatus === v ? "var(--surface)" : "transparent",
-                color: filterStatus === v ? (v === "unpaid" ? "#DB6B2E" : v === "paid" ? "#12A37F" : "var(--text1)") : "var(--text3)",
-                boxShadow: filterStatus === v ? "var(--elev-1, 0 1px 3px rgba(0,0,0,.12))" : "none",
-              }}>{label}</button>
-          ))}
-        </div>
-        <div style={{ flex: 1 }} />
-        <button onClick={openMailImport} title="세무법인 안내 메일에서 납부 정보를 자동으로 읽어옵니다"
-          style={{ height: 38, padding: "0 14px", fontSize: 13, fontWeight: 600, borderRadius: 12, border: "1.5px solid var(--divider)", background: "var(--surface)", color: "var(--text1)", cursor: "pointer", fontFamily: "inherit", display: "inline-flex", alignItems: "center", gap: 6 }}>
-          <Icon name="mail" size={14}/>메일에서 가져오기</button>
-        <button className="btn-orange" onClick={openNew} style={{ height: 38, padding: "0 16px", fontSize: 13 }}>+ 세무 기록 추가</button>
-      </div>
-
+      {/* ── 아래: 월별 세금 부담 · 사업장별 합계 ── */}
       {/* 월별 세금 부담 타임라인 — 한 해 자금 소요가 어느 달에 몰리는지 한눈에.
-          완납은 초록(연하게)·미납은 주황 스택 막대, 막대 클릭 시 아래 해당 월 그룹으로 스크롤 */}
+          미납은 주황·완납은 연한 초록 쌓은 막대, 막대를 누르면 위 표의 그 달 묶음으로 내려간다 */}
       {monthData.some(m => m.paid + m.unpaid > 0) && (
-        <div style={card}>
+        <div className="tx-chart" style={card}>
           <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-            <div style={{ fontSize: 13, fontWeight: 700, color: "var(--text1)" }}>월별 세금 부담 · {chartYear}년{filterBiz ? ` · ${filterBiz}` : ""}</div>
-            <span style={{ marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: 12, fontSize: 11, color: "var(--text3)" }}>
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}><span style={{ width: 9, height: 9, borderRadius: 3, background: "var(--accent)" }}/>미납</span>
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}><span style={{ width: 9, height: 9, borderRadius: 3, background: "var(--positive)", opacity: .55 }}/>완납</span>
+            <div style={{ fontSize: 14, fontWeight: 600, color: "var(--text1)" }}>월별 세금 부담 · {chartYear}년{filterBiz ? ` · ${filterBiz}` : ""}</div>
+            <span style={{ marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: 12, fontSize: 12, color: "var(--text3)" }}>
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}><span style={{ width: 8, height: 8, borderRadius: 999, background: "var(--accent)" }}/>미납</span>
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}><span style={{ width: 8, height: 8, borderRadius: 999, background: "var(--positive)", opacity: .55 }}/>완납</span>
             </span>
           </div>
           <div style={{ display: "flex", alignItems: "flex-end", gap: 6, marginTop: 14 }}>
@@ -44592,16 +44917,16 @@ JSON 외 텍스트 금지.
                 <div key={i} title={total > 0 ? `${i + 1}월 ${fmt(total)}원 (미납 ${fmt(m.unpaid)} · 완납 ${fmt(m.paid)})` : `${i + 1}월 — 없음`}
                   onClick={() => { if (total > 0) { const el = document.getElementById(`tax-mg-${mmKey}`); if (el) el.scrollIntoView({ behavior: "smooth", block: "center" }); } }}
                   style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", alignItems: "center", gap: 4, cursor: total > 0 ? "pointer" : "default" }}>
-                  <div style={{ fontSize: 11, fontWeight: 600, color: total > 0 ? "var(--text2)" : "transparent", whiteSpace: "nowrap" }}>{total > 0 ? fmtCompact(total) : "0"}</div>
+                  <div className="tx-mv" style={{ fontSize: 11, fontWeight: 600, color: total > 0 ? "var(--text2)" : "transparent", whiteSpace: "nowrap" }}>{total > 0 ? fmtCompact(total) : "0"}</div>
                   <div style={{ width: "100%", maxWidth: 34, height: 104, display: "flex", flexDirection: "column", justifyContent: "flex-end" }}>
                     {total > 0 ? (
                       <>
-                        {m.unpaid > 0 && <div style={{ height: Math.max(4, Math.round(m.unpaid / monthMax * 96)), background: "var(--accent)", borderRadius: m.paid > 0 ? "5px 5px 0 0" : 5 }}/>}
-                        {m.paid > 0 && <div style={{ height: Math.max(4, Math.round(m.paid / monthMax * 96)), background: "var(--positive)", opacity: .55, borderRadius: m.unpaid > 0 ? "0 0 5px 5px" : 5 }}/>}
+                        {m.unpaid > 0 && <div style={{ height: Math.max(4, Math.round(m.unpaid / monthMax * 96)), background: "var(--accent)", borderRadius: m.paid > 0 ? "4px 4px 0 0" : 4 }}/>}
+                        {m.paid > 0 && <div style={{ height: Math.max(4, Math.round(m.paid / monthMax * 96)), background: "var(--positive)", opacity: .55, borderRadius: m.unpaid > 0 ? "0 0 4px 4px" : 4 }}/>}
                       </>
-                    ) : <div style={{ height: 3, background: "var(--divider)", borderRadius: 2 }}/>}
+                    ) : <div style={{ height: 3, background: "var(--divider)", borderRadius: 4 }}/>}
                   </div>
-                  <div style={{ fontSize: 11, fontWeight: isNow ? 700 : 500, color: isNow ? "var(--accent-strong)" : "var(--text3)" }}>{i + 1}월</div>
+                  <div style={{ fontSize: 11, fontWeight: isNow ? 700 : 500, color: isNow ? "var(--accent-strong)" : "var(--text3)", whiteSpace: "nowrap" }}>{i + 1}<span className="tx-mu">월</span></div>
                 </div>
               );
             })}
@@ -44609,100 +44934,46 @@ JSON 외 텍스트 금지.
         </div>
       )}
 
-      {/* 추려진 결과 합계 — 필터 조건에 걸린 건들의 건수·금액 */}
-      {filtered.length > 0 && (() => {
-        const sum = filtered.reduce((s, r) => s + Number(r.amount || 0), 0);
-        const overdue = filtered.filter(r => !r.paidDate && dday(r.dueDate) < 0);
-        const label = filterStatus === "unpaid" ? "미납" : filterStatus === "paid" ? "완납" : "전체";
-        const tone = filterStatus === "unpaid" ? "#DB6B2E" : filterStatus === "paid" ? "#12A37F" : "var(--text1)";
-        return (
-          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", padding: "11px 14px", borderRadius: 12, background: "var(--surface)", border: "1px solid var(--border)" }}>
-            <span style={{ fontSize: 12, fontWeight: 600, color: tone }}>{label} {filtered.length}건</span>
-            <span style={{ fontSize: 18, fontWeight: 700, color: "var(--text1)", fontVariantNumeric: "tabular-nums" }}>{fmt(sum)}원</span>
-            {filterStatus !== "paid" && overdue.length > 0 && (
-              <span style={{ fontSize: 11, fontWeight: 600, color: "var(--negative-text)", background: "rgba(239,68,68,0.10)", padding: "3px 9px", borderRadius: 999 }}>
-                기한 경과 {overdue.length}건 · {fmt(overdue.reduce((s, r) => s + Number(r.amount || 0), 0))}원
-              </span>
-            )}
-            <span style={{ fontSize: 11, color: "var(--text3)", marginLeft: "auto" }}>
-              {filterYear === "all" ? "전체 연도" : `${filterYear}년`}{filterBiz ? ` · ${filterBiz}` : ""}
-            </span>
-          </div>
-        );
-      })()}
-
       {/* 사업장별 합계 */}
       {bizTotals.length > 0 && (
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 10 }}>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 12 }}>
           {bizTotals.map(t => (
             <div key={t.biz} style={card}>
-              <div style={{ fontSize: 12, color: "var(--text2)", marginBottom: 4 }}>{t.biz} · {filterYear === "all" ? "전체" : `${filterYear}년`}</div>
-              <div style={{ fontSize: 18, fontWeight: 700, color: "var(--text1)" }}>{fmt(t.total)}원</div>
-              <div style={{ fontSize: 11, color: "var(--text3)", marginTop: 2 }}>완납 {fmt(t.paid)}원 · 미납 {fmt(t.total - t.paid)}원</div>
+              <div style={{ fontSize: 12, fontWeight: 500, color: "var(--text3)", marginBottom: 4 }}>{t.biz} · {filterYear === "all" ? "전체" : `${filterYear}년`}</div>
+              <div style={{ fontSize: 18, fontWeight: 700, color: "var(--text1)", fontVariantNumeric: "tabular-nums" }}>{fmt(t.total)}<span style={{ fontSize: 12, fontWeight: 500, color: "var(--text2)", marginLeft: 1 }}>원</span></div>
+              <div style={{ fontSize: 12, color: "var(--text3)", marginTop: 2, fontVariantNumeric: "tabular-nums" }}>완납 {fmt(t.paid)}원 · 미납 {fmt(t.total - t.paid)}원</div>
             </div>
           ))}
         </div>
       )}
-
-      {/* 기록 목록 */}
-      <div style={{ ...card, padding: 0, overflow: "hidden" }}>
-        {filtered.length === 0 ? (
-          <div style={{ padding: 32, textAlign: "center", color: "var(--text3)", fontSize: 13 }}>
-            {taxes.length === 0 ? (
-              <>기록이 없습니다. [+ 세무 기록 추가]로 시작하세요.<br/>
-              <span style={{ fontSize: 11 }}>예: 세무법인 안내 메일의 부가세 납부액·기한을 그대로 옮겨 적으면 됩니다.</span></>
-            ) : (
-              <>{filterStatus === "unpaid" ? "미납 건이 없습니다 — 모두 완납되었습니다 ✓"
-               : filterStatus === "paid" ? "완납 처리된 건이 없습니다"
-               : "조건에 맞는 기록이 없습니다"}<br/>
-              <span style={{ fontSize: 11 }}>전체 {taxes.length}건 중 조건에 걸린 건이 없습니다 — 필터를 바꿔보세요.</span></>
-            )}
-          </div>
-        ) : monthGroups.map((g, gi) => {
-          // 월 헤더 + 그 달의 건들. 헤더의 id는 타임라인 막대 클릭 스크롤의 목적지.
-          const gSum = g.recs.reduce((s, r) => s + Number(r.amount || 0), 0);
-          const gUnpaid = g.recs.filter(r => !r.paidDate).reduce((s, r) => s + Number(r.amount || 0), 0);
-          const [gy, gm] = g.key.split("-");
-          const isLastGroup = gi === monthGroups.length - 1;
-          return (
-            <div key={g.key} id={`tax-mg-${g.key}`}>
-              <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "9px 16px", background: "var(--surface2)", borderTop: gi > 0 ? "1px solid var(--divider)" : "none", borderBottom: "1px solid var(--divider)" }}>
-                <span style={{ fontSize: 12, fontWeight: 700, color: "var(--text1)" }}>{gm ? `${Number(gy)}년 ${Number(gm)}월` : "날짜 미지정"}</span>
-                <span style={{ fontSize: 11, color: "var(--text3)" }}>{g.recs.length}건 · {fmt(gSum)}원</span>
-                {gUnpaid > 0 && <span style={{ marginLeft: "auto", fontSize: 11, fontWeight: 600, color: "var(--accent-strong)" }}>미납 {fmt(gUnpaid)}원</span>}
-              </div>
-              {g.recs.map((r, i) => {
-                const st = statusOf(r);
-                return (
-                  <div key={r.id} onClick={() => setEditing({ ...r })} style={{ display: "flex", alignItems: "center", gap: 12, padding: "12px 16px", cursor: "pointer", borderBottom: (isLastGroup && i === g.recs.length - 1) ? "none" : "1px solid var(--divider)", flexWrap: "wrap" }}>
-                    <div style={{ flex: 1, minWidth: 150 }}>
-                      <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text1)" }}>{r.taxType}{r.period ? ` · ${r.period}` : ""}</div>
-                      <div style={{ fontSize: 11, color: "var(--text2)", marginTop: 1 }}>{r.biz}</div>
-                    </div>
-                    <div style={{ fontSize: 12, color: "var(--text2)", minWidth: 86 }}>{r.dueDate}</div>
-                    <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text1)", minWidth: 100, textAlign: "right" }}>{fmt(r.amount)}원</div>
-                    <span style={{ fontSize: 11, fontWeight: 600, padding: "3px 9px", borderRadius: 999, color: statusColor[st], background: statusColor[st] + "1A", flexShrink: 0 }}>{st}</span>
-                    <span style={{ display: "inline-flex", gap: 6 }} onClick={e => e.stopPropagation()}>
-                      <button onClick={() => togglePaid(r.id)} title={r.paidDate ? "완납 취소" : "완납 처리"}
-                        style={{ height: 30, padding: "0 10px", fontSize: 11, fontWeight: 600, borderRadius: 8, border: "1px solid var(--divider)", background: "var(--surface2)", color: r.paidDate ? "var(--text3)" : "var(--positive-text)", cursor: "pointer", fontFamily: "inherit" }}>{r.paidDate ? "↩ 취소" : "✓ 완납"}</button>
-                      {!r.paidDate && (
-                        <button onClick={() => addToSchedule(r)} title="납부기한을 일정 캘린더에 추가"
-                          style={{ height: 30, padding: "0 10px", fontSize: 11, fontWeight: 600, borderRadius: 8, border: "1px solid var(--divider)", background: "var(--surface2)", color: "var(--accent-strong)", cursor: "pointer", fontFamily: "inherit" }}>일정 추가</button>
-                      )}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-          );
-        })}
-      </div>
+      <style>{`
+        .tx-hero { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); container-type: inline-size; }
+        .tx-hero-main { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 4px; padding: 24px 24px 20px; min-width: 0; }
+        .tx-hero-side { display: flex; flex-direction: column; gap: 8px; padding: 22px 24px; border-left: 1px solid var(--divider); min-width: 0; }
+        @media (max-width: 860px) { .tx-hero { grid-template-columns: minmax(0, 1fr); } .tx-hero-side { border-left: none; border-top: 1px solid var(--divider); } }
+        .tx-table, .tx-chart { container-type: inline-size; }
+        @container (max-width: 560px) { .tx-mv { visibility: hidden; } .tx-mu { display: none; } }
+        .tx-row { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.5fr) 104px 128px 96px 84px 184px; column-gap: 12px; align-items: center; padding: 0 20px; font-size: 13px; }
+        .tx-th { min-height: 38px; font-size: 12px; font-weight: 500; color: var(--text3); }
+        .tx-tr { min-height: 56px; padding-top: 6px; padding-bottom: 6px; border-top: 1px solid var(--divider); cursor: pointer; font-variant-numeric: tabular-nums; }
+        .tx-tr:hover { background: var(--row-bg); }
+        .tx-c-amt { text-align: right; white-space: nowrap; }
+        .tx-c-act { display: inline-flex; gap: 6px; justify-content: flex-end; }
+        .tx-c-period, .tx-c-paid { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        @container (max-width: 820px) {
+          .tx-th { display: none; }
+          .tx-row { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "name amt" "due st" "period paid" "act act"; row-gap: 4px; padding-top: 12px; padding-bottom: 12px; }
+          .tx-c-name { grid-area: name; } .tx-c-amt { grid-area: amt; } .tx-c-due { grid-area: due; flex-direction: row !important; gap: 8px; align-items: baseline; }
+          .tx-c-st { grid-area: st; justify-self: end; } .tx-c-period { grid-area: period; font-size: 12px; } .tx-c-paid { grid-area: paid; font-size: 12px; text-align: right; }
+          .tx-c-act { grid-area: act; justify-content: flex-start; margin-top: 4px; }
+        }
+      `}</style>
 
       {/* 연간 세무 캘린더 안내 */}
       <div style={card}>
-        <div style={{ fontSize: 13, fontWeight: 700, color: "var(--text1)", marginBottom: 8 }}>연간 주요 신고·납부 기한</div>
+        <div style={{ fontSize: 14, fontWeight: 600, color: "var(--text1)", marginBottom: 8 }}>연간 주요 신고·납부 기한</div>
         {TAX_CALENDAR_HINTS.map(([k, v]) => (
-          <div key={k} style={{ display: "flex", gap: 10, fontSize: 12, padding: "4px 0", borderBottom: "1px dashed var(--divider)" }}>
+          <div key={k} style={{ display: "flex", gap: 10, fontSize: 12, padding: "6px 0", borderBottom: "1px solid var(--divider)" }}>
             <span style={{ minWidth: 80, fontWeight: 600, color: "var(--text2)" }}>{k}</span>
             <span style={{ color: "var(--text3)" }}>{v}</span>
           </div>
