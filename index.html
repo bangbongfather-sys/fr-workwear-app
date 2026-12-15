@@ -3134,6 +3134,11 @@ function fabricInfo(f, materials) {
   return { m: null, name: (f.customName || "").trim() || "직접 입력 원단", price, unit: f.unit || "yard", custom: true };
 }
 
+// 요척 줄이 단가표에서 지워진(찾을 수 없는) 원단·공임을 가리키는지.
+// 그런 줄은 원가에 0원으로 조용히 빠지므로, 계산기에서 「단가표에 없는 원단/공임」 경고를 띄우는 데 쓴다.
+const fabricMissing = (f, materials) => !!f && f.matId !== "" && f.matId != null && !(materials || []).some(x => x.id == f.matId);
+const laborMissing = (e, laborItems) => !!e && e.laborId !== "" && e.laborId != null && !(laborItems || []).some(l => l.id == e.laborId);
+
 // 모든 제품의 비용을 계산하는 helper
 function computeProduct(p, materials, laborItems) {
   const spec = getActiveSpec(p) || p;
@@ -4694,8 +4699,20 @@ function PriceDB({ materials, setMaterials, laborItems, setLaborItems, stock = {
   };
   const saveMat = () => { if (!editMat) return; setMaterials(ms => ms.map(m => m.id === editMat.id ? { ...editMat, price: parseFloat(editMat.price) || 0 } : m)); setEditMat(null); showToast("저장했습니다"); };
   const saveLab = () => { if (!editLab) return; setLaborItems(ls => ls.map(l => l.id === editLab.id ? { ...editLab, price: parseFloat(editLab.price) || 0 } : l)); setEditLab(null); showToast("저장했습니다"); };
-  const delMat = (m) => { if (!confirm(`「${m.name}」을(를) 삭제할까요?\n이 원단을 쓰는 요척서에서는 원단 선택이 비워집니다.`)) return; setMaterials(ms => ms.filter(x => x.id !== m.id)); setEditMat(null); setSelMatId(null); };
-  const delLab = (l) => { if (!confirm(`「${l.name}」을(를) 삭제할까요?`)) return; setLaborItems(ls => ls.filter(x => x.id !== l.id)); setEditLab(null); setSelLabId(null); };
+  // 지우기 전에 이 원단·공임을 쓰는 제품을 센다 — 보고 있지 않은 요척서까지 모두 (지우면 그 줄은 원가에서 0원으로 빠진다)
+  const refUsers = (field, list, id) => {
+    const out = [];
+    (products || []).forEach(p => {
+      const specs = Array.isArray(p.specs) && p.specs.length ? p.specs : [p];
+      const hit = specs.filter(sp => (sp[list] || []).some(x => x[field] !== "" && x[field] != null && String(x[field]) === String(id)));
+      if (hit.length) out.push(p.name + (specs.length > 1 ? ` (${hit.map(sp => sp.name || "요척서").join(", ")})` : ""));
+    });
+    return out;
+  };
+  const delWarn = (kind, users) => users.length === 0 ? `\n이 ${kind}을 쓰는 제품은 없습니다.`
+    : `\n\n⚠ 이 ${kind}을 쓰는 제품 ${users.length}개:\n${users.slice(0, 12).map(n => "· " + n).join("\n")}${users.length > 12 ? `\n… 외 ${users.length - 12}개` : ""}\n\n지우면 이 제품들 원가에서 이 ${kind} 값이 0원으로 빠집니다.\n(계산기에서 「단가표에 없는 ${kind}」 경고로 보입니다)`;
+  const delMat = (m) => { if (!confirm(`「${m.name}」을(를) 삭제할까요?${delWarn("원단", refUsers("matId", "fabrics", m.id))}`)) return; setMaterials(ms => ms.filter(x => x.id !== m.id)); setEditMat(null); setSelMatId(null); };
+  const delLab = (l) => { if (!confirm(`「${l.name}」을(를) 삭제할까요?${delWarn("공임", refUsers("laborId", "extras", l.id))}`)) return; setLaborItems(ls => ls.filter(x => x.id !== l.id)); setEditLab(null); setSelLabId(null); };
 
   // ── 목록 드래그 정렬 (기존 기능 유지) ──
   const listDragProps = (id, dragRef, dropInfo, setDropInfo, setList) => ({
@@ -8012,6 +8029,10 @@ function SalesDetailView({ onBack, thisYear, months12, monthLabels, monthValues,
   );
 }
 
+// 판매 주문 수량 — 비었을 때만 1. 0은 0, 1.5는 1.5 그대로 (parseInt(q)||1 은 0→1, 1.5→1 로 바꿔 버렸다)
+const ordQty = (q) => { if (q == null || String(q).trim() === "") return 1; const n = parseFloat(q); return isFinite(n) ? n : 1; };
+// CSV 한 칸 — 쉼표·따옴표·줄바꿈이 있어도 칸이 밀리지 않게 큰따옴표로 감싼다 (안의 " 는 "" 로)
+const ordCsvCell = (v) => `"${String(v == null ? "" : v).replace(/"/g, '""')}"`;
 // 판매 현황 전용 상세 페이지
 function OrdersDetailView({ onBack, orders, setOrders, clients, products = [], darkMode }) {
   const [search, setSearch] = useState("");
@@ -8024,13 +8045,13 @@ function OrdersDetailView({ onBack, orders, setOrders, clients, products = [], d
   const [editingId, setEditingId] = useState(null);
   const [draft, setDraft] = useState(null);
   const [addingNew, setAddingNew] = useState(false);
-  const [newDraft, setNewDraft] = useState({ date: new Date().toISOString().slice(0,10), productName: "", qty: "1", unitPrice: "", client: "", note: "", paymentDue: "", paidDate: "" });
+  const [newDraft, setNewDraft] = useState({ date: kstTodayYmd(), productName: "", qty: "1", unitPrice: "", client: "", note: "", paymentDue: "", paidDate: "" });
 
-  const todayStr = new Date().toISOString().slice(0,10);
+  const todayStr = kstTodayYmd();
 
   const startAdd = () => {
     setAddingNew(true);
-    setNewDraft({ date: new Date().toISOString().slice(0,10), productName: "", qty: "1", unitPrice: "", client: "", note: "", paymentDue: "", paidDate: "" });
+    setNewDraft({ date: kstTodayYmd(), productName: "", qty: "1", unitPrice: "", client: "", note: "", paymentDue: "", paidDate: "" });
   };
   const cancelAdd = () => { setAddingNew(false); };
   const saveAdd = () => {
@@ -8039,7 +8060,7 @@ function OrdersDetailView({ onBack, orders, setOrders, clients, products = [], d
       id: uid(),
       date: newDraft.date || todayStr,
       productName: newDraft.productName.trim(),
-      qty: parseInt(newDraft.qty) || 1,
+      qty: ordQty(newDraft.qty),
       unitPrice: parseFloat(newDraft.unitPrice) || 0,
       client: (newDraft.client || "").trim(),
       paymentDue: newDraft.paymentDue || "",
@@ -8051,7 +8072,7 @@ function OrdersDetailView({ onBack, orders, setOrders, clients, products = [], d
   };
 
   const filtered = orders.filter(o => {
-    const total = parseFloat(o.unitPrice||0)*parseInt(o.qty||1);
+    const total = parseFloat(o.unitPrice||0)*ordQty(o.qty);
     const isPaid = !!o.paidDate;
     const isOverdue = !isPaid && o.paymentDue && o.paymentDue < todayStr;
     if (filterStatus === "paid" && !isPaid) return false;
@@ -8064,15 +8085,15 @@ function OrdersDetailView({ onBack, orders, setOrders, clients, products = [], d
     return true;
   }).sort((a,b)=>(b.date||"").localeCompare(a.date||""));
 
-  const totalRev = filtered.reduce((s,o)=>s+parseFloat(o.unitPrice||0)*parseInt(o.qty||1),0);
-  const unpaidAmt = filtered.filter(o=>!o.paidDate).reduce((s,o)=>s+parseFloat(o.unitPrice||0)*parseInt(o.qty||1),0);
-  const overdueAmt = filtered.filter(o=>!o.paidDate && o.paymentDue && o.paymentDue < todayStr).reduce((s,o)=>s+parseFloat(o.unitPrice||0)*parseInt(o.qty||1),0);
+  const totalRev = filtered.reduce((s,o)=>s+parseFloat(o.unitPrice||0)*ordQty(o.qty),0);
+  const unpaidAmt = filtered.filter(o=>!o.paidDate).reduce((s,o)=>s+parseFloat(o.unitPrice||0)*ordQty(o.qty),0);
+  const overdueAmt = filtered.filter(o=>!o.paidDate && o.paymentDue && o.paymentDue < todayStr).reduce((s,o)=>s+parseFloat(o.unitPrice||0)*ordQty(o.qty),0);
   const uniqueClients = Array.from(new Set(orders.map(o=>o.client).filter(Boolean)));
 
   const togglePaid = (id) => {
     const o = orders.find(x=>x.id===id);
     if (!o) return;
-    const today = new Date().toISOString().slice(0,10);
+    const today = kstTodayYmd();
     setOrders(prev => prev.map(x => x.id===id ? {...x, paidDate: o.paidDate?"":today} : x));
   };
 
@@ -8080,24 +8101,24 @@ function OrdersDetailView({ onBack, orders, setOrders, clients, products = [], d
   const cancelEdit = () => { setEditingId(null); setDraft(null); };
   const saveEdit = () => {
     if (!draft || !draft.productName || !draft.unitPrice) return;
-    setOrders(prev => prev.map(x => x.id === editingId ? {...draft} : x));
+    setOrders(prev => prev.map(x => x.id === editingId ? {...draft, qty: ordQty(draft.qty)} : x));
     cancelEdit();
   };
 
   const exportCSV = () => {
     const header = ["날짜","제품명","수량","단가","합계","거래처","결제예정일","결제완료일","결제상태","비고"];
     const rows = filtered.map(o => {
-      const total = parseFloat(o.unitPrice||0)*parseInt(o.qty||1);
+      const total = parseFloat(o.unitPrice||0)*ordQty(o.qty);
       const isPaid = !!o.paidDate;
       const isOverdue = !isPaid && o.paymentDue && o.paymentDue < todayStr;
       const status = isPaid ? "완납" : isOverdue ? "연체" : o.paymentDue ? "미수" : "—";
-      return [o.date||"", o.productName||"", o.qty||"", o.unitPrice||"", total, o.client||"", o.paymentDue||"", o.paidDate||"", status, (o.note||"").replace(/,/g," ")];
+      return [o.date||"", o.productName||"", ordQty(o.qty), o.unitPrice||"", total, o.client||"", o.paymentDue||"", o.paidDate||"", status, o.note||""];
     });
-    const csv = "﻿" + [header, ...rows].map(r => r.join(",")).join("\n");
+    const csv = "﻿" + [header, ...rows].map(r => r.map(ordCsvCell).join(",")).join("\n");
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = `판매현황_${new Date().toISOString().slice(0,10)}.csv`;
+    a.download = `판매현황_${kstTodayYmd()}.csv`;
     a.click();
   };
 
@@ -8202,13 +8223,13 @@ function OrdersDetailView({ onBack, orders, setOrders, clients, products = [], d
               <tbody>
                 {filtered.map(o => {
                   const isEditing = editingId === o.id;
-                  const total = parseFloat(o.unitPrice||0)*parseInt(o.qty||1);
+                  const total = parseFloat(o.unitPrice||0)*ordQty(o.qty);
                   const isPaid = !!o.paidDate;
                   const isOverdue = !isPaid && o.paymentDue && o.paymentDue < todayStr;
                   const isPending = !isPaid && o.paymentDue && o.paymentDue >= todayStr;
                   const rowBg = isOverdue ? (darkMode?"rgba(240,68,82,0.06)":"rgba(240,68,82,0.04)") : "transparent";
                   if (isEditing && draft) {
-                    const editTotal = parseFloat(draft.unitPrice||0)*parseInt(draft.qty||1);
+                    const editTotal = parseFloat(draft.unitPrice||0)*ordQty(draft.qty);
                     return (
                       <tr key={o.id} style={{background:"var(--surface2)"}}>
                         <td><input type="date" value={draft.date||""} onChange={e=>setDraft(d=>({...d,date:e.target.value}))} style={{height:32,fontSize:12,padding:"0 6px"}}/></td>
@@ -8218,7 +8239,7 @@ function OrdersDetailView({ onBack, orders, setOrders, clients, products = [], d
                         <td style={{textAlign:"right",fontWeight:700,fontSize:13}}>{Math.round(editTotal).toLocaleString()}원</td>
                         <td>
                           {clients.length > 0 ? (
-                            <select value={draft.clientId||""} onChange={e=>{ const id=e.target.value; const c=clients.find(x=>x.id===id); setDraft(d=>({...d, clientId:id, client: c?c.name:d.client})); }} style={{height:32,fontSize:12,padding:"0 6px"}}>
+                            <select value={draft.clientId||""} onChange={e=>{ const id=e.target.value; const c=clients.find(x=>String(x.id)===String(id)); setDraft(d=>({...d, clientId:id, client: c?c.name:d.client})); }} style={{height:32,fontSize:12,padding:"0 6px"}}>
                               <option value="">선택</option>
                               {clients.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}
                             </select>
@@ -8245,7 +8266,7 @@ function OrdersDetailView({ onBack, orders, setOrders, clients, products = [], d
                     <tr key={o.id} style={{background:rowBg}}>
                       <td style={{whiteSpace:"nowrap",fontSize:13}}>{o.date}</td>
                       <td style={{fontWeight:600}}>{o.productName}</td>
-                      <td style={{textAlign:"right"}}>{parseInt(o.qty||1).toLocaleString()}</td>
+                      <td style={{textAlign:"right"}}>{ordQty(o.qty).toLocaleString()}</td>
                       <td style={{textAlign:"right"}}>{parseFloat(o.unitPrice||0).toLocaleString()}원</td>
                       <td style={{textAlign:"right",fontWeight:700}}>{Math.round(total).toLocaleString()}원</td>
                       <td style={{fontSize:13}}>{o.client}</td>
@@ -8353,7 +8374,7 @@ function useFxRate() {
 }
 
 function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, setProducts, materials, setMaterials, laborItems, setLaborItems, orders, setOrders, monthlySales, setMonthlySales, darkMode, setTab, setActiveProdId, clients = [], ledgers = {}, clientAR = {}, accounts = [], fabricIntakes = [], scheduledExpenses = [], stock = null }) {
-  const [newOrder, setNewOrder] = useState({ date: new Date().toISOString().slice(0,10), productName: "", qty: "1", unitPrice: "", client: "", clientId: "", note: "", paymentDue: "", paidDate: "" });
+  const [newOrder, setNewOrder] = useState({ date: kstTodayYmd(), productName: "", qty: "1", unitPrice: "", client: "", clientId: "", note: "", paymentDue: "", paidDate: "" });
   const [selectedOrderIds, setSelectedOrderIds] = useState(new Set());
   const [showOrderForm, setShowOrderForm] = useState(false);
   const [editingOrderId, setEditingOrderId] = useState(null);
@@ -8544,7 +8565,7 @@ function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, 
 
   // 월별 매출: 직접 입력 우선 → 장부 합계 → 주문 기록 합산
   const monthlyRevOrders = {};
-  orders.forEach(o => { const m=(o.date||"").slice(0,7); monthlyRevOrders[m]=(monthlyRevOrders[m]||0)+parseFloat(o.unitPrice||0)*parseInt(o.qty||1); });
+  orders.forEach(o => { const m=(o.date||"").slice(0,7); monthlyRevOrders[m]=(monthlyRevOrders[m]||0)+parseFloat(o.unitPrice||0)*ordQty(o.qty); });
   // 장부(ledgers) 월별 청구합계 집계
   const monthlyRevLedger = {};
   Object.entries(ledgers || {}).forEach(([ym, m]) => {
@@ -8587,7 +8608,7 @@ function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, 
   const hasAnyData = monthValues.some(v => v > 0);
   const totalYearRevenue = monthValues.reduce((s,v)=>s+v,0);
 
-  const totalOrderRevenue = orders.reduce((s,o) => s + parseFloat(o.unitPrice||0)*parseInt(o.qty||1), 0);
+  const totalOrderRevenue = orders.reduce((s,o) => s + parseFloat(o.unitPrice||0)*ordQty(o.qty), 0);
   const computed = products.map(p => computeProduct(p, materials, laborItems)).filter(c => c.base > 0);
   const avgMarginSell = computed.length > 0 ? computed.reduce((s,c) => s + (c.finalPrice-c.beforeMargin)/c.finalPrice*100, 0)/computed.length : 0;
   // 등급 판매 비중을 반영한 마진율 — 실제 매출이 A·B·C·D 급에 나뉘어 팔리므로 제품마다 가중 평균 단가로 마진을 낸다
@@ -8601,7 +8622,7 @@ function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, 
   }).filter(v => v != null);
   const avgMarginMix = mixMargins.length ? mixMargins.reduce((a, v) => a + v, 0) / mixMargins.length : 0;
   const productSales = {};
-  orders.forEach(o => { if (!o.productName) return; productSales[o.productName] = (productSales[o.productName]||0) + parseFloat(o.unitPrice||0)*parseInt(o.qty||1); });
+  orders.forEach(o => { if (!o.productName) return; productSales[o.productName] = (productSales[o.productName]||0) + parseFloat(o.unitPrice||0)*ordQty(o.qty); });
   const topProduct = Object.entries(productSales).sort((a,b)=>b[1]-a[1])[0];
 
   const prodLabels = Object.keys(productSales);
@@ -8669,18 +8690,18 @@ function DashboardTab({ finance = {}, setFinance, yearlyRevenue = [], products, 
 
   const addOrder = () => {
     if (!newOrder.productName || !newOrder.unitPrice) return;
-    let finalOrder = { ...newOrder };
+    let finalOrder = { ...newOrder, qty: ordQty(newOrder.qty) };
     if (newOrder.clientId) {
-      const c = clients.find(x => x.id === newOrder.clientId);
+      const c = clients.find(x => String(x.id) === String(newOrder.clientId));
       if (c) finalOrder.client = c.name;
     }
     setOrders(prev => [...prev, { id:uid(), ...finalOrder }]);
-    setNewOrder({ date:new Date().toISOString().slice(0,10), productName:"", qty:"1", unitPrice:"", client:"", clientId:"", note:"", paymentDue:"", paidDate:"" });
+    setNewOrder({ date:kstTodayYmd(), productName:"", qty:"1", unitPrice:"", client:"", clientId:"", note:"", paymentDue:"", paidDate:"" });
     setShowOrderForm(false);
   };
   // 미수금 계산
-  const todayStr = new Date().toISOString().slice(0,10);
-  const totalOverdueAmt = orders.filter(o => !o.paidDate && o.paymentDue && o.paymentDue < todayStr).reduce((s,o) => s + parseFloat(o.unitPrice||0)*parseInt(o.qty||1), 0);
+  const todayStr = kstTodayYmd();
+  const totalOverdueAmt = orders.filter(o => !o.paidDate && o.paymentDue && o.paymentDue < todayStr).reduce((s,o) => s + parseFloat(o.unitPrice||0)*ordQty(o.qty), 0);
   const overdueCount = orders.filter(o => !o.paidDate && o.paymentDue && o.paymentDue < todayStr).length;
   const paidCount = orders.filter(o => !!o.paidDate).length;
   // 총 미수금: 장부탭 - 거래처별 미수금의 "미수금 합계"와 동일한 계산식
@@ -16772,7 +16793,7 @@ function TreasuryTab({ accounts, setAccounts, investments, setInvestments, cashF
   const [invClose, setInvClose] = useState(null);    // { id, accountId, amount, date, addBalance } — 만기·매도 돈을 통장으로
   const [showClosedInv, setShowClosedInv] = useViewState("treasury.closedInv", false);
   const [showCfForm, setShowCfForm] = useState(false);
-  const [cfDraft, setCfDraft] = useState({ accountId:"", client:"", type:"입금", amount:"", category:"", date: new Date().toISOString().slice(0,10), memo:"" });
+  const [cfDraft, setCfDraft] = useState({ accountId:"", client:"", type:"입금", amount:"", category:"", date: kstTodayYmd(), memo:"" });
   const [cfClientFilter, setCfClientFilter] = useViewState("treasury.cfClient", ""); // 거래처별 합산 보기 — 선택된 거래처
   // ── 통장 관리 화면 상태 ──
   // 고른 통장·기간은 다음에 들어와도 그대로 (탭을 오가며 보는 화면이라)
@@ -16977,7 +16998,7 @@ function TreasuryTab({ accounts, setAccounts, investments, setInvestments, cashF
   };
   const startEditAcct = (a) => { setEditAcctId(a.id); setEditAcctDraft({...a, balance: String(a.balance)}); };
   const saveEditAcct = () => {
-    setAccounts(prev => prev.map(a => a.id === editAcctId ? { ...editAcctDraft, balance: parseFloat(editAcctDraft.balance)||0 } : a));
+    setAccounts(prev => prev.map(a => sameAcc(a.id, editAcctId) ? { ...editAcctDraft, balance: parseFloat(editAcctDraft.balance)||0 } : a));
     setEditAcctId(null); setEditAcctDraft(null);
   };
   const deleteAcct = (id) => { if (window.confirm("이 계좌를 삭제할까요?")) setAccounts(prev => prev.filter(a => a.id !== id)); };
@@ -17023,7 +17044,7 @@ function TreasuryTab({ accounts, setAccounts, investments, setInvestments, cashF
         id: inv.id,
         dest: lastDest === "inv" && others.length ? "inv" : (accounts.length ? "account" : (others.length ? "inv" : "account")),
         toInvId: others.some(i => i.id === lastInv) ? lastInv : (others[0] ? others[0].id : null),
-        accountId: accounts.some(a => a.id === lastAcct) ? lastAcct : (accounts[0] ? accounts[0].id : ""),
+        accountId: (accOf(lastAcct) || accounts[0] || { id: "" }).id,
         amount: String(gross > 0 ? pr + net : Math.round(cur)),
         date: inv.maturityDate && inv.maturityDate <= today ? inv.maturityDate : today,
         addBalance: true,
@@ -17054,13 +17075,14 @@ function TreasuryTab({ accounts, setAccounts, investments, setInvestments, cashF
       showToast(`${inv.name} ${fmt(amt)}원 → ${target.name} (원금·평가액에 더함)`, "success");
       return;
     }
-    const acct = accounts.find(a => a.id === invClose.accountId);
+    // 선택 상자는 통장 id 를 문자열로 돌려준다 → sameAcc 로 비교 (=== 이면 숫자 id 통장을 못 찾아 저장이 안 됐다)
+    const acct = accOf(invClose.accountId);
     if (!acct) { showToast("받을 통장을 골라 주세요"); return; }
     const date = invClose.date || plistToday();
     const matured = inv.maturityDate && inv.maturityDate <= date;
     const cfId = uid();
     setCashFlows(prev => [...prev, { id: cfId, accountId: acct.id, client: inv.name, type: "입금", amount: amt, category: "투자 회수", date, memo: `${inv.type} ${matured ? "만기" : "회수"}` }]);
-    if (invClose.addBalance) setAccounts(prev => prev.map(a => a.id === acct.id ? { ...a, balance: (parseFloat(a.balance)||0) + amt } : a));
+    if (invClose.addBalance) setAccounts(prev => prev.map(a => sameAcc(a.id, acct.id) ? { ...a, balance: (parseFloat(a.balance)||0) + amt } : a));
     setInvestments(prev => prev.map(i => i.id === inv.id ? {
       ...invWithValue(i, amt, date),
       closedAt: date, closedAmount: amt, closedAccountId: acct.id, closedAccountName: acct.name, closedCfId: cfId, closedBalanceAdded: !!invClose.addBalance,
@@ -17088,7 +17110,7 @@ function TreasuryTab({ accounts, setAccounts, investments, setInvestments, cashF
     }
     if (!window.confirm(`「${inv.name}」을(를) 다시 투자 중으로 되돌릴까요?\n\n${inv.closedAccountName || "통장"} 입금 기록${inv.closedBalanceAdded ? "과 잔액에 더했던 " + fmt(inv.closedAmount) + "원" : ""}도 함께 되돌립니다.`)) return;
     if (inv.closedCfId) setCashFlows(prev => prev.filter(c => c.id !== inv.closedCfId));
-    if (inv.closedBalanceAdded && inv.closedAccountId) setAccounts(prev => prev.map(a => a.id === inv.closedAccountId ? { ...a, balance: (parseFloat(a.balance)||0) - (parseFloat(inv.closedAmount)||0) } : a));
+    if (inv.closedBalanceAdded && inv.closedAccountId) setAccounts(prev => prev.map(a => sameAcc(a.id, inv.closedAccountId) ? { ...a, balance: (parseFloat(a.balance)||0) - (parseFloat(inv.closedAmount)||0) } : a));
     setInvestments(prev => prev.map(i => {
       if (i.id !== inv.id) return i;
       const { closedAt, closedAmount, closedAccountId, closedAccountName, closedCfId, closedBalanceAdded, closedPrev, ...rest } = i;
@@ -17105,7 +17127,7 @@ function TreasuryTab({ accounts, setAccounts, investments, setInvestments, cashF
     if (cfDraft.accountId) {
       setAccounts(prev => prev.map(a => sameAcc(a.id, cfDraft.accountId) ? { ...a, balance: (parseFloat(a.balance)||0) + (cfDraft.type === "입금" ? amt : -amt) } : a));
     }
-    setCfDraft({ accountId:"", client:"", type:"입금", amount:"", category:"", date: new Date().toISOString().slice(0,10), memo:"" });
+    setCfDraft({ accountId:"", client:"", type:"입금", amount:"", category:"", date: kstTodayYmd(), memo:"" });
     setShowCfForm(false);
   };
   const deleteCf = (id) => {
@@ -17194,7 +17216,7 @@ function TreasuryTab({ accounts, setAccounts, investments, setInvestments, cashF
       {/* 2) 통장 관리 */}
       {subTab === "accounts" && (() => {
         // ── 통장 관리: 통장 카드 + 날짜별 거래 피드 (디자인 제안 2) ──
-        const focusAcc = acctFocus !== "all" ? accounts.find(a => a.id === acctFocus) : null;
+        const focusAcc = acctFocus !== "all" ? accOf(acctFocus) : null;
         const focusId = focusAcc ? focusAcc.id : "all";
         const now = new Date();
         const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
@@ -17352,7 +17374,7 @@ function TreasuryTab({ accounts, setAccounts, investments, setInvestments, cashF
               }
               const bg = hexOk(a.color);
               const fg = tmTextOn(bg);
-              const on = focusId === a.id;
+              const on = sameAcc(focusId, a.id);
               const net = monthNet([a.id]);
               const lt = lastTx(a.id);
               const idle = tracksAccounts && (!lt || lt < since90);
@@ -26183,6 +26205,10 @@ function App() {
   const [quoteQty, setQuoteQty] = useState(() => load("frw_quote_qty", {}));
   useEffect(() => { save("frw_quote_qty", quoteQty); }, [quoteQty]);
   const qtyOf = (id) => { const n = parseFloat(quoteQty[id]); return (!isNaN(n) && n > 0) ? n : 1; };
+  // 견적 단가는 원 단위로 먼저 반올림하고, 금액·합계는 그 반올림한 단가로 계산한다
+  // (반올림 전 단가로 곱하면 「단가 × 수량」과 금액·합계가 1원씩 어긋났다 — 화면 표·견적서 문서·저장 기록이 같은 값이 되게)
+  const quoteUnit = (c) => Math.round(c.finalPrice || 0);
+  const quoteAmt = (c, q) => Math.round(quoteUnit(c) * q);
   const setQty = (id, v) => setQuoteQty(m => ({ ...m, [id]: v }));
 
   const [historyView, setHistoryView] = useState(() => load("frw_quote_history_view", "list")); // board | list
@@ -27344,19 +27370,20 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
     if (d.leaves !== undefined && Array.isArray(d.leaves)) setLeaves(d.leaves.filter(Boolean));
     if (d.hrSettings !== undefined && d.hrSettings && typeof d.hrSettings === "object" && !Array.isArray(d.hrSettings)) setHrSettings(d.hrSettings);
     if (d.finance !== undefined && d.finance && typeof d.finance === "object" && !Array.isArray(d.finance)) setFinance(d.finance);
-    if (d.taxes !== undefined) setTaxes(d.taxes);
+    // 아래 배열 묶음은 배열일 때만 받는다 — 서버에 null 같은 값이 와 있으면 무시하고 이 기기 값을 지킨다 (화면이 .map 에서 깨지던 문제)
+    if (Array.isArray(d.taxes)) setTaxes(d.taxes);
     if (d.meetings !== undefined && Array.isArray(d.meetings)) setMeetings(d.meetings);
-    if (d.recurringSchedules !== undefined) setRecurringSchedules(d.recurringSchedules);
+    if (Array.isArray(d.recurringSchedules)) setRecurringSchedules(d.recurringSchedules);
     if (d.ledgers !== undefined) setLedgers(d.ledgers);
     if (d.clientAR !== undefined) { setClientAR(d.clientAR); mergeBase.current.clientAR = JSON.parse(JSON.stringify(d.clientAR || {})); }
-    if (d.accounts !== undefined) setAccounts(d.accounts);
-    if (d.investments !== undefined) setInvestments(d.investments);
-    if (d.cashFlows !== undefined) setCashFlows(d.cashFlows);
-    if (d.scheduledExpenses !== undefined) setScheduledExpenses(d.scheduledExpenses);
-    if (d.purchaseSubTabs !== undefined) setPurchaseSubTabs(d.purchaseSubTabs);
-    if (d.suppliers !== undefined) setSuppliers(d.suppliers);
-    if (d.purchaseOrders !== undefined) { setPurchaseOrders(d.purchaseOrders); save("frw_purchase_orders", d.purchaseOrders); }
-    if (d.fabricIntakes !== undefined) setFabricIntakes(d.fabricIntakes);
+    if (Array.isArray(d.accounts)) setAccounts(d.accounts);
+    if (Array.isArray(d.investments)) setInvestments(d.investments);
+    if (Array.isArray(d.cashFlows)) setCashFlows(d.cashFlows);
+    if (Array.isArray(d.scheduledExpenses)) setScheduledExpenses(d.scheduledExpenses);
+    if (Array.isArray(d.purchaseSubTabs)) setPurchaseSubTabs(d.purchaseSubTabs);
+    if (Array.isArray(d.suppliers)) setSuppliers(d.suppliers);
+    if (Array.isArray(d.purchaseOrders)) { setPurchaseOrders(d.purchaseOrders); save("frw_purchase_orders", d.purchaseOrders); }
+    if (Array.isArray(d.fabricIntakes)) setFabricIntakes(d.fabricIntakes);
     if (d.payables !== undefined && d.payables && typeof d.payables === "object") setPayables(d.payables);
     if (d.bankDeposits !== undefined && d.bankDeposits && typeof d.bankDeposits === "object") {
       const bd = { ...d.bankDeposits, items: d.bankDeposits.items || [], nameMap: d.bankDeposits.nameMap || {} };
@@ -28263,17 +28290,18 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
     // 제품 단가 표 (제품명 / 수량 / 단가 / 시장 소비자가)
     const hasMarketPrice = items.some(({ p }) => parseFloat(getMarketPrice(p)) > 0);
     const showMarketPrice = includeMarketPrice && hasMarketPrice;
-    const amtCol = (c, q) => anyQty ? ` ${Math.round(c.finalPrice * q).toLocaleString()}원 |` : "";
+    const amtCol = (c, q) => anyQty ? ` ${quoteAmt(c, q).toLocaleString()}원 |` : "";
+    const quoteSum = items.reduce((s, x) => s + quoteAmt(x.c, qtyOf(x.p.id)), 0); // 표의 금액 열을 더한 값과 같다
     const priceTable = showMarketPrice
       ? items.map(({ p, c }) => {
           const q = qtyOf(p.id);
           const mp = parseFloat(getMarketPrice(p));
           const mpStr = (!isNaN(mp) && mp > 0) ? `${Math.round(mp).toLocaleString()}원` : `—`;
-          return `| ${p.name} | ${q.toLocaleString()} | ${Math.round(c.finalPrice).toLocaleString()}원 |${amtCol(c, q)} ${mpStr} |`;
+          return `| ${p.name} | ${q.toLocaleString()} | ${quoteUnit(c).toLocaleString()}원 |${amtCol(c, q)} ${mpStr} |`;
         }).join("\n")
       : items.map(({ p, c }) => {
           const q = qtyOf(p.id);
-          return `| ${p.name} | ${q.toLocaleString()} | ${Math.round(c.finalPrice).toLocaleString()}원 |${amtCol(c, q)}`;
+          return `| ${p.name} | ${q.toLocaleString()} | ${quoteUnit(c).toLocaleString()}원 |${amtCol(c, q)}`;
         }).join("\n");
 
     const amtHead = anyQty ? " 금액 |" : "";
@@ -28306,7 +28334,7 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
 ${tableHeader}
 ${priceTable}
 
-**합계** ${Math.round(totalSum).toLocaleString()}원 *(부가세 별도)*${gallerySection}
+**합계** ${quoteSum.toLocaleString()}원 *(부가세 별도)*${gallerySection}
 
 ---
 
@@ -28333,7 +28361,7 @@ ${priceTable}
       setQuote(generateTemplate()); setQuoteStamp(stampFromItems(items)); setQuoteTitle(""); setTab("quote"); setQuoteSubTab("current"); setGenerating(false); return;
     }
     const today = new Date().toLocaleDateString("ko-KR", { year: "numeric", month: "long", day: "numeric" });
-    const totalSum = items.reduce((s, x) => s + x.c.finalPrice, 0);
+    const totalSum = items.reduce((s, x) => s + quoteUnit(x.c), 0); // 아래 줄마다 적는 반올림 단가의 합
 
     // 거래처용: 제품명·단가만 전달 (등급/원가 디테일은 절대 포함 금지)
     const hasMarketPriceAI = items.some(({ p }) => parseFloat(getMarketPrice(p)) > 0);
@@ -28341,7 +28369,7 @@ ${priceTable}
     const productList = items.map(({ p, c }) => {
       const mp = parseFloat(getMarketPrice(p));
       const mpStr = (!isNaN(mp) && mp > 0) ? ` / 시장가 ${Math.round(mp).toLocaleString()}원` : "";
-      return `- ${p.name}: ${Math.round(c.finalPrice).toLocaleString()}원${showMarketPriceAI ? mpStr : ""}`;
+      return `- ${p.name}: ${quoteUnit(c).toLocaleString()}원${showMarketPriceAI ? mpStr : ""}`;
     }).join("\n");
 
     const prompt = `당신은 방염복(FR 워크웨어) 전문 업체의 견적 담당자입니다.
@@ -30445,6 +30473,12 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
                         {cost > 0 && <span style={{ fontSize: 13, fontWeight: 700, color: NAVY, minWidth: 90, textAlign: "right", whiteSpace: "nowrap" }}>{cost.toLocaleString()}원</span>}
                         <button onClick={() => removeFabric(f.id)} style={{ background: "none", border: "none", color: "#CDD2D7", cursor: "pointer", fontSize: 18, padding: "0 2px", lineHeight: 1 }}>×</button>
                       </div>
+                      {fabricMissing(f, materials) && (
+                        <div role="alert" data-testid="fabric-missing" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", margin: "-4px 0 8px", padding: "7px 12px", borderRadius: 10, background: "var(--negative-tonal, rgba(240,68,82,0.08))", color: "var(--negative-text)", fontSize: 12, fontWeight: 600 }}>
+                          <span style={{ flex: 1, minWidth: 0 }}>⚠ 단가표에 없는 원단 (지워졌거나 찾을 수 없음) — {fInfo ? "이 줄에 적은 단가로 계산 중입니다" : "원가에 0원으로 들어갑니다"}. 원단을 다시 고르거나 직접 입력해 주세요.</span>
+                          <button type="button" onClick={() => updFabric(f.id, "matId", "")} style={{ height: 28, padding: "0 10px", borderRadius: 8, border: "1px solid currentColor", background: "transparent", color: "inherit", fontSize: 11.5, fontWeight: 700, cursor: "pointer", fontFamily: "inherit" }}>직접 입력으로 바꾸기</button>
+                        </div>
+                      )}
                       {isDropBot && <InsertLine />}
                     </div>
                   );
@@ -30459,7 +30493,9 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
                 </div>
                 {activeProd.extras.map((e, idx) => {
                   const selLabor = e.laborId !== "" && e.laborId != null ? laborItems.find(l => l.id == e.laborId) : null;
-                  const unitPrice = selLabor ? selLabor.price : parseFloat(e.price || 0);
+                  const labMissing = laborMissing(e, laborItems);
+                  // 단가표에서 지워진 공임은 원가 계산(computeProduct)에서 0원 — 줄 금액도 같게 보여 준다
+                  const unitPrice = selLabor ? selLabor.price : labMissing ? 0 : parseFloat(e.price || 0);
                   const qty = parseFloat(e.qty || 1);
                   const total = unitPrice * qty;
                   const labIdx = e.laborId !== "" && e.laborId != null ? laborItems.findIndex(l => l.id == e.laborId) : -1;
@@ -30469,7 +30505,8 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
                     {groupedOptions(laborItems, l => `${l.name} (${l.price.toLocaleString()}원)`)}
                   </>;
                   return (
-                    <div key={e.id} className="fabric-row">
+                    <React.Fragment key={e.id}>
+                    <div className="fabric-row">
                       <span style={{ fontSize: 11, color: T.empty, fontWeight: 700, minWidth: 38, whiteSpace: "nowrap" }}>항목{idx + 1}</span>
                       {e.laborId
                         ? <>
@@ -30497,6 +30534,13 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
                       }
                       <button onClick={() => removeExtra(e.id)} style={{ background: "none", border: "none", color: "#CDD2D7", cursor: "pointer", fontSize: 18, padding: "0 2px", lineHeight: 1 }}>×</button>
                     </div>
+                    {labMissing && (
+                      <div role="alert" data-testid="labor-missing" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", margin: "-4px 0 8px", padding: "7px 12px", borderRadius: 10, background: "var(--negative-tonal, rgba(240,68,82,0.08))", color: "var(--negative-text)", fontSize: 12, fontWeight: 600 }}>
+                        <span style={{ flex: 1, minWidth: 0 }}>⚠ 단가표에 없는 공임 (지워졌거나 찾을 수 없음){e.customName ? ` 「${e.customName}」` : ""} — 원가에 0원으로 들어갑니다. 공임을 다시 고르거나 직접 입력해 주세요.</span>
+                        <button type="button" title={parseFloat(e.price) > 0 ? `지우기 전 단가 ${parseFloat(e.price).toLocaleString()}원을 직접 입력 값으로 되살립니다` : "직접 입력 칸으로 바꿉니다"} onClick={() => updExtra(e.id, "laborId", "")} style={{ height: 28, padding: "0 10px", borderRadius: 8, border: "1px solid currentColor", background: "transparent", color: "inherit", fontSize: 11.5, fontWeight: 700, cursor: "pointer", fontFamily: "inherit" }}>직접 입력으로 바꾸기</button>
+                      </div>
+                    )}
+                    </React.Fragment>
                   );
                 })}
               </div>
@@ -31019,7 +31063,7 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
                 const included = products.filter(p => p.include !== false)
                   .map(p => ({ p, c: computeProduct(p, materials, laborItems) }))
                   .filter(x => x.c.base > 0);
-                const sum = included.reduce((s, { p, c }) => s + c.finalPrice * qtyOf(p.id), 0);
+                const sum = included.reduce((s, { p, c }) => s + quoteAmt(c, qtyOf(p.id)), 0);
                 const cost = included.reduce((s, { p, c }) => s + c.beforeMargin * qtyOf(p.id), 0);
                 return (
                   <div className="card" style={{ marginBottom: 14, padding: 16 }}>
@@ -31332,7 +31376,7 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
                     return sum + ((c.finalPrice - c.beforeMargin) / c.finalPrice * 100);
                   }, 0) / withData.length : 0;
                   // 수량이 생겼으므로 총액도 수량을 곱한 실제 금액이어야 한다
-                  const totalRev = hasData ? withData.reduce((s, { p, c }) => s + c.finalPrice * qtyOf(p.id), 0) : 0;
+                  const totalRev = hasData ? withData.reduce((s, { p, c }) => s + quoteAmt(c, qtyOf(p.id)), 0) : 0;
                   const totalCost = hasData ? withData.reduce((s, { p, c }) => s + c.beforeMargin * qtyOf(p.id), 0) : 0;
                   const mColor = !hasData ? "var(--text3)" : avgM >= 35 ? "var(--positive-text)" : avgM >= 25 ? "var(--warning-text)" : "var(--negative-text)";
                   const mColorSell = !hasData ? "var(--text3)" : avgMSell >= 26 ? "var(--positive-text)" : avgMSell >= 20 ? "var(--warning-text)" : "var(--negative-text)";
@@ -31582,7 +31626,7 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
               {(() => {
                 const items = getQuotedProducts();
                 if (items.length === 0) return null;
-                const total = items.reduce((s, { p, c }) => s + c.finalPrice * qtyOf(p.id), 0);
+                const total = items.reduce((s, { p, c }) => s + quoteAmt(c, qtyOf(p.id)), 0);
                 return (
                   <div className="card" style={{ flex: 1, display: "flex", flexDirection: "column", minHeight: 0 }}>
                     <div className="section-header" style={{ marginBottom: 10 }}>
@@ -31596,10 +31640,10 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
                           <div key={p.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 0", borderBottom: "1px solid var(--divider)", flexShrink: 0 }}>
                             <div title={p.name} style={{ flex: 1, minWidth: 0, fontSize: 12.5, fontWeight: 600, color: "var(--text1)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{p.name}</div>
                             <div style={{ fontSize: 11.5, color: "var(--text3)", flexShrink: 0, fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>
-                              {Math.round(c.finalPrice).toLocaleString()} × {q.toLocaleString()}
+                              {quoteUnit(c).toLocaleString()} × {q.toLocaleString()}
                             </div>
                             <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text1)", width: 86, textAlign: "right", flexShrink: 0, fontVariantNumeric: "tabular-nums" }}>
-                              {Math.round(c.finalPrice * q).toLocaleString()}원
+                              {quoteAmt(c, q).toLocaleString()}원
                             </div>
                           </div>
                         );
@@ -34286,7 +34330,7 @@ function BidsTab({ bids, setBids, darkMode }) {
   const [filterStatus, setFilterStatus] = useViewState("bids.status", "");
   const [viewMode, setViewMode] = useState(() => load("frw_bids_viewmode", "list")); // list | calendar — 탭 이탈 후 복귀 시 유지
   useEffect(() => { save("frw_bids_viewmode", viewMode); }, [viewMode]);
-  const [calMonth, setCalMonth] = useViewState("bids.calMonth", new Date().toISOString().slice(0,7));
+  const [calMonth, setCalMonth] = useViewState("bids.calMonth", kstTodayYmd().slice(0,7));
 
   const reset = () => { setDraft({ title:"", agency:"", openDate:"", closeDate:"", awardDate:"", amount:"", status:"예정", url:"", note:"" }); setEditingId(null); setShowForm(false); };
   const saveBid = () => {
@@ -34301,13 +34345,13 @@ function BidsTab({ bids, setBids, darkMode }) {
   const editBid = (b) => { setDraft({ title:b.title||"", agency:b.agency||"", openDate:b.openDate||"", closeDate:b.closeDate||"", awardDate:b.awardDate||"", amount:b.amount||"", status:b.status||"예정", url:b.url||"", note:b.note||"" }); setEditingId(b.id); setShowForm(true); };
   const deleteBid = (id) => { if (confirm("이 입찰 정보를 삭제할까요?")) setBids(prev => prev.filter(b => b.id !== id)); };
 
-  const today = new Date().toISOString().slice(0,10);
+  const today = kstTodayYmd();
   const filtered = bids.filter(b => !filterStatus || b.status === filterStatus);
   const sortedBids = [...filtered].sort((a,b) => (a.closeDate||"9999").localeCompare(b.closeDate||"9999"));
 
   // KPI
   const upcoming = bids.filter(b => b.status === "예정" || b.status === "진행중");
-  const closingSoon = upcoming.filter(b => b.closeDate && b.closeDate >= today && b.closeDate <= new Date(Date.now()+7*86400000).toISOString().slice(0,10));
+  const closingSoon = upcoming.filter(b => b.closeDate && b.closeDate >= today && b.closeDate <= addDaysYmd(today, 7));
   const won = bids.filter(b => b.status === "낙찰");
   const totalWonAmt = won.reduce((s,b) => s + parseFloat(b.amount||0), 0);
 
@@ -37879,6 +37923,9 @@ function ScheduleTab({ todos, setTodos, notes = [], setNotes, dailyNotes = {}, s
   // - 노션 동기화: 자동 생성 todo는 즉시 sync 안 함 (Notion 폭주 방지). 사용자가
   //   "↻ 노션 일괄 동기화" 버튼 누를 때 함께 동기화됨 (notionPageId 없는 모든 todo 대상).
   const RECURRING_HORIZON_MONTHS = 3;
+  // 자동 생성 todo 가 원래 만들어진 날짜 (사람이 날짜를 옮겨도 generatedKey 는 처음 날짜 그대로)
+  const recurGenDate = (t) => t && t.recurringId != null && t.generatedKey && String(t.generatedKey).startsWith(`${t.recurringId}-`)
+    ? String(t.generatedKey).slice(String(t.recurringId).length + 1) : null;
   const generateRecurringOccurrences = React.useCallback((rule, fromDate, toDate) => {
     const occs = [];
     const start = new Date(fromDate); start.setHours(0,0,0,0);
@@ -37919,15 +37966,25 @@ function ScheduleTab({ todos, setTodos, notes = [], setNotes, dailyNotes = {}, s
 
     setTodos(prevTodos => {
       const activeRuleIds = new Set(recurringSchedules.map(r => r.id));
+      const ruleById = new Map(recurringSchedules.map(r => [String(r.id), r]));
 
       // 1단계: 더 이상 존재하지 않는 규칙에서 생성된 미래·미완료 todo 제거
       // (과거/완료된 항목은 기록으로 보존)
+      // + 규칙을 고친 뒤(rev 가 바뀜) 옛 규칙으로 만든 미래·미완료 todo 도 지운다 → 아래 2단계가 새 규칙으로 다시 만든다 (두 벌 방지)
+      // + 사람이 하나만 지운 날짜(skipDates)는 다른 기기에서 넘어온 것도 지운다
       let next = prevTodos.filter(t => {
         if (!t.recurringId) return true;
         if (t.done) return true;
         const td = new Date(t.date || "1970-01-01"); td.setHours(0,0,0,0);
         if (td < now) return true;
-        return activeRuleIds.has(t.recurringId);
+        if (!activeRuleIds.has(t.recurringId)) return false;
+        const rule = ruleById.get(String(t.recurringId));
+        if (rule && t.generatedKey) {
+          if ((t.ruleRev ?? null) !== (rule.rev ?? null)) return false;
+          const gd = recurGenDate(t);
+          if (gd && Array.isArray(rule.skipDates) && rule.skipDates.includes(gd)) return false;
+        }
+        return true;
       });
 
       // 2단계: 활성 규칙별로 미래 발생일을 todos에 누락 없이 추가
@@ -37935,9 +37992,11 @@ function ScheduleTab({ todos, setTodos, notes = [], setNotes, dailyNotes = {}, s
       for (const rule of recurringSchedules) {
         const horizon = rule.pattern === "yearly" ? horizonYearly : horizonMonthly;
         const occs = generateRecurringOccurrences(rule, now, horizon);
+        const skip = new Set(Array.isArray(rule.skipDates) ? rule.skipDates : []);
         for (const date of occs) {
           const genKey = `${rule.id}-${date}`;
           if (existingKeys.has(genKey)) continue;
+          if (skip.has(date)) continue;   // 사람이 이 날짜 하나만 지웠다 → 다시 만들지 않는다
           next.push({
             id: uid(),
             text: rule.title,
@@ -37949,6 +38008,7 @@ function ScheduleTab({ todos, setTodos, notes = [], setNotes, dailyNotes = {}, s
             generatedKey: genKey,
             isAuto: true,
             category: rule.category || "",
+            ...(rule.rev != null ? { ruleRev: rule.rev } : {}),
           });
           existingKeys.add(genKey);
         }
@@ -37987,6 +38047,12 @@ function ScheduleTab({ todos, setTodos, notes = [], setNotes, dailyNotes = {}, s
     const target = todos.find(t => t.id === id);
     setTodos(prev => prev.filter(t => t.id !== id));
     if (target?.notionPageId) notionArchive(target.notionPageId);
+    // 정기 일정에서 자동으로 생긴 일정이면 그 날짜를 규칙의 skipDates 에 적는다 — 안 적으면 다음 실행 때 같은 날짜로 다시 생긴다
+    const gd = recurGenDate(target), today = ymd(new Date());
+    if (gd && gd >= today && setRecurringSchedules) {
+      setRecurringSchedules(prev => (prev || []).map(r => String(r.id) !== String(target.recurringId) ? r
+        : { ...r, skipDates: Array.from(new Set([...(Array.isArray(r.skipDates) ? r.skipDates : []), gd])).filter(d => d >= today).sort() }));
+    }
   };
   const updateTodo = (id, text) => {
     let target = null;
@@ -42630,8 +42696,20 @@ function HrPayroll({ emps, pays, setPayrolls, payDay, setPayDay, today, onChange
     if (prev.status === "closed" && Array.isArray(prev.snap)) {
       for (const s of prev.snap) rowsMap[s.empId] = { base: s.base, allow: s.allow, meal: s.meal, it: s.it };
     } else for (const [k, v] of Object.entries(prev.rows || {})) { const { adv, ...rest } = v || {}; rowsMap[k] = rest; } // 선지급은 그 달 한 번뿐이라 안 가져온다
+    // 기본급은 기본적으로 가져오지 않는다 — 이번 달부터 올린 기본급(변경 이력 hrBaseAt)을 지난달 금액이 「고친 값」으로 덮던 문제.
+    // 지난달 기본급이 이번 달 기본급과 다른 사람이 있으면 그 명단을 보여 주고, 「확인」을 눌렀을 때만 지난달 금액을 넣는다.
+    const baseDiff = Object.entries(rowsMap).filter(([k, v]) => hrHas(v.base)).map(([k, v]) => {
+      const emp = emps.find(e => String(e.id) === String(k));
+      return emp ? { k, name: emp.name || "직원", prevBase: hrNum(v.base), curBase: hrBaseAt(emp, ym) } : null;
+    }).filter(d => d && d.prevBase !== d.curBase);
+    const keepPrevBase = baseDiff.length > 0 && window.confirm(`지난달 기본급이 ${ymLabel} 기본급과 다른 사람이 ${baseDiff.length}명 있습니다.\n\n${baseDiff.slice(0, 10).map(d => `· ${d.name}: 지난달 ${d.prevBase.toLocaleString()}원 → ${ymLabel} ${d.curBase.toLocaleString()}원`).join("\n")}${baseDiff.length > 10 ? `\n… 외 ${baseDiff.length - 10}명` : ""}\n\n확인 = 지난달 기본급으로 덮어쓰기\n취소 = ${ymLabel} 기본급 그대로 두기 (권장 — 수당·식대·소득세만 가져옵니다)`);
+    for (const k of Object.keys(rowsMap)) {
+      const v = rowsMap[k];
+      if (keepPrevBase && baseDiff.some(d => d.k === k)) continue;
+      const { base, ...rest } = v; rowsMap[k] = rest;   // 같은 금액이거나 덮지 않기로 했으면 기본급은 이번 달 이력 값을 쓴다
+    }
     setPayrolls(p => ({ ...(p || {}), [ym]: { status: "draft", ...((p || {})[ym] || {}), rows: rowsMap } }));
-    showToast("지난달 기본급·수당·식대·소득세를 가져왔습니다", "success");
+    showToast(keepPrevBase ? "지난달 기본급·수당·식대·소득세를 가져왔습니다" : `지난달 수당·식대·소득세를 가져왔습니다 (기본급은 ${ymLabel} 기본급 그대로)`, "success");
   };
   const closeMonth = () => {
     if (!rows.length) { showToast("이 달에 재직한 직원이 없습니다"); return; }
@@ -43774,6 +43852,14 @@ function RecurringPanel({ recurringSchedules, setRecurringSchedules, darkMode })
     if (!editing) return;
     const title = (editing.title || "").trim();
     if (!title) { showToast("제목을 입력해주세요."); return; }
+    // 고치는 규칙이면 예전 값과 비교한다
+    //  · 날짜 규칙(주기·요일·일·월)이 바뀌었는데 다음 도래일을 손대지 않았다면 → 오늘 기준으로 다시 계산 (옛 날짜가 남던 문제)
+    //  · 날짜 규칙·제목·분류가 바뀌면 rev 를 새로 매긴다 → 캘린더가 옛 규칙으로 만든 오늘 이후·미완료 일정을 지우고 새로 만든다 (두 벌 방지)
+    const orig = editing._isNew ? null : recurringSchedules.find(p => String(p.id) === String(editing.id));
+    const SCHED_KEYS = ["pattern", "weekday", "day", "month", "yearlyDay"];
+    const schedChanged = !!orig && SCHED_KEYS.some(k => String(orig[k] ?? "") !== String(editing[k] ?? ""));
+    const genChanged = !!orig && (schedChanged || (orig.title || "").trim() !== title || (orig.category || "") !== (editing.category || ""));
+    const dueTouched = !!orig && (orig.nextDueDate || "") !== (editing.nextDueDate || "");
     const next = {
       id: editing.id || uid(),
       title,
@@ -43783,11 +43869,14 @@ function RecurringPanel({ recurringSchedules, setRecurringSchedules, darkMode })
       day: Number(editing.day) || 1,
       month: Number(editing.month) || 1,
       yearlyDay: Number(editing.yearlyDay) || 1,
-      nextDueDate: editing.nextDueDate || computeNextDue(editing, new Date()),
+      nextDueDate: schedChanged && !dueTouched ? computeNextDue(editing, new Date()) : (editing.nextDueDate || computeNextDue(editing, new Date())),
       leadDays: Math.max(0, Number(editing.leadDays) || 0),
       note: editing.note || "",
       history: editing.history || [],
       createdAt: editing.createdAt || Date.now(),
+      // 하나만 지운 날짜는 날짜 규칙이 그대로일 때만 이어 간다
+      ...(!schedChanged && Array.isArray(editing.skipDates) && editing.skipDates.length ? { skipDates: editing.skipDates } : {}),
+      ...(genChanged ? { rev: Date.now() } : (editing.rev != null ? { rev: editing.rev } : {})),
     };
     if (!next.nextDueDate) next.nextDueDate = computeNextDue(next, new Date());
     setRecurringSchedules(prev => {
