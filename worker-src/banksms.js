@@ -54,6 +54,8 @@ const json = (data, status = 200) => new Response(JSON.stringify(data), {
 const money = (s) => Number(String(s).replace(/[^\d]/g, ""));
 const isMoney = (t) => /^[\d,]+원?$/.test(t) && /\d/.test(t) && (t.includes(",") || money(t) >= 100);
 
+// 입금/출금 「표시」 토큰 — 앞에 붙는 말(전자금융·타행·인터넷…)과 표시 낱말만으로 된 것. 뒤에 금액이 붙어 와도 된다("입금 550,000").
+const KIND_TOKEN = /^(?:전자금융|인터넷|모바일|스마트|폰뱅킹|펌뱅킹|타행|당행|자행|창구|ATM|CD|자동|자동이체|대체|이체|급여|FB|오픈뱅킹|체크카드)*\s*(?:입금|출금|지급|인출|승인)(?:취소)?(?:\s*[\d,]+원?)?$/;
 // 은행 문자 한 통 → { kind:"in"|"out", date, time, amount, bal, name, last4 } 또는 { error }
 // 은행·서비스마다 줄바꿈과 순서가 달라서 "모양"으로 찾는다:
 //   [KB]10/14 13:22 / 123456**789 / 홍길동 / 전자금융입금 / 550,000 / 잔액12,345,678
@@ -65,9 +67,8 @@ export function parseBankSms(text, nowKst) {
   if (/카드|국민체크|일시불|할부|누적\s*[\d,]|승인/.test(raw) && !/잔액/.test(raw)) return { kind: "card", skip: "카드 문자" };
   const dt = raw.match(/(\d{1,2})\s*\/\s*(\d{1,2})\s+(\d{1,2}):(\d{2})/) || raw.match(/(\d{1,2})\s*\/\s*(\d{1,2})/);
   if (!dt) return { error: "날짜(월/일)를 찾지 못함" };
-  const kindM = raw.match(/(입금|출금|지급|이체출금|인출|체크카드|승인)/);
-  if (!kindM) return { error: "입금/출금 표시를 찾지 못함" };
-  const kind = kindM[1] === "입금" || /입금/.test(raw) && !/출금|지급|인출/.test(raw) ? "in" : "out";
+  // 입금/출금 표시는 아래에서 「표시 낱말」만 있는 줄·토큰으로 정한다(입금자 이름 속 「출금·지급」에 속지 않게). 여기서는 있는지만 본다.
+  if (!/(입금|출금|지급|인출|체크카드|승인)/.test(raw)) return { error: "입금/출금 표시를 찾지 못함" };
   const balM = raw.match(/잔액\s*:?\s*([\d,]+)/);
   const bal = balM ? money(balM[1]) : null;
   const acctM = raw.match(/(\d{2,8})[*Xx]{1,8}(\d{1,8})/);
@@ -78,10 +79,17 @@ export function parseBankSms(text, nowKst) {
     .replace(dt[0], " ")
     .replace(acctM ? acctM[0] : "\u0000", " ")
     .replace(/^\s*\[?\s*KB\s*(국민은행|국민|스타뱅킹)?\s*\]?/gim, " ")   // 맨 앞 머리표만 (이름 속 'KB국민카드'는 남김)
-    .replace(/국민은행|기업은행|신한|우리|하나|농협/g, " ");
+    // 은행 이름은 머리표에서만 지운다 — 예전엔 어디서나 지워 「우리들상사」가 「들상사」가 됐다
+    .replace(/\[\s*(?:KB\s*)?(?:국민은행|국민|IBK\s*기업|기업은행|기업|신한은행|신한|우리은행|우리|하나은행|하나|NH\s*농협|농협은행|농협|NH)\s*\]/g, " ")
+    .replace(/^\s*(?:국민은행|IBK\s*기업은행|기업은행|신한은행|우리은행|하나은행|NH\s*농협은행|농협은행)(?=\s|$)/gm, " ")
+    .replace(/^\s*(?:IBK|기업|신한|우리|하나|NH농협|농협|NH)(?=\s)/, " ");
   const parts = rest.split(/\n+/).map(s => s.trim()).filter(Boolean);
   const tokens = parts.length >= 3 ? parts : rest.split(/\s+/).filter(Boolean);
-  const kindIdx = tokens.findIndex(t => /입금|출금|지급|인출|승인/.test(t));
+  // 종류 표시 낱말만 있는 토큰(「전자금융입금」「타행입금」「이체출금」「입금 550,000」 등) — 이름 토큰은 여기 걸리지 않는다
+  let kindIdx = tokens.findIndex(t => KIND_TOKEN.test(t));
+  if (kindIdx < 0) kindIdx = tokens.findIndex(t => /입금|출금|지급|인출|승인/.test(t));   // 표시 낱말 토큰이 없는 낯선 모양 — 예전처럼
+  const kindWord = kindIdx >= 0 ? tokens[kindIdx] : raw;
+  const kind = /입금/.test(kindWord) && !/출금|지급|인출|승인|체크카드/.test(kindWord) ? "in" : "out";
   let amtIdx = -1;
   // 입금/출금 표시 바로 뒤 → 바로 앞 → 처음 나오는 금액 모양
   for (const i of [kindIdx + 1, kindIdx - 1]) if (i >= 0 && i < tokens.length && isMoney(tokens[i])) { amtIdx = i; break; }
@@ -167,7 +175,9 @@ function planOneSms(cfg, text, now, multi, ms) {
     log({ ok: false, error: p.error, text: maskText(text) });
     return { result: { ok: false, error: p.error }, put };
   }
-  const ext = `${p.last4 || "sms"}|${p.date.replace(/-/g, "")}${p.time.replace(":", "")}|${p.amount}|${p.bal ?? ""}`;
+  // 잔액이 있으면 계좌·일시·금액·잔액으로 한 거래가 정해진다. 잔액이 없는 문자는 같은 분·같은 금액 입금 두 건이 한 키로 겹치므로 그때만 이름을 붙인다.
+  const who = p.bal == null ? `|${String(p.name || "").replace(/\s+/g, "").replace(/[\x00-\x1f\x7f]/g, "").slice(0, 20)}` : "";
+  const ext = `${p.last4 || "sms"}|${p.date.replace(/-/g, "")}${p.time.replace(":", "")}|${p.amount}|${p.bal ?? ""}${who}`;
   const key = ext.replace(/[.#$/\[\]|]/g, "_");
   if (p.bal != null) {
     put[`${SMS_CHAIN_PATH.slice(1)}/${key}`] = { ext, last4: p.last4 || "", date: p.date, time: p.time, kind: p.kind === "in" ? "in" : "out", amount: p.amount, bal: p.bal, name: String(p.name || "").slice(0, 40), at: now };

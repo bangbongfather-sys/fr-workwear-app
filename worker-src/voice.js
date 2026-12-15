@@ -98,6 +98,19 @@ const SYSTEM = `당신은 방염복 회사 NJ SAFETY 대표의 음성 비서입�
 - 일정을 지우거나 고치는 일, 돈을 보내거나 장부를 바꾸는 일은 할 수 없습니다. 부탁받으면 "그건 앱에서 직접 해 주세요"라고 하세요.
 - 매출은 특별한 말이 없으면 이카운트 판매(_sales, 전표 날짜 기준)로 답하고, "오늘 입력한 매출"을 물으면 _entered 로 답하세요.`;
 
+// get_business_section 중 음성 비서가 불러도 되는 것 — 회사 자료를 읽기만 하고 바깥(웹·AI·이카운트)을 부르지 않는 것.
+// 「_」로 시작하지 않는 일반 섹션 이름(todos·ledgers …)은 mcp.js 가 허용 목록(ALLOWED_SECTIONS)으로 다시 거른다.
+// 막는 것(예): _write: _intake: _todo_add/update/delete: _planner: _deposit_link: _deposit_add: _deposit_bill_link: _finance_set:
+//   _websales:req·cancel·shot _ecount:sync·refresh·probe·status(로봇을 깨울 수 있음) _meeting:selftest _fetch: _web: _research: _prodimg:
+const VOICE_READ_EXACT = new Set(["_version", "_campus", "_todos", "_sales", "_entered", "_stock", "_polist", "_hr", "_orders", "_banksms", "_deposit_inbox", "_deposit_audit", "_websales", "_ecount:moves", "_cadence", "_prodlist", "_ocr:status"]);
+const VOICE_READ_PREFIX = ["_cal:", "_sales:", "_entered:", "_ledger:", "_deposits:", "_polist:", "_payables:", "_hr:", "_orders:", "_salesum:", "_salesrows:", "_unpaid:", "_banksms:", "_deposit_inbox:", "_cadence:", "_ecount:moves:", "_ledger_history:"];
+export function voiceReadable(section) {
+  const s = String(section || "");
+  if (!s) return false;
+  if (!s.startsWith("_")) return /^[A-Za-z][A-Za-z0-9]{0,40}$/.test(s);
+  return VOICE_READ_EXACT.has(s) || VOICE_READ_PREFIX.some((p) => s.startsWith(p));
+}
+
 // 도구 실행 — 결과는 글자로, 너무 길면 자른다(빠르게·싸게)
 async function runTool(env, name, input, actions) {
   const a = input && typeof input === "object" ? input : {};
@@ -105,8 +118,8 @@ async function runTool(env, name, input, actions) {
   if (name === "read_data") {
     const section = String(a.section || "").trim();
     if (!section) return { text: "section 이 비었습니다.", err: true };
-    // 쓰기 우회 경로는 막는다 — 음성 비서는 읽기 + add_todo 만
-    if (/^_(write|intake|todo_|planner|deposit_link|deposit_add|websales|ecount:(sync|refresh))/.test(section)) return { text: "음성 비서에서는 읽기만 할 수 있습니다.", err: true };
+    // 음성 비서는 읽기 + add_todo 만 — 막을 목록이 아니라 「읽기만 하는 것」 허용 목록으로 연다(새 쓰기 경로가 생겨도 저절로 막힌다)
+    if (!voiceReadable(section)) return { text: "음성 비서에서는 읽기만 할 수 있습니다.", err: true };
     r = await callTool({ name: "get_business_section", arguments: { section } }, env);
   } else if (name === "unpaid_summary") {
     return { text: JSON.stringify(await unpaidSummary(env, a.client)) };

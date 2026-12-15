@@ -121,7 +121,8 @@ async function handleAuthApi(request, env, url) {
   return new Response(JSON.stringify({ error: "Not found" }), { status: 404, headers: corsHeaders });
 }
 
-export default {
+// 실제 처리 — 아래 export default 가 예외를 잡아 감싼다
+const app = {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
@@ -140,7 +141,7 @@ export default {
     // ── 인증 게이트 ──
     // 정적 자산(index.html)과 아래 예외를 뺀 모든 /api/*, /mcp 는 인증 필수.
     //  - /api/auth/*      : 로그인 자체 (여기서 토큰 발급)
-    //  - /api/kakao/login·callback : 카카오 OAuth 브라우저 이동 — 헤더를 못 붙임 (자체 state 검증)
+    //  - /api/kakao/login·callback : 카카오 OAuth 브라우저 이동 — 헤더를 못 붙임 (handleKakaoApi 가 서명 쿠키·서명 state 로 직접 검증)
     //  - /mcp             : Claude 커넥터는 로그인 토큰이 없으므로 별도 키(?key=MCP_SECRET)로 통과
     const path = url.pathname;
     if (path.startsWith("/api/auth/")) {
@@ -438,6 +439,18 @@ export default {
 
     console.warn(`[scheduled] 등록되지 않은 cron 스케줄: ${event.cron}`);
   },
+};
+
+export default {
+  // 어느 경로에서 예외가 나도 Cloudflare 오류 화면(1101) 대신 JSON 오류 + CORS 머리글로 답한다 — 앱·단축어·중계 컴퓨터가 「서버 오류」를 제대로 알아듣게
+  async fetch(request, env, ctx) {
+    try { return await app.fetch(request, env, ctx); }
+    catch (e) {
+      console.error("[fetch] 처리 중 예외:", e?.stack || e);
+      return new Response(JSON.stringify({ ok: false, error: `서버 처리 중 오류: ${String(e?.message ?? e).slice(0, 300)}` }), { status: 500, headers: corsHeaders });
+    }
+  },
+  scheduled: (event, env, ctx) => app.scheduled(event, env, ctx),
 };
 
 const corsHeaders = {
@@ -1010,6 +1023,14 @@ async function handleIcsAdminApi(request, env, url) {
 // 구독은 Firebase /frw_push 에 { <id>: {endpoint, keys, label, at} } 로 둔다.
 // id 는 엔드포인트의 해시라 같은 기기가 다시 구독해도 늘어나지 않는다.
 const PUSH_PATH = "/frw_push.json";
+const PUSH_DIR = "/frw_push";
+// 실패를 알려 주는 PUT (fbPut 은 실패해도 조용하다) — 구독 등록·해제가 실제로 됐는지 앱에 정확히 알린다
+async function fbPutStrict(env, path, data) {
+  const r = await fetch(`https://${FB_HOST}${path}?auth=${encodeURIComponent(env.FIREBASE_DB_SECRET)}`, {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
+  });
+  if (!r.ok) throw new Error(`Firebase ${r.status}`);
+}
 
 async function pushSubId(endpoint) {
   const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(endpoint));
@@ -1026,10 +1047,9 @@ async function pushBroadcast(env, title, body, url, badge, tag) {
   for (const id of ids) {
     const r = await sendWebPush(subs[id], payload, env);
     if (r.ok) sent++;
-    else if (r.gone) { gone++; delete subs[id]; }
+    else if (r.gone) { gone++; await fbPutStrict(env, `${PUSH_DIR}/${id}.json`, null).catch(() => {}); } // 만료된 그 기기만 지운다(목록 통째로 다시 쓰지 않음)
     else errors.push(`${(subs[id].label || id)}: ${r.status || ""} ${r.error || ""}`.trim());
   }
-  if (gone) await fbPut(env, PUSH_PATH, subs); // 만료분 정리
   return { sent, gone, total: ids.length, errors };
 }
 
@@ -1064,20 +1084,19 @@ async function handlePushApi(request, env, url) {
     let b; try { b = await request.json(); } catch { return json({ error: "잘못된 요청" }, 400); }
     const sub = b && b.subscription;
     if (!sub || !sub.endpoint || !sub.keys) return json({ error: "구독 정보가 없습니다" }, 400);
-    const subs = (await fbGet(env, PUSH_PATH)) || {};
+    // 이 기기 한 칸만 쓴다 — 예전엔 목록을 읽어 통째로 다시 썼는데, 읽기가 실패하면 {} 에 이 기기만 넣어 다른 기기 구독이 사라졌다
     const id = await pushSubId(sub.endpoint);
-    subs[id] = { endpoint: sub.endpoint, keys: sub.keys, label: (b.label || "").slice(0, 40), at: new Date().toISOString() };
-    await fbPut(env, PUSH_PATH, subs);
-    return json({ ok: true, id, devices: Object.keys(subs).length });
+    await fbPutStrict(env, `${PUSH_DIR}/${id}.json`, { endpoint: sub.endpoint, keys: sub.keys, label: (b.label || "").slice(0, 40), at: new Date().toISOString() });
+    const subs = await fbGet(env, PUSH_PATH);
+    return json({ ok: true, id, devices: subs ? Object.keys(subs).length : 1 });   // 목록을 못 읽어도 적어도 이 기기는 들어갔다
   }
 
   if (url.pathname === "/api/push/unsubscribe" && request.method === "POST") {
     let b; try { b = await request.json(); } catch { return json({ error: "잘못된 요청" }, 400); }
     if (!b || !b.endpoint) return json({ error: "endpoint 가 없습니다" }, 400);
-    const subs = (await fbGet(env, PUSH_PATH)) || {};
-    delete subs[await pushSubId(b.endpoint)];
-    await fbPut(env, PUSH_PATH, subs);
-    return json({ ok: true, devices: Object.keys(subs).length });
+    await fbPutStrict(env, `${PUSH_DIR}/${await pushSubId(b.endpoint)}.json`, null);   // 이 기기 한 칸만 지운다
+    const subs = await fbGet(env, PUSH_PATH);
+    return json({ ok: true, devices: subs ? Object.keys(subs).length : 0 });
   }
 
   if (url.pathname === "/api/push/status") {
@@ -1099,31 +1118,77 @@ async function handlePushApi(request, env, url) {
   return json({ error: "Not found", path: url.pathname }, 404);
 }
 
+// ─── 카카오 연결 보안 ───
+// 앱의 「카카오로 연결」 단추는 /api/kakao/login 으로 브라우저를 그냥 보낸다(window.location — 로그인 헤더를 못 붙인다).
+// 그래서 앱이 로그인 헤더를 붙여 부르는 /api/kakao/status 응답에 짧은 입장권 쿠키(AUTH_SECRET 서명, 30분, HttpOnly)를 심고,
+// /api/kakao/login 은 그 쿠키(또는 로그인 헤더)가 있을 때만 카카오로 보낸다. 카카오에 넘기는 state 도 서명(10분)하고,
+// callback 은 state 와 쿠키가 둘 다 맞을 때만 받은 토큰을 저장한다(예전엔 아무나 자기 카카오 계정을 연결할 수 있었다).
+const KAKAO_COOKIE = "nj_kakao", KAKAO_TICKET_TTL = 30 * 60e3, KAKAO_STATE_TTL = 10 * 60e3;
+async function signTicket(env, purpose, ttl) {
+  if (!env.AUTH_SECRET) throw new Error("AUTH_SECRET 미설정");
+  const payload = b64u(_te.encode(JSON.stringify({ p: purpose, exp: Date.now() + ttl, n: crypto.randomUUID() })));
+  return `${payload}.${await hmacB64u(env.AUTH_SECRET, payload)}`;
+}
+async function checkTicket(env, purpose, tok) {
+  if (!env.AUTH_SECRET || !tok) return false;
+  const i = String(tok).lastIndexOf(".");
+  if (i < 1) return false;
+  const payload = tok.slice(0, i), sig = tok.slice(i + 1), expect = await hmacB64u(env.AUTH_SECRET, payload);
+  if (sig.length !== expect.length) return false;
+  let diff = 0;
+  for (let j = 0; j < sig.length; j++) diff |= sig.charCodeAt(j) ^ expect.charCodeAt(j);
+  if (diff !== 0) return false;
+  try {
+    const t = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(payload.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0))));
+    return t.p === purpose && Number(t.exp) > Date.now();
+  } catch { return false; }
+}
+function cookieOf(request, name) {
+  const m = (request.headers.get("Cookie") || "").match(new RegExp(`(?:^|;\\s*)${name}=([^;]+)`));
+  return m ? decodeURIComponent(m[1]) : "";
+}
+async function kakaoCookie(env) {
+  if (!env.AUTH_SECRET) return `${KAKAO_COOKIE}=; Path=/api/kakao; Max-Age=0; HttpOnly; Secure; SameSite=Lax`;
+  return `${KAKAO_COOKIE}=${await signTicket(env, "kakao-login", KAKAO_TICKET_TTL)}; Path=/api/kakao; Max-Age=${KAKAO_TICKET_TTL / 1000}; HttpOnly; Secure; SameSite=Lax`;
+}
+async function kakaoAllowed(request, env) {
+  const m = (request.headers.get("Authorization") || "").match(/^Bearer\s+(.+)$/);
+  if (m && await verifyAuthToken(env, m[1])) return true;
+  return checkTicket(env, "kakao-login", cookieOf(request, KAKAO_COOKIE));
+}
+
 async function handleKakaoApi(request, env, url) {
   if (!env.KAKAO_REST_KEY) {
     return new Response(JSON.stringify({ error: "KAKAO_REST_KEY 미설정 — wrangler secret put KAKAO_REST_KEY" }), { status: 500, headers: corsHeaders });
   }
   const redirectUri = `${url.origin}/api/kakao/callback`;
+  const back = (r) => Response.redirect(url.origin + `/?kakao=${r}`, 302);
   try {
     if (url.pathname === "/api/kakao/login") {
-      const auth = `https://kauth.kakao.com/oauth/authorize?client_id=${env.KAKAO_REST_KEY}&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=code&scope=talk_message`;
-      return Response.redirect(auth, 302);
+      // 로그인한 사람만 — 앱이 로그인 헤더로 부른 /api/kakao/status 가 심은 쿠키(서명, 30분) 또는 로그인 헤더가 있어야 한다
+      if (!(await kakaoAllowed(request, env))) return back("fail");
+      const state = await signTicket(env, "kakao-state", KAKAO_STATE_TTL);
+      const auth = `https://kauth.kakao.com/oauth/authorize?client_id=${env.KAKAO_REST_KEY}&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=code&scope=talk_message&state=${encodeURIComponent(state)}`;
+      return new Response(null, { status: 302, headers: { Location: auth, "Set-Cookie": await kakaoCookie(env), "Cache-Control": "no-store" } });
     }
     if (url.pathname === "/api/kakao/callback") {
       const code = url.searchParams.get("code");
-      if (!code) return Response.redirect(url.origin + "/?kakao=fail", 302);
+      if (!code) return back("fail");
+      // 우리가 방금 발급한 state(서명·10분)이고, 같은 브라우저에 로그인 쿠키가 있을 때만 받아 저장한다 — 남의 카카오 계정이 끼어들지 못하게
+      if (!(await checkTicket(env, "kakao-state", url.searchParams.get("state"))) || !(await checkTicket(env, "kakao-login", cookieOf(request, KAKAO_COOKIE)))) return back("fail");
       const body = new URLSearchParams({ grant_type: "authorization_code", client_id: env.KAKAO_REST_KEY, redirect_uri: redirectUri, code });
       const r = await fetch("https://kauth.kakao.com/oauth/token", {
         method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body,
       });
       const j = await r.json();
-      if (!j.refresh_token) return Response.redirect(url.origin + "/?kakao=fail", 302);
+      if (!j.refresh_token) return back("fail");
       await fbPut(env, KAKAO_TOKEN_PATH, { refresh_token: j.refresh_token, connected: Date.now() });
-      return Response.redirect(url.origin + "/?kakao=ok", 302);
+      return back("ok");
     }
     if (url.pathname === "/api/kakao/status") {
       const saved = await fbGet(env, KAKAO_TOKEN_PATH);
-      return new Response(JSON.stringify({ connected: !!(saved && saved.refresh_token) }), { headers: corsHeaders });
+      // 앱이 로그인 헤더를 붙여 부른다 — 「카카오로 연결」(브라우저 이동)이 쓸 짧은 입장권 쿠키를 같이 심는다
+      return new Response(JSON.stringify({ connected: !!(saved && saved.refresh_token) }), { headers: { ...corsHeaders, "Set-Cookie": await kakaoCookie(env) } });
     }
     if (url.pathname === "/api/kakao/test" && request.method === "POST") {
       const text = (await buildKakaoBriefing(env)) || "📅 NJ SAFETY 카카오 알림 연결 테스트입니다. 오늘·내일 등록된 일정이 없어 테스트 메시지를 보냈어요.";
