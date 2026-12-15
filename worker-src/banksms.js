@@ -38,7 +38,10 @@ const CFG_TTL = 20000;
 let cfgCache = null;   // { cfg, exp }
 async function getCfg(env, fresh) {
   if (!fresh && cfgCache && cfgCache.exp > Date.now()) return cfgCache.cfg;
-  const cfg = (await fbGet(env, SMS_CFG_PATH)) || {};
+  // 못 읽은 것(데이터베이스 잠깐 장애)과 「설정 없음」을 가른다 — 못 읽었는데 「주소가 틀렸다」고 답하면 그 문자를 버리게 된다
+  const r = await fetch(fbUrl(env, SMS_CFG_PATH));
+  if (!r.ok) throw new Error(`Firebase ${r.status}`);
+  const cfg = (await r.json()) || {};
   cfgCache = { cfg, exp: Date.now() + CFG_TTL };
   return cfg;
 }
@@ -183,6 +186,11 @@ function planOneSms(cfg, text, now, multi, ms) {
 // 빠르게: 설정은 잠깐 기억해 두고(getCfg), 입금함·잔액 기록·로그·마지막 받은 때를 한 번에 써서(fbMulti) 데이터베이스를 한 번만 오간다.
 // 저장이 끝난 뒤에 답한다 — 답이 「받았다」면 이미 입금함에 들어가 있다. 로그 30통 정리는 답한 뒤에 한다.
 export async function handleBankSmsPublic(request, env, url, ctx) {
+  // 어디서 예외가 나도 Cloudflare 오류 화면 대신 「잠시 뒤 다시」(503)로 답한다 — 단축어가 받은 줄로 착각하지 않게
+  try { return await bankSmsPublic(request, env, url, ctx); }
+  catch (e) { return json({ ok: false, error: "잠시 받을 수 없습니다 — 잠시 뒤 다시 보내 주세요", detail: String(e && e.message || e).slice(0, 120) }, 503); }
+}
+async function bankSmsPublic(request, env, url, ctx) {
   const m = /^\/api\/bank\/sms\/([a-f0-9]{16,64})\/?$/.exec(url.pathname);
   if (!m) return json({ error: "Not found" }, 404);
   if (request.method !== "POST") return json({ error: "POST 로 보내 주세요" }, 405);
