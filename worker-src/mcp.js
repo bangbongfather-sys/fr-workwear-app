@@ -731,7 +731,7 @@ async function toolGetSection(args, env) {
   // 배포 확인용 마커 — 어떤 커밋이 라이브인지 원격에서 검증 (Claude가 배포 상태 점검에 사용)
   if (section === "_version") {
     // 배포 확인용 — 앱(index.html)만 바뀐 커밋은 자동 배포가 안 걸리는 경우가 있어, 앱을 고칠 때 이 값을 같이 올려 배포를 확실히 한다
-    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-15-banksms-fast1", note: "은행 문자 빠르게 받기 — 한 번에 저장, 앱이 15초마다 새 문자 확인" }) }] };
+    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-15-server-fix1", note: "서버 점검 수정 — 입금 처리 금액 1원 비교·세 묶음 함께 쓰기, 조건부 저장, 카카오 연결 잠금, 은행 문자 읽기" }) }] };
   }
   // 회의 녹음 받아쓰기·요약이 서버에서 실제로 도는지 진단 (Workers AI 를 몇 번 부른다)
   if (section === "_meeting:selftest") return textContent(await meetingSelfTest(env));
@@ -1182,7 +1182,7 @@ async function toolGetPricing(args, env) {
 // ── 회사앱 동기화 규약을 지키는 서버 쓰기 ──
 // 앱은 섹션별 _revs 로 "누가 바꿨는지"를 알아챈다. 서버가 데이터만 고치고 rev 를 안 올리면
 // 옛 복사본을 쥔 기기가 그대로 덮어쓸 수 있다(요척서 유실과 같은 기제). 그래서:
-//   ① 데이터 PATCH(+_sigs) → ② rev 를 조건부(if-match)로 +1 → ③ 다시 읽어 반영됐는지 확인,
+//   ① 데이터를 읽은 ETag 로 조건부 PUT(+_sigs) → ② rev 를 조건부(if-match)로 +1 → ③ 다시 읽어 반영됐는지 확인,
 //   빠졌으면(그 사이 다른 기기가 덮음) 처음부터 다시. 변경은 id·토큰 기준이라 여러 번 적용해도 한 번과 같다.
 function sectionSignature(v) {   // index.html 의 같은 함수와 동일해야 한다
   const recs = Array.isArray(v) ? v : (v && typeof v === "object" ? Object.keys(v).filter((k) => k !== "gone").map((k) => v[k]) : []);
@@ -1207,29 +1207,95 @@ async function fbPutIfMatch(node, value, etag, secret) {
   if (!res.ok) throw new Error(`Firebase ${res.status}`);
   return true;
 }
+// Firebase PATCH 가 하는 일을 흉내 낸다 — "a/b/3" 같은 경로에 값을 넣은(null 이면 지운) 새 값. 원본은 그대로 둔다.
+// 서버 쓰기는 이 결과를 섹션 통째로 조건부 PUT 하므로, 실제로 들어가는 값과 지문(_sigs)이 늘 같다.
+function fbApplyPatch(root, patch) {
+  let out = root == null ? null : JSON.parse(JSON.stringify(root));
+  for (const [path, val0] of Object.entries(patch || {})) {
+    const ks = String(path).split("/").filter(Boolean);
+    const val = val0 === undefined ? null : JSON.parse(JSON.stringify(val0));
+    if (!ks.length) { out = val; continue; }
+    if (out == null || typeof out !== "object") out = {};
+    if (Array.isArray(out) && !/^\d+$/.test(ks[0])) out = Object.assign({}, out);   // 배열에 글자 열쇠 → Firebase 처럼 객체로
+    let o = out;
+    for (let i = 0; i < ks.length - 1; i++) {
+      let c = o[ks[i]];
+      if (c == null || typeof c !== "object") c = {};
+      if (Array.isArray(c) && !/^\d+$/.test(ks[i + 1])) c = Object.assign({}, c);
+      o[ks[i]] = c; o = c;
+    }
+    const last = ks[ks.length - 1];
+    if (val == null) { if (Array.isArray(o)) o[last] = null; else delete o[last]; } else o[last] = val;
+  }
+  return out;
+}
 // mutate(data) → { patch: {상대키: 값}, check(data2): boolean, result } | { done:true, result }
+// 데이터는 읽을 때 받은 ETag 로 섹션 통째로 조건부 PUT 한다(if-match). 읽은 뒤 앱이 같은 섹션을 저장했으면 412 → 처음부터 다시 계산.
+// 예전엔 todos/2 같은 배열 번호 경로로 조건 없이 PATCH 해서, 그 사이 앱이 같은 번호에 넣은 항목을 덮을 수 있었다.
 async function safeSectionWrite(section, mutate, env) {
   const S = env.FIREBASE_DB_SECRET;
-  for (let attempt = 0; attempt < 4; attempt++) {
-    const data = await fbGet(`/frw/${section}`, S);
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const { etag, value: data } = await fbGetTagged(`/frw/${section}`, S);
     const plan = mutate(data);
     if (plan.isError || plan.done) return plan;
-    const next = plan.apply(data);              // 적용 후 섹션 전체 (지문 계산용)
-    const body = {};
-    if (plan.replace) body[section] = next;               // 삭제처럼 배열을 다시 써야 할 때만(섹션 전체)
-    else for (const [k, v] of Object.entries(plan.patch)) body[`${section}/${k}`] = v;
-    body[`_sigs/${section}`] = sectionSignature(next);
-    await fbPatch(`/frw`, body, S);
+    const next = plan.replace ? plan.apply(data) : fbApplyPatch(data, plan.patch);   // 삭제처럼 배열을 다시 써야 할 때만 apply
+    if (!(await fbPutIfMatch(`/frw/${section}`, next, etag, S))) continue;   // 읽은 뒤 누가 바꿨다 — 다시 읽고 다시 계산
+    await fbPatch(`/frw`, { [`_sigs/${section}`]: sectionSignature(next) }, S);
     let bumped = false;
     for (let i = 0; i < 5 && !bumped; i++) {
-      const { etag, value } = await fbGetTagged(`/frw/_revs/${section}`, S);
-      bumped = await fbPutIfMatch(`/frw/_revs/${section}`, (Number(value) || 0) + 1, etag, S);
+      const { etag: re, value } = await fbGetTagged(`/frw/_revs/${section}`, S);
+      bumped = await fbPutIfMatch(`/frw/_revs/${section}`, (Number(value) || 0) + 1, re, S);
     }
     if (!bumped) throw new Error("rev 갱신 충돌이 계속됩니다");
     const after = await fbGet(`/frw/${section}`, S);
     if (plan.check(after)) return plan;
   }
   throw new Error("다른 기기의 저장과 계속 겹쳐 반영하지 못했습니다. 잠시 뒤 다시 시도해 주세요.");
+}
+
+// ── 장부·입금내역·미수금 원장(세 묶음)을 함께 쓰기 ──
+// 셋은 한 몸이라 한쪽만 저장되면 안 된다(2026-10-31 사고). 그래서:
+//   ① /frw/_revs 를 ETag 와 함께 읽고 세 묶음을 읽는다 → ② mutate 로 바꿀 곳을 정한다
+//   ③ 바꾸는 묶음의 rev 를 조건부(if-match)로 먼저 +1 — 읽은 뒤 누가(앱이든 다른 요청이든) 저장했으면 412 → 아무것도 쓰지 않고 처음부터
+//   ④ 데이터·지문(_sigs)을 다중 경로 PATCH 한 번으로(전부 되거나 전부 안 된다) → ⑤ 다시 읽어 반영됐는지 확인, 빠졌으면 처음부터
+// mutate({ledgers, bankDeposits, clientAR}) → { patch: {"ledgers/…": 값, "bankDeposits/…": 값, "clientAR/…": 값}, check(after), result } | { done } | 오류
+// 같은 요청(token)을 다시 보내도 한 번 한 것과 같아야 한다 — mutate 가 token 으로 이미 한 것을 알아본다.
+const MONEY_SECTIONS = ["ledgers", "bankDeposits", "clientAR"];
+async function moneyWrite(mutate, env) {
+  const S = env.FIREBASE_DB_SECRET;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    if (attempt) await new Promise((r) => setTimeout(r, 60 * attempt));
+    const { etag, value: revs } = await fbGetTagged("/frw/_revs", S);
+    const vals = await Promise.all(MONEY_SECTIONS.map((s) => fbGet(`/frw/${s}`, S)));
+    const D = {}; MONEY_SECTIONS.forEach((s, i) => { D[s] = vals[i]; });
+    const plan = mutate(D);
+    if (plan.isError || plan.done) return plan;
+    const keys = Object.keys(plan.patch || {});
+    if (!keys.length) return plan;
+    if (keys.some((k) => !MONEY_SECTIONS.some((s) => k.startsWith(s + "/")))) throw new Error("moneyWrite: 세 묶음 밖 경로");
+    const body = { ...plan.patch }, nextRevs = { ...((revs && typeof revs === "object") ? revs : {}) };
+    for (const s of MONEY_SECTIONS) {
+      const sub = {}; for (const k of keys) if (k.startsWith(s + "/")) sub[k.slice(s.length + 1)] = plan.patch[k];
+      if (!Object.keys(sub).length) continue;
+      body[`_sigs/${s}`] = sectionSignature(fbApplyPatch(D[s], sub));
+      nextRevs[s] = (Number(nextRevs[s]) || 0) + 1;
+    }
+    if (!(await fbPutIfMatch("/frw/_revs", nextRevs, etag, S))) continue;   // 아직 아무것도 안 씀
+    await fbPatch("/frw", body, S);
+    const after = {}; (await Promise.all(MONEY_SECTIONS.map((s) => fbGet(`/frw/${s}`, S)))).forEach((v, i) => { after[MONEY_SECTIONS[i]] = v; });
+    if (plan.check(after)) return plan;
+  }
+  throw new Error("장부·입금내역이 다른 기기의 저장과 계속 겹쳐 반영하지 못했습니다. 같은 요청(token)으로 다시 보내면 이어서 맞춥니다.");
+}
+// 입금 한 건이 붙은 장부 청구들 (여러 달 묶음 more 포함) — 앱의 depLinkMonths 와 같다
+const depLinkMonths = (l) => l && l.kind === "ledger" ? [{ ym: String(l.ym), clientId: String(l.clientId) }, ...asList(l.more).map((m) => ({ ym: String(m.ym), clientId: String(m.clientId) }))] : [];
+const entriesOf = (v) => (Array.isArray(v) ? v.map((r, i) => [String(i), r]) : Object.entries(v || {})).filter(([, r]) => r);
+// token 에서 원장 입금 기록 id 를 만든다 — 같은 요청을 다시 보내도 같은 id (Date.now() 와 비슷한 13자리 숫자)
+function tokenEntryId(token, taken) {
+  let h = 2166136261; for (const c of String(token)) { h ^= c.codePointAt(0); h = Math.imul(h, 16777619) >>> 0; }
+  let id = 1e12 + (h % 1e9) * 1000 + (String(token).length % 1000);
+  while (taken && taken.has(String(id))) id++;
+  return id;
 }
 
 function kstToday() { return new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10); }
@@ -1340,8 +1406,12 @@ async function toolLedgerStatus(a, env) {
   if (!/^\d{4}-\d{2}$/.test(month)) return errContent("month 는 YYYY-MM 입니다.");
   if (!name) return errContent("거래처 이름(name)이 필요합니다.");
   if (!["입금완료", "미입금"].includes(status)) return errContent('status 는 "입금완료" 또는 "미입금" 입니다.');
+  // 장부만 「입금완료」로 바꾸면 입금내역의 입금은 미처리로 남아 서로 어긋난다 — 입금을 고르는 deposit_process 로만 완료한다
+  if (status === "입금완료") return errContent("장부만 「입금완료」로 바꾸지 않습니다. 받은 입금을 골라 deposit_process(link.kind \"ledger\", 입금액이 청구액과 1원까지 같을 때) 또는 deposit_batch 로 처리해 주세요.");
   const token = String(a.token || `${Date.now()}`).slice(0, 64), memo = a.memo ? String(a.memo).slice(0, 120) : "";
-  const plan = await safeSectionWrite("ledgers", (d) => {
+  // 장부를 읽을 때 입금내역·미수금도 같이 읽고(세 묶음 rev 를 함께 확인), 바꾸는 것은 장부 한 줄뿐
+  const plan = await moneyWrite((D) => {
+    const d = D.ledgers;
     const L = d && d[month]; const arr = L && L.clients;
     const list = Array.isArray(arr) ? arr.map((r, i) => [String(i), r]) : Object.entries(arr || {});
     let hit = list.find(([, r]) => r && String(r.name || "").trim() === name);
@@ -1350,11 +1420,15 @@ async function toolLedgerStatus(a, env) {
     const [k, cur] = hit;
     if (cur.status === "법인 거래") return errContent("법인 거래 행은 바꾸지 않습니다.");
     if (cur.status === status && !memo) return { done: true, result: { 결과: "변경 없음", 거래처: cur.name, 상태: status } };
+    if (cur.status === "입금완료" && status !== "입금완료") {
+      // 입금이 연결돼 있거나 여러 입금으로 닫은(마감 기록) 청구는 장부만 되돌리면 입금이 「처리완료」로 남아 어긋난다
+      const linked = entriesOf(D.bankDeposits && D.bankDeposits.items).filter(([, x]) => x.status === "done" && depLinkMonths(x.link).some((m) => m.ym === month && m.clientId === String(cur.id)));
+      if (linked.length) return errContent(`이 청구에는 처리완료된 입금 ${linked.length}건이 연결돼 있어 장부만 되돌리지 않습니다. deposit_undo 로 그 입금(${linked.slice(0, 3).map(([, x]) => x.id).join(", ")})을 되돌려 주세요.`);
+      if (cur.settle || /부분 입금/.test(cur.memo || "")) return errContent("여러 입금으로 닫은(부분 입금 마감 기록이 있는) 청구라 서버에서 되돌리지 않습니다. 앱 장부에서 「미입금」으로 되돌려 주세요(쓴 입금이 미수금 원장으로 돌아갑니다).");
+    }
     const row = { ...cur, status, memo: memo ? `${cur.memo ? cur.memo + " / " : ""}${memo}` : (cur.memo || ""), campusToken: token };
-    const key = `${month}/clients/${k}`;
-    const apply = (dd) => { const o = { ...(dd || {}) }; const m = { ...(o[month] || {}) }; const cl = Array.isArray(m.clients) ? [...m.clients] : { ...(m.clients || {}) }; cl[k] = row; m.clients = cl; o[month] = m; return o; };
-    const check = (dd) => { const r = dd && dd[month] && dd[month].clients && dd[month].clients[k]; return !!r && r.campusToken === token; };
-    return { patch: { [key]: row }, apply, check, result: { 결과: "장부 상태 변경", 월: month, 거래처: cur.name, 이전: cur.status, 변경: status, 공급가: toNumber(cur.supply) } };
+    const check = (dd) => { const cl = dd.ledgers && dd.ledgers[month] && dd.ledgers[month].clients; return entriesOf(cl).some(([, r]) => String(r.id) === String(cur.id) && r.campusToken === token); };
+    return { patch: { [`ledgers/${month}/clients/${k}`]: row }, check, result: { 결과: "장부 상태 변경", 월: month, 거래처: cur.name, 이전: cur.status, 변경: status, 공급가: toNumber(cur.supply) } };
   }, env);
   return plan.isError ? plan : textContent(plan.result);
 }
@@ -1697,173 +1771,161 @@ async function unpaidOf(env, name) {
   return { name: n, unpaid: out.slice(0, 12) };
 }
 
+// ── 입금 처리 (입금 → 장부 청구 / 미수금 원장 / 연결 없음) ──
+// 세 묶음을 moneyWrite 한 번으로 함께 쓴다. 장부 청구에 붙일 때는 입금 합계가 청구액과 1원까지 같을 때만 「입금완료」로 바꾼다.
+//   적으면 → 청구는 미입금 그대로(오류로 돌려보냄) · 많으면 → 남는 돈이 있으니 미수금 원장 선입금(link.kind "ar")으로 처리하라고 알린다.
+function ledgerBillFor(D, ym, cid) {
+  const arr = D.ledgers && D.ledgers[ym] && D.ledgers[ym].clients;
+  const hit = entriesOf(arr).find(([, x]) => String(x.id) === cid);
+  return hit ? { k: hit[0], row: hit[1] } : null;
+}
+// 청구 하나를 이 입금들로 닫아도 되는지 — 안 되면 errContent, 되면 { k, row, bill }
+function billCloseCheck(D, ym, cid, client, deps, token) {
+  const hit = ledgerBillFor(D, ym, cid);
+  if (!hit) return errContent(`${ym} 장부에 해당 청구(id=${cid})가 없습니다.`);
+  const { k, row } = hit;
+  if (String(row.name || "").trim() !== client) return errContent(`이 청구는 '${String(row.name || "").trim()}' 거래처입니다. client 를 청구의 거래처와 같게 넣어 주세요.`);
+  if (row.status === "입금완료") return errContent("이미 입금완료된 청구입니다. 이 입금은 다른 청구에 붙이거나 미수금 원장 선입금(link.kind \"ar\")으로 처리해 주세요.");
+  if (row.status !== "미입금") return errContent(`이 청구는 '${row.status}' 상태라 바꾸지 않습니다.`);
+  const others = entriesOf(D.bankDeposits && D.bankDeposits.items).filter(([, x]) => x.status === "done" && x.campusToken !== token && depLinkMonths(x.link).some((m) => m.ym === ym && m.clientId === cid));
+  if (others.length) return errContent(`이 청구에는 이미 처리완료된 입금 ${others.length}건이 붙어 있습니다(장부는 미입금). 앱 입금내역에서 맞춰 주세요.`);
+  const bill = billTotalOf(row), sum = deps.reduce((t, x) => t + Math.round(toNumber(x.amount)), 0);
+  const W = (n) => Math.round(n).toLocaleString("ko-KR");
+  if (!(bill > 0)) return errContent("청구 금액이 0원이라 입금으로 닫지 않습니다.");
+  if (sum < bill) return errContent(`입금 ${W(sum)}원이 청구액 ${W(bill)}원보다 ${W(bill - sum)}원 적어 「입금완료」로 바꾸지 않았습니다(청구는 미입금 그대로). 나머지 입금과 함께 deposit_batch 로 묶거나, 이 입금은 미수금 원장 입금(link.kind "ar")으로 기록해 주세요.`);
+  if (sum > bill) return errContent(`입금 ${W(sum)}원이 청구액 ${W(bill)}원보다 ${W(sum - bill)}원 많아 「입금완료」로 바로 닫지 않았습니다. 남는 돈은 선입금이 되도록 미수금 원장 입금(link.kind "ar")으로 기록한 뒤, 앱 미수금 원장에서 청구를 닫아 주세요.`);
+  return { k, row, bill };
+}
+function depFind(D, id) { const e = entriesOf(D.bankDeposits && D.bankDeposits.items).find(([, x]) => String(x.id) === id); return e ? { k: e[0], dep: e[1] } : null; }
+function arEntriesOf(D, key) { const c = D.clientAR && D.clientAR[key]; return { cur: c || { entries: [] }, list: c ? asList(c.entries) : [] }; }
+
 async function toolDepositProcess(a, env) {
-  const S = env.FIREBASE_DB_SECRET;
   const want = String(a.depositId || ""), client = String(a.client || "").trim();
   const token = String(a.token || `${Date.now()}`).slice(0, 64);
   const link = a.link && typeof a.link === "object" ? a.link : { kind: "none" };
   if (!want) return errContent("depositId 가 필요합니다.");
   if (!client) return errContent("거래처(client)를 정해 주세요.");
-  const bd = await fbGet("/frw/bankDeposits", S);
-  const items = (bd && bd.items) || [];
-  const ent = (Array.isArray(items) ? items.map((r, i) => [String(i), r]) : Object.entries(items)).find(([, r]) => r && String(r.id) === want);
-  if (!ent) return errContent(`입금 id=${want} 이(가) 없습니다.`);
-  const dep = ent[1];
-  if (dep.status === "done") return dep.campusToken === token ? textContent({ 결과: "이미 반영됨" }) : errContent(`이미 처리된 입금입니다 (거래처: ${dep.client || "-"}).`);
-  let finalLink = { kind: "none" };
-  // ① 장부 청구 → 입금완료
-  if (link.kind === "ledger") {
-    const ym = String(link.ym || ""), cid = String(link.clientId || "");
-    const r = await safeSectionWrite("ledgers", (d) => {
-      const arr = d && d[ym] && d[ym].clients;
-      const list = Array.isArray(arr) ? arr.map((x, i) => [String(i), x]) : Object.entries(arr || {});
-      const hit = list.find(([, x]) => x && String(x.id) === cid);
-      if (!hit) return errContent(`${ym} 장부에 해당 청구가 없습니다.`);
-      const [k, cur] = hit;
-      if (cur.status === "입금완료") return { done: true };
-      if (cur.status !== "미입금") return errContent(`이 청구는 '${cur.status}' 상태라 바꾸지 않습니다.`);
-      const row = { ...cur, status: "입금완료", campusToken: token };
-      const apply = (dd) => { const o = { ...(dd || {}) }; const m = { ...(o[ym] || {}) }; const cl = Array.isArray(m.clients) ? [...m.clients] : { ...(m.clients || {}) }; cl[k] = row; m.clients = cl; o[ym] = m; return o; };
-      return { patch: { [`${ym}/clients/${k}`]: row }, apply, check: (dd) => { const x = dd && dd[ym] && dd[ym].clients && dd[ym].clients[k]; return !!x && x.status === "입금완료"; } };
-    }, env);
-    if (r.isError) return r;
-    finalLink = { kind: "ledger", ym, clientId: cid };
-  } else if (link.kind === "ar") {
-    // ② 미수금 원장에 입금 기록
-    const key = fbEsc(client), entryId = Date.now();
-    const r = await safeSectionWrite("clientAR", (d) => {
-      const cur = (d && d[key]) || { entries: [] };
-      const entries = Array.isArray(cur.entries) ? cur.entries : Object.values(cur.entries || {});
-      if (entries.some((e) => e && e.campusToken === token)) return { done: true };
-      const row = { id: entryId, type: "입금", desc: `은행입금 (${dep.name || ""})`, amount: toNumber(dep.amount), date: dep.date, campusToken: token };
-      const next = { ...cur, entries: [...entries, row] };
-      return { patch: { [key]: next }, apply: (dd) => ({ ...(dd || {}), [key]: next }),
-        check: (dd) => { const c = dd && dd[key]; const es = c ? (Array.isArray(c.entries) ? c.entries : Object.values(c.entries || {})) : []; return es.some((e) => e && e.campusToken === token); } };
-    }, env);
-    if (r.isError) return r;
-    finalLink = { kind: "ar", entryId };
-  }
-  // ③ 입금 행 처리완료 + 입금자명→거래처 기억
-  const nmKey = fbEsc(payNorm(dep.name));
-  const r3 = await safeSectionWrite("bankDeposits", (d) => {
-    const its = (d && d.items) || [];
-    const e = (Array.isArray(its) ? its.map((x, i) => [String(i), x]) : Object.entries(its)).find(([, x]) => x && String(x.id) === want);
-    if (!e) return errContent("입금 행이 사라졌습니다.");
-    const [k, cur] = e;
-    if (cur.status === "done") return cur.campusToken === token ? { done: true } : errContent("그 사이 다른 기기에서 처리됐습니다.");
-    const row = { ...cur, status: "done", client, link: finalLink, doneAt: Date.now(), campusToken: token };
-    const patch = { [`items/${k}`]: row }; if (nmKey) patch[`nameMap/${nmKey}`] = client;
-    const apply = (dd) => { const o = { ...(dd || {}) }; const it = Array.isArray(o.items) ? [...o.items] : { ...(o.items || {}) }; it[k] = row; o.items = it; o.nameMap = { ...(o.nameMap || {}), ...(nmKey ? { [nmKey]: client } : {}) }; return o; };
-    return { patch, apply, check: (dd) => { const x = dd && dd.items && dd.items[k]; return !!x && x.campusToken === token; } };
+  if (!["ledger", "ar", "none"].includes(link.kind || "none")) return errContent('link.kind 는 "ledger" · "ar" · "none" 중 하나입니다.');
+  const plan = await moneyWrite((D) => {
+    const f = depFind(D, want);
+    if (!f) return errContent(`입금 id=${want} 이(가) 없습니다.`);
+    const { k: dk, dep } = f;
+    if (dep.status === "done") return dep.campusToken === token ? { done: true, result: { 결과: "이미 반영됨" } } : errContent(`이미 처리된 입금입니다 (거래처: ${dep.client || "-"}).`);
+    const patch = {}, checks = [];
+    let finalLink = { kind: "none" };
+    if (link.kind === "ledger") {
+      const ym = String(link.ym || ""), cid = String(link.clientId || "");
+      const c = billCloseCheck(D, ym, cid, client, [dep], token);
+      if (c.isError) return c;
+      patch[`ledgers/${ym}/clients/${c.k}`] = { ...c.row, status: "입금완료", campusToken: token };
+      checks.push((dd) => { const h = ledgerBillFor(dd, ym, cid); return !!h && h.row.status === "입금완료"; });
+      finalLink = { kind: "ledger", ym, clientId: cid };
+    } else if (link.kind === "ar") {
+      const key = fbEsc(client), { cur, list } = arEntriesOf(D, key);
+      const had = list.find((e) => e.campusToken === token);
+      const entryId = had ? had.id : tokenEntryId(token, new Set(list.map((e) => String(e.id))));
+      if (!had) patch[`clientAR/${key}`] = { ...cur, entries: [...list, { id: entryId, type: "입금", desc: `은행입금 (${dep.name || ""})`, amount: Math.round(toNumber(dep.amount)), date: dep.date, campusToken: token }] };
+      checks.push((dd) => arEntriesOf(dd, key).list.some((e) => String(e.id) === String(entryId)));
+      finalLink = { kind: "ar", entryId };
+    }
+    const nmKey = fbEsc(payNorm(dep.name));
+    patch[`bankDeposits/items/${dk}`] = { ...dep, status: "done", client, link: finalLink, doneAt: Date.now(), campusToken: token };
+    if (nmKey) patch[`bankDeposits/nameMap/${nmKey}`] = client;
+    checks.push((dd) => { const g = depFind(dd, want); return !!g && g.dep.status === "done" && g.dep.campusToken === token; });
+    return { patch, check: (dd) => checks.every((fn) => fn(dd)), result: { 결과: "입금완료 처리", 입금: { 날짜: dep.date, 입금자: dep.name, 금액: toNumber(dep.amount) }, 거래처: client, 연결: finalLink } };
   }, env);
-  if (r3.isError) return r3;
-  return textContent({ 결과: "입금완료 처리", 입금: { 날짜: dep.date, 입금자: dep.name, 금액: toNumber(dep.amount) }, 거래처: client, 연결: finalLink });
+  return plan.isError ? plan : textContent(plan.result);
 }
 
-// 여러 입금 → 한 거래처. 장부 청구 하나에 묶거나(ledger) 입금마다 미수금 원장(ar) 또는 연결 없음(none).
+// 여러 입금 → 한 거래처. 장부 청구 하나에 묶거나(ledger — 합계가 청구액과 1원까지 같을 때만) 입금마다 미수금 원장(ar) 또는 연결 없음(none).
 async function toolDepositBatch(a, env) {
-  const S = env.FIREBASE_DB_SECRET;
-  const ids = (Array.isArray(a.depositIds) ? a.depositIds : []).map(String).slice(0, 200);
+  const ids = [...new Set((Array.isArray(a.depositIds) ? a.depositIds : []).map(String))].slice(0, 200);
   const client = String(a.client || "").trim(), token = String(a.token || `${Date.now()}`).slice(0, 64);
   const link = a.link && typeof a.link === "object" ? a.link : { kind: "none" };
   if (!ids.length) return errContent("선택한 입금이 없습니다.");
   if (!client) return errContent("거래처(client)를 정해 주세요.");
-  const bd = await fbGet("/frw/bankDeposits", S);
-  const all = (Array.isArray(bd && bd.items) ? bd.items : Object.values((bd && bd.items) || {})).filter(Boolean);
-  const deps = ids.map((id) => all.find((x) => String(x.id) === id)).filter(Boolean);
-  if (deps.length !== ids.length) return errContent("선택한 입금 중 없는 건이 있습니다. 새로고침 후 다시 시도해 주세요.");
-  const already = deps.filter((x) => x.status === "done" && x.campusToken !== token);
-  if (already.length) return errContent(`이미 처리된 입금 ${already.length}건이 섞여 있습니다 (${already.map((x) => x.name).slice(0, 3).join(", ")}).`);
-  const total = deps.reduce((t, x) => t + toNumber(x.amount), 0);
-  const linkOf = {};
-  if (link.kind === "ledger") {
-    const ym = String(link.ym || ""), cid = String(link.clientId || "");
-    const r = await safeSectionWrite("ledgers", (d) => {
-      const arr = d && d[ym] && d[ym].clients;
-      const list = Array.isArray(arr) ? arr.map((x, i) => [String(i), x]) : Object.entries(arr || {});
-      const hit = list.find(([, x]) => x && String(x.id) === cid);
-      if (!hit) return errContent(`${ym} 장부에 해당 청구가 없습니다.`);
-      const [k, cur] = hit; if (cur.status === "입금완료") return { done: true };
-      if (cur.status !== "미입금") return errContent(`이 청구는 '${cur.status}' 상태라 바꾸지 않습니다.`);
-      const row = { ...cur, status: "입금완료", campusToken: token };
-      const apply = (dd) => { const o = { ...(dd || {}) }; const m = { ...(o[ym] || {}) }; const cl = Array.isArray(m.clients) ? [...m.clients] : { ...(m.clients || {}) }; cl[k] = row; m.clients = cl; o[ym] = m; return o; };
-      return { patch: { [`${ym}/clients/${k}`]: row }, apply, check: (dd) => { const x = dd && dd[ym] && dd[ym].clients && dd[ym].clients[k]; return !!x && x.status === "입금완료"; } };
-    }, env);
-    if (r.isError) return r;
-    deps.forEach((x) => { linkOf[x.id] = { kind: "ledger", ym, clientId: cid }; });
-  } else if (link.kind === "ar") {
-    const key = fbEsc(client), base = Date.now();
-    const adds = deps.map((x, i) => ({ id: base + i, type: "입금", desc: `은행입금 (${x.name || ""})`, amount: toNumber(x.amount), date: x.date, campusToken: `${token}#${i}` }));
-    const r = await safeSectionWrite("clientAR", (d) => {
-      const cur = (d && d[key]) || { entries: [] };
-      const entries = Array.isArray(cur.entries) ? cur.entries : Object.values(cur.entries || {});
-      if (entries.some((e) => e && e.campusToken === `${token}#0`)) return { done: true };
-      const next = { ...cur, entries: [...entries, ...adds] };
-      return { patch: { [key]: next }, apply: (dd) => ({ ...(dd || {}), [key]: next }),
-        check: (dd) => { const c = dd && dd[key]; const es = c ? (Array.isArray(c.entries) ? c.entries : Object.values(c.entries || {})) : []; return es.some((e) => e && e.campusToken === `${token}#0`); } };
-    }, env);
-    if (r.isError) return r;
-    deps.forEach((x, i) => { linkOf[x.id] = { kind: "ar", entryId: adds[i].id }; });
-  } else deps.forEach((x) => { linkOf[x.id] = { kind: "none" }; });
-  const r3 = await safeSectionWrite("bankDeposits", (d) => {
-    const its = (d && d.items) || [];
-    const ents = Array.isArray(its) ? its.map((x, i) => [String(i), x]) : Object.entries(its);
-    const patch = {}, rows = {};
-    for (const [k, cur] of ents) { if (!cur || !linkOf[cur.id]) continue;
-      if (cur.status === "done" && cur.campusToken !== token) return errContent("그 사이 다른 기기에서 처리된 입금이 있습니다. 새로고침 후 다시 시도해 주세요.");
-      const row = { ...cur, status: "done", client, link: linkOf[cur.id], doneAt: Date.now(), campusToken: token }; patch[`items/${k}`] = row; rows[k] = row; }
-    deps.forEach((x) => { const nk = fbEsc(payNorm(x.name)); if (nk) patch[`nameMap/${nk}`] = client; });
-    const apply = (dd) => { const o = { ...(dd || {}) }; const it = Array.isArray(o.items) ? [...o.items] : { ...(o.items || {}) }; for (const [k, v] of Object.entries(rows)) it[k] = v; o.items = it; return o; };
-    return { patch, apply, check: (dd) => Object.keys(rows).every((k) => dd && dd.items && dd.items[k] && dd.items[k].campusToken === token) };
+  if (!["ledger", "ar", "none"].includes(link.kind || "none")) return errContent('link.kind 는 "ledger" · "ar" · "none" 중 하나입니다.');
+  let total = 0;
+  const plan = await moneyWrite((D) => {
+    const found = ids.map((id) => depFind(D, id));
+    if (found.some((x) => !x)) return errContent("선택한 입금 중 없는 건이 있습니다. 새로고침 후 다시 시도해 주세요.");
+    const deps = found.map((x) => x.dep);
+    if (deps.every((x) => x.status === "done" && x.campusToken === token)) return { done: true, result: { 결과: "이미 반영됨" } };
+    const already = deps.filter((x) => x.status === "done");
+    if (already.length) return errContent(`이미 처리된 입금 ${already.length}건이 섞여 있습니다 (${already.map((x) => x.name).slice(0, 3).join(", ")}).`);
+    total = deps.reduce((t, x) => t + toNumber(x.amount), 0);
+    const patch = {}, checks = [], linkOf = {};
+    if (link.kind === "ledger") {
+      const ym = String(link.ym || ""), cid = String(link.clientId || "");
+      const c = billCloseCheck(D, ym, cid, client, deps, token);
+      if (c.isError) return c;
+      patch[`ledgers/${ym}/clients/${c.k}`] = { ...c.row, status: "입금완료", campusToken: token };
+      checks.push((dd) => { const h = ledgerBillFor(dd, ym, cid); return !!h && h.row.status === "입금완료"; });
+      deps.forEach((x) => { linkOf[x.id] = { kind: "ledger", ym, clientId: cid }; });
+    } else if (link.kind === "ar") {
+      const key = fbEsc(client), { cur, list } = arEntriesOf(D, key);
+      const taken = new Set(list.map((e) => String(e.id))), adds = [];
+      deps.forEach((x, i) => {
+        const tk = `${token}#${i}`, had = list.find((e) => e.campusToken === tk);
+        const id = had ? had.id : tokenEntryId(tk, taken); taken.add(String(id));
+        if (!had) adds.push({ id, type: "입금", desc: `은행입금 (${x.name || ""})`, amount: Math.round(toNumber(x.amount)), date: x.date, campusToken: tk });
+        linkOf[x.id] = { kind: "ar", entryId: id };
+      });
+      if (adds.length) patch[`clientAR/${key}`] = { ...cur, entries: [...list, ...adds] };
+      const want = Object.values(linkOf).map((l) => String(l.entryId));
+      checks.push((dd) => { const have = new Set(arEntriesOf(dd, key).list.map((e) => String(e.id))); return want.every((id) => have.has(id)); });
+    } else deps.forEach((x) => { linkOf[x.id] = { kind: "none" }; });
+    const now = Date.now();
+    found.forEach(({ k, dep }) => { patch[`bankDeposits/items/${k}`] = { ...dep, status: "done", client, link: linkOf[dep.id], doneAt: now, campusToken: token }; });
+    deps.forEach((x) => { const nk = fbEsc(payNorm(x.name)); if (nk) patch[`bankDeposits/nameMap/${nk}`] = client; });
+    checks.push((dd) => ids.every((id) => { const g = depFind(dd, id); return !!g && g.dep.status === "done" && g.dep.campusToken === token; }));
+    return { patch, check: (dd) => checks.every((fn) => fn(dd)), result: { 결과: "일괄 입금완료", 건수: deps.length, 합계: total, 거래처: client, 연결: link.kind === "ledger" ? { 월: link.ym } : (link.kind || "none") } };
   }, env);
-  if (r3.isError) return r3;
-  return textContent({ 결과: "일괄 입금완료", 건수: deps.length, 합계: total, 거래처: client, 연결: link.kind === "ledger" ? { 월: link.ym } : link.kind });
+  return plan.isError ? plan : textContent(plan.result);
 }
 
+// 입금 처리 되돌리기 — 입금을 미처리로, 붙였던 장부 청구(여러 달 묶음 more 포함)는 다른 입금이 안 붙어 있으면 미입금으로, 미수금 원장 기록은 지운다.
+// 부분 입금 마감 기록(settle)에 쓰인 입금은 되돌릴 것이 여러 곳이라 서버에서 하지 않고 앱으로 안내한다.
 async function toolDepositUndo(a, env) {
-  const S = env.FIREBASE_DB_SECRET, want = String(a.depositId || "");
-  const bd = await fbGet("/frw/bankDeposits", S);
-  const all = (Array.isArray(bd && bd.items) ? bd.items : Object.values((bd && bd.items) || {})).filter(Boolean);
-  const dep = all.find((x) => String(x.id) === want);
-  if (!dep) return errContent(`입금 id=${want} 이(가) 없습니다.`);
-  if (dep.status !== "done") return textContent({ 결과: "이미 미처리 상태" });
-  const link = dep.link || {};
-  if (link.kind === "ledger") {
-    const siblings = all.filter((x) => String(x.id) !== want && x.status === "done" && x.link && x.link.kind === "ledger" && x.link.ym === link.ym && String(x.link.clientId) === String(link.clientId));
-    if (!siblings.length) {
-      const r = await safeSectionWrite("ledgers", (d) => {
-        const arr = d && d[link.ym] && d[link.ym].clients;
-        const list = Array.isArray(arr) ? arr.map((x, i) => [String(i), x]) : Object.entries(arr || {});
-        const hit = list.find(([, x]) => x && String(x.id) === String(link.clientId));
-        if (!hit || hit[1].status !== "입금완료") return { done: true };
-        const [k, cur] = hit; const row = { ...cur, status: "미입금" };
-        const apply = (dd) => { const o = { ...(dd || {}) }; const m = { ...(o[link.ym] || {}) }; const cl = Array.isArray(m.clients) ? [...m.clients] : { ...(m.clients || {}) }; cl[k] = row; m.clients = cl; o[link.ym] = m; return o; };
-        return { patch: { [`${link.ym}/clients/${k}`]: row }, apply, check: (dd) => { const x = dd && dd[link.ym] && dd[link.ym].clients && dd[link.ym].clients[k]; return !!x && x.status === "미입금"; } };
-      }, env);
-      if (r.isError) return r;
+  const want = String(a.depositId || "");
+  if (!want) return errContent("depositId 가 필요합니다.");
+  const plan = await moneyWrite((D) => {
+    const f = depFind(D, want);
+    if (!f) return errContent(`입금 id=${want} 이(가) 없습니다.`);
+    const { k: dk, dep } = f;
+    if (dep.status !== "done") return { done: true, result: { 결과: "이미 미처리 상태" } };
+    const link = dep.link || {}, patch = {}, checks = [];
+    const toApp = (why) => errContent(`${why} — 서버에서는 되돌리지 않았습니다(아무것도 바꾸지 않음). 앱 입금내역에서 이 입금의 「되돌리기」를 눌러 주세요.`);
+    if (link.kind === "ledger") {
+      if (link.entryId != null) return toApp("여러 입금으로 청구를 닫을 때(부분 입금 마감 기록) 쓰인 입금입니다");
+      const all = entriesOf(D.bankDeposits && D.bankDeposits.items);
+      const back = [];
+      for (const m of depLinkMonths(link)) {
+        const h = ledgerBillFor(D, m.ym, m.clientId);
+        if (!h) continue;                                    // 청구가 지워졌으면 장부는 그대로
+        if (h.row.settle) return toApp(`${m.ym} 청구에 부분 입금 마감 기록이 있습니다`);
+        const shared = all.some(([, x]) => String(x.id) !== want && x.status === "done" && depLinkMonths(x.link).some((o) => o.ym === m.ym && o.clientId === m.clientId));
+        if (shared || h.row.status !== "입금완료") continue;  // 같은 청구에 다른 입금도 붙어 있으면 입금완료 유지
+        const { campusToken, ...rest } = h.row;
+        patch[`ledgers/${m.ym}/clients/${h.k}`] = { ...rest, status: "미입금" };
+        back.push(m);
+      }
+      checks.push((dd) => back.every((m) => { const h = ledgerBillFor(dd, m.ym, m.clientId); return !h || h.row.status === "미입금"; }));
+    } else if (link.kind === "ar") {
+      const key = fbEsc(String(dep.client || "").trim()), { cur, list } = arEntriesOf(D, key);
+      const eid = String(link.entryId);
+      const used = Object.values(D.ledgers || {}).some((mm) => asList(mm && mm.clients).some((c) => c.settle && asList(c.settle.parts).some((p) => String(p.entryId) === eid)));
+      if (used) return toApp("이 입금의 미수금 원장 기록이 장부 청구를 닫는 데 쓰였습니다");
+      const e = list.find((x) => String(x.id) === eid);
+      if (e && Math.round(Math.abs(toNumber(e.amount))) !== Math.round(toNumber(dep.amount))) return toApp(`미수금 원장 기록 금액(${toNumber(e.amount)})이 입금액(${toNumber(dep.amount)})과 다릅니다`);
+      if (e) patch[`clientAR/${key}`] = { ...cur, entries: list.filter((x) => String(x.id) !== eid) };
+      checks.push((dd) => !arEntriesOf(dd, key).list.some((x) => String(x.id) === eid));
     }
-  } else if (link.kind === "ar") {
-    const key = fbEsc(dep.client || "");
-    const r = await safeSectionWrite("clientAR", (d) => {
-      const cur = d && d[key]; if (!cur) return { done: true };
-      const entries = (Array.isArray(cur.entries) ? cur.entries : Object.values(cur.entries || {})).filter(Boolean);
-      if (!entries.some((e) => String(e.id) === String(link.entryId))) return { done: true };
-      const next = { ...cur, entries: entries.filter((e) => String(e.id) !== String(link.entryId)) };
-      return { patch: { [key]: next }, apply: (dd) => ({ ...(dd || {}), [key]: next }), check: (dd) => { const c = dd && dd[key]; const es = c ? (Array.isArray(c.entries) ? c.entries : Object.values(c.entries || {})) : []; return !es.some((e) => e && String(e.id) === String(link.entryId)); } };
-    }, env);
-    if (r.isError) return r;
-  }
-  const r3 = await safeSectionWrite("bankDeposits", (d) => {
-    const its = (d && d.items) || [];
-    const e = (Array.isArray(its) ? its.map((x, i) => [String(i), x]) : Object.entries(its)).find(([, x]) => x && String(x.id) === want);
-    if (!e) return errContent("입금 행이 사라졌습니다.");
-    const [k, cur] = e; if (cur.status !== "done") return { done: true };
-    const row = { ...cur, status: "pending", client: "", link: null };
-    const apply = (dd) => { const o = { ...(dd || {}) }; const it = Array.isArray(o.items) ? [...o.items] : { ...(o.items || {}) }; it[k] = row; o.items = it; return o; };
-    return { patch: { [`items/${k}`]: row }, apply, check: (dd) => { const x = dd && dd.items && dd.items[k]; return !!x && x.status === "pending"; } };
+    patch[`bankDeposits/items/${dk}`] = { ...dep, status: "pending", client: "", link: null };   // 앱의 되돌리기와 같은 모양
+    checks.push((dd) => { const g = depFind(dd, want); return !!g && g.dep.status === "pending"; });
+    return { patch, check: (dd) => checks.every((fn) => fn(dd)), result: { 결과: "되돌림", 입금자: dep.name, 금액: toNumber(dep.amount), 거래처: dep.client } };
   }, env);
-  if (r3.isError) return r3;
-  return textContent({ 결과: "되돌림", 입금자: dep.name, 금액: toNumber(dep.amount), 거래처: dep.client });
+  return plan.isError ? plan : textContent(plan.result);
 }
 
 async function toolCampusWrite(a, env) {
@@ -3476,7 +3538,7 @@ export async function ecountRelayPush(env, body, dev = "") {
     return { ok: false, recorded: true };
   }
   const inv = ecountRows((body && body.inv) || {}), prod = ecountRows((body && body.prod) || {});
-  const got = { ...buildStockItems(inv, prod), test: false, base: b.base || "" };
+  const got = { ...buildStockItems(inv, prod), test: false, base: (body && body.base) || "" };   // 예전엔 없는 변수 b 를 읽어 매번 실패했다
   return ecountSyncStock(env, label, { got });
 }
 
