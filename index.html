@@ -36981,14 +36981,23 @@ function NewsTab({ darkMode }) {
       try {
         const r = await fetch(`/api/news?feed=${encodeURIComponent(key)}${opts.fresh ? "&fresh=1" : ""}`, { cache: "no-store" });
         const j = await r.json();
-        if (j && j.ok && Array.isArray(j.items)) { newItems = j.items; viaUsed = j.via || ""; setVia(viaUsed); }
+        if (j && j.ok && Array.isArray(j.items)) {
+          newItems = j.items; viaUsed = j.via || ""; setVia(viaUsed);
+          // 서버가 새로 못 받고 마지막으로 받아 둔 뉴스를 준 경우 — 보여 주되 언제 것인지 알린다 (캐시에는 넣지 않아 다음에 다시 시도)
+          if (j.stale) {
+            const at = j.fetchedAt ? new Date(j.fetchedAt) : null;
+            setItems(newItems); setLastFetch(at);
+            setError(`지금은 새 뉴스를 받지 못해 ${at ? at.toLocaleString("ko-KR", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) + "에" : "예전에"} 받아 둔 뉴스를 보여 드려요. 잠시 뒤 새로고침을 눌러 보세요.`);
+            return;
+          }
+        }
         else firstErr = (j && j.error) || `서버 ${r.status}`;
       } catch (e) { firstErr = e.message; }
       if (!newItems) {
         try {
           const res = await fetch(`https://api.rss2json.com/v1/api.json?rss_url=${encodeURIComponent(feed.url)}`);
           const data = await res.json();
-          if (data.status !== "ok") throw new Error(data.message || "Feed load failed");
+          if (data.status !== "ok") throw new Error(/limit/i.test(data.message || "") ? "rss2json 하루 사용량 초과" : "rss2json 응답 없음");
           newItems = (data.items || []).map(it => ({ title: it.title, link: it.link, date: it.pubDate, desc: (it.description || "").replace(/<[^>]+>/g, "").slice(0, 200), source: it.author || "" }));
           viaUsed = "rss2json"; setVia(viaUsed);
         } catch (e) { throw new Error(firstErr || e.message); }
@@ -36997,8 +37006,15 @@ function NewsTab({ darkMode }) {
       setLastFetch(new Date());
       save(cacheKey, { ts: now, items: newItems, via: viaUsed });
     } catch (e) {
-      setError("뉴스를 불러올 수 없습니다: " + e.message);
-      setItems([]);
+      // 새로 못 받았어도 이 기기에 받아 둔 뉴스가 있으면 그걸 보여 준다 (2026-12-16 출처가 모두 막혀 화면이 비던 일)
+      const old = load(`frw_news_${key}`, null);
+      if (old && Array.isArray(old.items) && old.items.length) {
+        setItems(old.items); setLastFetch(old.ts ? new Date(old.ts) : null); setVia(old.via || "");
+        setError(`지금은 새 뉴스를 받지 못해 ${old.ts ? new Date(old.ts).toLocaleString("ko-KR", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) + "에" : "예전에"} 받아 둔 뉴스를 보여 드려요. (${e.message})`);
+      } else {
+        setError("뉴스를 불러올 수 없습니다: " + e.message);
+        setItems([]);
+      }
     } finally {
       setLoading(false);
     }
@@ -37035,11 +37051,13 @@ function NewsTab({ darkMode }) {
       <div className="nw-main" style={{ display: "flex", flexDirection: "column", gap: 16, minWidth: 0 }}>
         {loading ? (
           <div className="card" style={{ textAlign: "center", padding: "40px 24px", color: "var(--text3)", fontSize: 14, display: "flex", alignItems: "center", justifyContent: "center", gap: 8 }}><Icon name="refresh" size={14} style={{ animation: "spin 1.4s linear infinite" }}/>뉴스 불러오는 중...</div>
-        ) : error ? (
+        ) : error && !items.length ? (
           <div style={{ padding: "20px", background: "var(--negative-bg)", borderRadius: 14, color: "var(--negative-text)", fontSize: 13 }}>{error}<div style={{ fontSize: 12, marginTop: 6, color: "var(--text2)" }}>네트워크 또는 외부 RSS 서비스 문제일 수 있습니다. 새로고침 버튼을 눌러보세요.</div></div>
         ) : items.length === 0 ? (
           <div className="card" style={{ textAlign: "center", padding: "40px 24px", color: "var(--text3)", fontSize: 14 }}>표시할 뉴스가 없습니다</div>
         ) : (<>
+          {/* 새로 못 받아 예전에 받아 둔 뉴스를 보여 줄 때 — 기사 위에 노란 안내 한 줄 */}
+          {error && <div role="status" style={{ padding: "12px 16px", background: "var(--warning-bg)", borderRadius: 12, color: "var(--warning-text)", fontSize: 13, lineHeight: 1.5 }}>{error}</div>}
           {/* 큰 기사 하나 */}
           <a href={hero.link} target="_blank" rel="noopener noreferrer" className="card nw-card" style={{ textDecoration: "none", color: "inherit", display: "flex", flexDirection: "column", gap: 10, padding: "22px 24px" }}>
             <span style={{ fontSize: 12, fontWeight: 600, color: "var(--accent-strong)" }}>{FEEDS[feedKey]?.name} · 맨 위 기사</span>
