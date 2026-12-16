@@ -15900,7 +15900,13 @@ function LedgerTab({ ledgers, setLedgers, clientAR = {}, setClientAR, yearlyReve
         const missing = salesHas ? salesClients.filter(sc => sc.total > 0 && !monthClients.some(c => payablesNameMatch(c.name, sc.name))).length : 0;
         const changed = salesHas ? monthClients.filter(c => { const sc = salesOf(c.name); return sc && Math.round(sc.total) !== Math.round(parseFloat(c.total) || 0); }).length : 0;
         const extra = salesHas ? monthClients.filter(c => c.status !== "법인 거래" && !salesOf(c.name)).length : 0;   // 장부에만 있는 거래처 (수기 청구 등)
-        const inSync = salesHas && missing === 0 && changed === 0 && extra === 0;
+        // 반품이 더 많아 합계가 0원 이하인 거래처 — 「판매 현황 기준으로 맞추기」가 청구로 넣지 않는다(마이너스 청구는 받을 돈이 아님).
+        // 그래서 거래처별로는 같아도 이카운트 합계와 장부 청구 합계가 그만큼 다를 수 있다 → 「같아요」라고 하지 않고 이유를 보여 준다 (2026-12-16)
+        const negOnly = salesHas ? salesClients.filter(sc => Math.round(sc.total) < 0 && !monthClients.some(c => payablesNameMatch(c.name, sc.name))) : [];
+        const negSum = negOnly.reduce((a, sc) => a + Math.round(sc.total), 0);
+        const perClientSame = salesHas && missing === 0 && changed === 0 && extra === 0;
+        const inSync = perClientSame && diff === 0;
+        const negExplains = perClientSame && diff !== 0 && negOnly.length > 0 && diff === -negSum;
         return (
           <div className="lg-card lg-note no-print">
             <span style={{ flex: "1 1 260px", minWidth: 0 }}>
@@ -15909,6 +15915,7 @@ function LedgerTab({ ledgers, setLedgers, clientAR = {}, setClientAR, yearlyReve
               : !salesHas ? <span style={{ color: "var(--text3)" }}> · {selectedYM} 판매 엑셀이 아직 없어요 — 판매 현황 탭에 이카운트 판매조회 엑셀을 올리면 여기서 장부와 맞춰 볼 수 있어요</span>
               : <span className="lg-num"> · 이카운트 매출 <b style={{ color: "var(--text1)", fontWeight: 600 }}>{Math.round(salesTotal).toLocaleString()}원</b> ({salesMonth.clientCount}곳 · 전표 {salesMonth.totals.count}건) · 장부 청구 <b style={{ color: "var(--text1)", fontWeight: 600 }}>{Math.round(totalBilled).toLocaleString()}원</b>
                   {inSync ? <span style={{ color: "var(--text2)", fontWeight: 600 }}> · 장부와 같아요</span>
+                  : negExplains ? <span style={{ color: "var(--text2)" }}> · <b style={{ fontWeight: 600 }}>거래처별 금액은 같아요</b> · 차이 {diff > 0 ? "+" : ""}{diff.toLocaleString()}원은 반품이 더 많은 거래처 {negOnly.length}곳({negOnly.slice(0, 3).map(sc => `${sc.name} ${Math.round(sc.total).toLocaleString()}원`).join(", ")}{negOnly.length > 3 ? " …" : ""}) — 마이너스라 장부 청구에 넣지 않았어요</span>
                   : <span style={{ color: "var(--accent-strong)", fontWeight: 600 }}> · 차이 {diff > 0 ? "+" : ""}{diff.toLocaleString()}원{missing ? ` · 장부에 없는 거래처 ${missing}곳` : ""}{changed ? ` · 금액 다른 거래처 ${changed}곳` : ""}{extra ? ` · 장부에만 있는 거래처 ${extra}곳` : ""}</span>}</span>}
             </span>
             {salesHas && (missing > 0 || changed > 0 || extra > 0) && (
