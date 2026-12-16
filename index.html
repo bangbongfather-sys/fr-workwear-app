@@ -16557,6 +16557,34 @@ function ARDetailView({ ledgers, setLedgers, clientAR, setClientAR, darkMode, fo
     setSettlePick(null);
     showToast(`"${c.name}" ${row.ym} 수금 완료${short > 0 ? (mode === "writeoff" ? ` · 차액 ${fmtW(short)}원 수수료·할인` : ` · 잔액 ${fmtW(short)}원 미수금으로`) : ""}`, "success");
   };
+  // 입금으로 다 찬 달 여러 개를 한 번에 닫는다 — 한 달씩 「수금 완료」를 누른 것과 똑같이 applyARSettle 을 차례로 부른다.
+  // 한 입금이 두 달에 걸쳐 쓰이면 앞 달에서 쓴 만큼 줄어든 입금 목록을 다음 달에 넘겨야 「다 쓴 입금」이 바르게 잡히고
+  // 은행 입금 연결도 그 달 청구로 옮겨진다 (한 달씩 누를 때 화면이 다시 그려지며 하던 일을 여기서 그대로 한다)
+  const settleARMany = (c, rows) => {
+    if (!rows.length) return;
+    const total = rows.reduce((s2, r) => s2 + r.total, 0);
+    const used = rows.reduce((s2, r) => s2 + r.picks.reduce((a, pk) => a + pk.take, 0), 0);
+    if (used !== total || rows.some(r => !r.full)) { window.alert("입금으로 다 찬 달만 한꺼번에 닫을 수 있습니다. 화면을 새로 고친 뒤 다시 해 주세요."); return; }
+    const lines = [
+      `"${c.name}" ${rows[0].ym}${rows.length > 1 ? ` ~ ${rows[rows.length - 1].ym}` : ""} 청구 ${rows.length}건을 한꺼번에 입금완료로 처리합니다.`, "",
+      ...rows.map(r => `· ${r.ym} 청구 ${fmtW(r.total)}원`),
+      "", `· 청구 합계 ${fmtW(total)}원 = 원장 입금에서 쓰는 돈 ${fmtW(used)}원 (1원까지 같음)`,
+      "· 미수금 잔액은 그대로입니다 (청구가 빠지는 만큼 입금도 빠집니다)",
+      "· 각 달은 한 달씩 「수금 완료」를 누른 것과 똑같이 처리되고, 장부에서 달마다 따로 되돌릴 수 있어요",
+      "", "계속할까요?",
+    ];
+    if (!window.confirm(lines.join("\n"))) return;
+    let entries = (c.entries || []).map(e => ({ ...e }));
+    rows.forEach(r => {
+      applyARSettle({ name: c.name, row: r, picks: r.picks, mode: "exact", entries }, { setLedgers, setClientAR, setBankDeposits });
+      const takeOf = new Map(r.picks.map(pk => [pk.id, pk.take]));
+      entries = entries.flatMap(e => { if (!takeOf.has(e.id)) return [e]; const rest = Math.round(Math.abs(parseFloat(e.amount) || 0)) - takeOf.get(e.id); return rest > 0 ? [{ ...e, amount: rest }] : []; });
+    });
+    setSettlePick(null);
+    showToast(`"${c.name}" ${rows.length}개월(${rows[0].ym}${rows.length > 1 ? `~${rows[rows.length - 1].ym}` : ""}) 수금 완료 · ${fmtW(total)}원`, "success");
+  };
+  // 거래처별 「누적으로 보기」 펼침
+  const [arCumOpen, setArCumOpen] = useState(() => new Set());
   const [editArDraft, setEditArDraft] = useState(null);
   const [showPaidHistory, setShowPaidHistory] = useState(() => new Set()); // 완납 내역 펼친 거래처 목록
 
@@ -16914,8 +16942,82 @@ function ARDetailView({ ledgers, setLedgers, clientAR, setClientAR, darkMode, fo
                   </button>
                 </div>
 
-                {!picking && (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {!picking && (() => {
+                  // 맞춤 요약 — 입금 합계가 앞에서부터 몇 달 청구 합계와 1원까지 같은지
+                  const fullRows = []; for (const m of plan.months) { if (!m.full) break; fullRows.push(m); }
+                  const fullSum = fullRows.reduce((s2, m) => s2 + m.total, 0);
+                  const next = plan.months[fullRows.length] || null;
+                  const allSum = plan.months.reduce((s2, m) => s2 + m.total, 0);
+                  const over = plan.paySum - allSum;                           // 모든 청구를 채우고 남는 돈(선입금)
+                  const restRows = plan.months.slice(fullRows.length);
+                  const restSum = restRows.reduce((s2, m) => s2 + (m.total - m.filled), 0);
+                  const span = (rows) => rows.length ? (rows.length > 1 ? `${rows[0].ym} ~ ${rows[rows.length - 1].ym}` : rows[0].ym) : "";
+                  const exact = fullRows.length > 0 && plan.paySum === fullSum;
+                  const cumOpen = arCumOpen.has(c.name);
+                  let cumBill = 0, cumPaid = 0;
+                  return (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                      <div role="status" className="lg-num" style={{ padding: "12px 14px", borderRadius: 12, background: exact ? "var(--positive-bg)" : "var(--surface)", border: exact ? "none" : "1px solid var(--border)", display: "flex", flexDirection: "column", gap: 4 }}>
+                        <div style={{ fontSize: 14, fontWeight: 700, color: exact ? "var(--positive-text)" : "var(--text1)", display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          {exact ? <>✓ 1원까지 딱 맞아요</>
+                            : over > 0 ? <>모든 청구를 채우고 {fmtW(over)}원이 남아요</>
+                            : fullRows.length === 0 ? <>아직 다 찬 달이 없어요</>
+                            : <>{span(fullRows)} 은 다 찼고, {next.ym} 청구가 {fmtW(next.total - next.filled)}원 모자라요</>}
+                        </div>
+                        <div style={{ fontSize: 13, color: "var(--text2)" }}>
+                          부분 입금 합계 <b style={{ color: "var(--text1)" }}>{fmtW(plan.paySum)}원</b>
+                          {fullRows.length > 0 && <> {exact ? "=" : over > 0 ? ">" : "→"} {span(fullRows)} 청구 합계 <b style={{ color: "var(--text1)" }}>{fmtW(fullSum)}원</b></>}
+                          {!exact && next && next.filled > 0 && <> + {next.ym} 일부 {fmtW(next.filled)}원</>}
+                          {exact && <> · 차이 0원</>}
+                        </div>
+                        {restRows.length > 0 && (
+                          <div style={{ fontSize: 12, color: "var(--text3)" }}>
+                            아직 받을 돈: {span(restRows)} {restRows.length}건 · <b style={{ color: "var(--accent-strong)" }}>{fmtW(restSum)}원</b>
+                          </div>
+                        )}
+                        {over > 0 && <div style={{ fontSize: 12, color: "var(--text3)" }}>남는 돈은 원장에 선입금으로 남아요</div>}
+                        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 4 }}>
+                          {fullRows.length > 1 && (
+                            <button type="button" onClick={() => settleARMany(c, fullRows)} className="btn-primary lg-btn lg-sm" style={{ whiteSpace: "normal", height: "auto", minHeight: 40, padding: "6px 14px" }}>
+                              다 찬 {fullRows.length}개월 한꺼번에 수금 완료 ({span(fullRows)})
+                            </button>
+                          )}
+                          <button type="button" onClick={() => setArCumOpen(prev => { const n2 = new Set(prev); n2.has(c.name) ? n2.delete(c.name) : n2.add(c.name); return n2; })}
+                            className="lg-btn lg-sm" aria-expanded={cumOpen}>{cumOpen ? "누적 표 접기" : "누적으로 맞춰 보기"}</button>
+                        </div>
+                      </div>
+                      {cumOpen && (
+                        <div style={{ overflowX: "auto", borderRadius: 12, background: "var(--surface)" }}>
+                          <table className="lg-num" style={{ display: "table", width: "100%", minWidth: 0, tableLayout: "auto", borderCollapse: "collapse", fontSize: 12.5 }}>
+                            <thead><tr style={{ color: "var(--text3)", textAlign: "right" }}>
+                              <th style={{ textAlign: "left", padding: "8px 10px", fontWeight: 600 }}>달</th>
+                              <th style={{ padding: "8px 10px", fontWeight: 600, textAlign: "right" }}>청구</th>
+                              <th style={{ padding: "8px 10px", fontWeight: 600, textAlign: "right" }}>누적 청구</th>
+                              <th style={{ padding: "8px 10px", fontWeight: 600, textAlign: "right" }}>누적 입금</th>
+                              <th style={{ padding: "8px 10px", fontWeight: 600, textAlign: "right" }}>차이</th>
+                            </tr></thead>
+                            <tbody>
+                              {plan.months.map(m => {
+                                cumBill += m.total; cumPaid += m.filled;
+                                const gap = cumPaid - cumBill;   // 0 이면 여기까지 딱 맞음, 마이너스면 모자람
+                                const hit = cumBill === plan.paySum;
+                                return (
+                                  <tr key={m.ym + m.id} style={{ borderTop: "1px solid var(--divider)", background: hit ? "var(--positive-bg)" : undefined, textAlign: "right" }}>
+                                    <td style={{ textAlign: "left", padding: "8px 10px", fontWeight: 700, color: "var(--text1)", whiteSpace: "nowrap" }}>{m.ym}</td>
+                                    <td style={{ padding: "8px 10px", color: "var(--text2)" }}>{fmtW(m.total)}</td>
+                                    <td style={{ padding: "8px 10px", color: "var(--text1)", fontWeight: 600 }}>{fmtW(cumBill)}</td>
+                                    <td style={{ padding: "8px 10px", color: "var(--text2)" }}>{fmtW(cumPaid)}</td>
+                                    <td style={{ padding: "8px 10px", fontWeight: 700, whiteSpace: "nowrap", color: gap === 0 ? "var(--positive-text)" : "var(--accent-strong)" }}>
+                                      {gap === 0 ? (hit ? "0 · 입금 합계와 같음" : "0") : `${fmtW(gap)}`}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                          <div className="lg-hint" style={{ padding: "6px 10px 10px" }}>누적 청구가 부분 입금 합계({fmtW(plan.paySum)}원)와 같은 줄이 초록색이에요. 그 달까지 입금으로 딱 맞게 닫을 수 있어요.</div>
+                        </div>
+                      )}
                     {plan.months.map((m, mi) => {
                       const pct = Math.round(m.filled / m.total * 100);
                       return (
@@ -16944,7 +17046,8 @@ function ARDetailView({ ledgers, setLedgers, clientAR, setClientAR, darkMode, fo
                       </div>
                     )}
                   </div>
-                )}
+                  );
+                })()}
 
                 {picking && pickView && (
                   <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
