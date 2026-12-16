@@ -111,10 +111,18 @@ const TOOLS = [
   },
   {
     name: "get_business_section",
-    description: "앱의 모든 데이터 탭 원본을 조회합니다. (단가 계산기의 등급 단가는 get_pricing이 더 정확)",
+    description: "앱의 모든 데이터 탭 원본을 조회합니다. (단가 계산기의 등급 단가는 get_pricing이 더 정확) " +
+      "자료가 크면 응답이 잘리므로 month·client·from·to·q 로 나눠 조회하세요 — 예: 장부 12월만 {section:\"ledgers\", month:\"2026-12\"}, " +
+      "한 거래처의 여러 달 {section:\"ledgers\", month:\"2026-06~2026-12\", client:\"다인\"}, 12/10 입금 {section:\"bankDeposits\", from:\"2026-12-10\", to:\"2026-12-10\"}. " +
+      "잘렸을 때는 응답 끝에 나눠 보는 방법과 있는 달 목록이 나옵니다.",
     inputSchema: {
       type: "object",
       properties: {
+        month: { type: "string", description: "달 거르기 — \"2026-12\" 또는 \"2026-06~2026-12\". 장부는 그 달 장부, 입금내역·미수금·그 밖의 목록은 날짜가 그 달인 것" },
+        client: { type: "string", description: "거래처 이름 일부 (띄어쓰기·(주)·주식회사 무시). 장부 줄·입금자/거래처·미수금 거래처로 거름" },
+        from: { type: "string", description: "시작 날짜 YYYY-MM-DD (입금내역·미수금 기록·목록의 date 로 거름)" },
+        to: { type: "string", description: "끝 날짜 YYYY-MM-DD" },
+        q: { type: "string", description: "아무 낱말 — 그 낱말이 들어간 항목만 (목록형 자료)" },
         section: {
           type: "string",
           enum: ALLOWED_SECTIONS,
@@ -344,6 +352,11 @@ const TOOLS = [
         slot: { type: "string", description: "list_backups 의 슬롯명 (예: 2026-08-30_08)" },
         section: { type: "string", enum: ALLOWED_SECTIONS },
         summaryOnly: { type: "boolean", description: "products 전용: 제품별 {id,name,specs수,specNames} 만 반환" },
+        month: { type: "string", description: "달 거르기 — \"2026-12\" 또는 \"2026-06~2026-12\" (get_business_section 과 같음)" },
+        client: { type: "string", description: "거래처 이름 일부" },
+        from: { type: "string", description: "시작 날짜 YYYY-MM-DD" },
+        to: { type: "string", description: "끝 날짜 YYYY-MM-DD" },
+        q: { type: "string", description: "아무 낱말" },
       },
       required: ["slot", "section"],
     },
@@ -764,17 +777,15 @@ async function toolGetBackupSection(args, env) {
       data = data.map((p) => (p && p.image) ? { ...p, image: "(이미지 생략)" } : p);
     }
   }
-  let text = JSON.stringify(data, null, 2);
-  if (text.length > 60000) text = text.slice(0, 60000) + "\n... (잘림 — 데이터가 너무 큼)";
-  return { content: [{ type: "text", text }] };
+  return sectionText(section, data, { month: args.month, client: args.client, from: args.from, to: args.to, q: args.q });
 }
 
 async function toolGetSection(args, env) {
-  const section = String(args.section || "");
+  let section = String(args.section || "");
   // 배포 확인용 마커 — 어떤 커밋이 라이브인지 원격에서 검증 (Claude가 배포 상태 점검에 사용)
   if (section === "_version") {
     // 배포 확인용 — 앱(index.html)만 바뀐 커밋은 자동 배포가 안 걸리는 경우가 있어, 앱을 고칠 때 이 값을 같이 올려 배포를 확실히 한다
-    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-16-ar1", note: "미수금: 맞춤 요약 · 누적 표 · 다 찬 달 한꺼번에 수금 완료" }) }] };
+    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-16-mcp1", note: "조회: 달·거래처·날짜 거르기 · 압축 응답 · 잘림 안내" }) }] };
   }
   // 뉴스 탭 진단 — "_news:피드" (캐시 사용) · "_news:피드:fresh" (출처를 새로 시도). 어느 출처로 받았는지·실패 이유·첫 기사 제목 몇 개
   if (section.startsWith("_news:")) {
@@ -998,6 +1009,13 @@ async function toolGetSection(args, env) {
     let a; try { a = JSON.parse(section.slice(8)); } catch { return errContent("_intake 인자 JSON 이 잘못됐습니다."); }
     return await toolRecordIntake(a || {}, env);
   }
+  // 거르기 인자 — 도구 목록이 예전 것이라 month 등을 못 넘길 때는 section 에 "ledgers:{\"month\":\"2026-12\"}" 로 붙여도 된다
+  let filt = { month: args.month, client: args.client, from: args.from, to: args.to, q: args.q };
+  const cm = section.match(/^([A-Za-z]+):(\{[\s\S]*\})$/);
+  if (cm && ALLOWED_SECTIONS.includes(cm[1])) {
+    try { filt = { ...filt, ...JSON.parse(cm[2]) }; } catch { return errContent(`거르기 인자 JSON 이 잘못됐습니다: ${cm[2].slice(0, 80)}`); }
+    section = cm[1];
+  }
   if (!ALLOWED_SECTIONS.includes(section)) {
     return errContent(`허용되지 않은 섹션: "${section}". 가능: ${ALLOWED_SECTIONS.join(", ")}`);
   }
@@ -1006,8 +1024,75 @@ async function toolGetSection(args, env) {
   if (section === "products" && Array.isArray(data)) {
     data = data.map((p) => (p && p.image) ? { ...p, image: "(이미지 생략)" } : p);
   }
-  let text = JSON.stringify(data, null, 2);
-  if (text.length > 60000) text = text.slice(0, 60000) + "\n... (잘림 — 데이터가 너무 큼)";
+  return sectionText(section, data, filt);
+}
+
+// ── 조회 거르기 (2026-12-16) — 장부가 커져 응답 한도(6만 자)를 넘으면 9월 이후가 잘려 프로젝트에서 맞춰 보기가 안 되던 일 ──
+// month·client·from·to·q 로 필요한 부분만 돌려준다. 자료는 줄바꿈 없이(압축) 보내 같은 한도에 두 배 가까이 담는다.
+const sNorm = (v) => String(v || "").replace(/\(주\)|（주）|㈜|주식회사/g, "").replace(/[\s()（）\[\],.·]/g, "").toLowerCase();
+function monthRange(m) {
+  const t = String(m || "").trim(); if (!t) return null;
+  const [a, b] = t.split(/~|\.\.|–/).map((x) => x.trim());
+  if (!/^\d{4}-\d{2}$/.test(a) || (b && !/^\d{4}-\d{2}$/.test(b))) return { bad: t };
+  return { a, b: b || a };
+}
+function sectionFilter(section, data, f) {
+  const mr = monthRange(f.month);
+  if (mr && mr.bad) throw new Error(`month 형식이 잘못됐습니다: "${mr.bad}" (예: 2026-12 또는 2026-06~2026-12)`);
+  const cn = f.client ? sNorm(f.client) : "";
+  const q = f.q ? String(f.q).toLowerCase() : "";
+  const from = f.from ? String(f.from) : "", to = f.to ? String(f.to) : "";
+  const inMonth = (ym) => !mr || (ym >= mr.a && ym <= mr.b);
+  const dateOk = (d) => { d = String(d || ""); if (mr && !inMonth(d.slice(0, 7))) return false; if (from && d.slice(0, 10) < from) return false; if (to && d.slice(0, 10) > to) return false; return true; };
+  const anyDate = (x) => (x && (x.date || x.orderDate || x.dueDate || x.paidDate || x.createdAt || x.at)) || "";
+  const textOk = (x) => !q || JSON.stringify(x).toLowerCase().includes(q);
+  const clientOk = (x, ...names) => !cn || names.some((n) => sNorm(n).includes(cn)) || (!names.length && sNorm(JSON.stringify(x)).includes(cn));
+  const list = (v) => (Array.isArray(v) ? v : Object.values(v || {})).filter(Boolean);
+  if (section === "ledgers") {
+    const out = {};
+    for (const [ym, m] of Object.entries(data || {})) {
+      if (!/^\d{4}-\d{2}$/.test(ym)) { if (!mr && !cn) out[ym] = m; continue; }
+      if (!inMonth(ym)) continue;
+      const cs = list(m && m.clients).filter((c) => clientOk(c, c.name) && textOk(c));
+      if (cn && !cs.length) continue;
+      out[ym] = { ...(m || {}), clients: cs };
+    }
+    return out;
+  }
+  if (section === "bankDeposits") {
+    const items = list(data && data.items).filter((x) => dateOk(x.date) && clientOk(x, x.name, x.client, x.memo) && textOk(x));
+    return { items, 건수: items.length, 합계: items.reduce((a, x) => a + (Number(x.amount) || 0), 0) };
+  }
+  if (section === "clientAR") {
+    const out = {};
+    for (const [name, v] of Object.entries(data || {})) {
+      if (cn && !sNorm(name).includes(cn)) continue;
+      const es = list(v && v.entries).filter((e) => dateOk(e.date) && textOk(e));
+      if ((mr || from || to || q) && !es.length) continue;
+      out[name] = { ...(v || {}), entries: es };
+    }
+    return out;
+  }
+  // 그 밖의 목록 — 날짜 칸이 있으면 날짜로, 거래처·낱말은 내용 전체에서
+  const keep = (x) => (!(mr || from || to) || dateOk(anyDate(x))) && clientOk(x) && textOk(x);
+  if (Array.isArray(data)) return data.filter((x) => x && keep(x));
+  if (data && typeof data === "object") {
+    const vals = Object.entries(data);
+    if (vals.length && vals.every(([, v]) => v && typeof v === "object")) return Object.fromEntries(vals.filter(([, v]) => keep(v)));
+  }
+  return data;
+}
+function sectionText(section, data, f = {}) {
+  const filtered = !!(f.month || f.client || f.from || f.to || f.q);
+  if (filtered) { try { data = sectionFilter(section, data, f); } catch (e) { return errContent(e.message); } }
+  let text = JSON.stringify(data);
+  if (text.length > 60000) {
+    const months = section === "ledgers" ? Object.keys(data || {}).filter((k) => /^\d{4}-\d{2}$/.test(k)).sort() : [];
+    text = text.slice(0, 60000) + `\n... (잘림 — 자료가 ${Math.round(text.length / 1000)}천 자로 한도 6만 자를 넘음. ` +
+      `month·client·from·to·q 로 나눠 조회하세요. 예: {section:"${section}", month:"2026-12"}` +
+      (months.length ? ` · 있는 달: ${months.join(", ")}` : "") +
+      ` · 도구 목록이 예전 것이면 section 에 "${section}:{\"month\":\"2026-12\"}" 처럼 붙여도 됩니다)`;
+  }
   return { content: [{ type: "text", text }] };
 }
 
