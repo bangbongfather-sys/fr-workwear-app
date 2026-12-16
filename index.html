@@ -2623,6 +2623,32 @@ function useViewState(key, init, { revive } = {}) {
   }, [k, v]);
   return [v, setV];
 }
+// ─── 사이드바 ↔ 화면 하위 탭 연결 ───
+// 하위 탭 상태는 화면마다 제 안에 있다. 사이드바는 ① 지금 하위 탭을 알아야 하고(점 표시) ② 눌렀을 때 바꿔야 한다.
+// 화면은 useSbSub 로 지금 값을 알리고, 사이드바는 request 로 부탁한다. 화면이 아직 안 열렸으면 부탁을 맡겨 두었다가 열릴 때 꺼낸다.
+const SB_SUB = (() => {
+  const cur = {}, pend = {}, subs = new Set();
+  return {
+    cur,
+    report(tab, id) { if (cur[tab] === id) return; cur[tab] = id; subs.forEach(f => { try { f(); } catch {} }); },
+    request(tab, id) { pend[tab] = id; window.dispatchEvent(new CustomEvent("frw-sb-sub", { detail: { tab, id } })); },
+    take(tab) { const v = pend[tab]; delete pend[tab]; return v; },
+    on(f) { subs.add(f); return () => { subs.delete(f); }; },
+  };
+})();
+function useSbSub(tab, sub, setSub) {
+  const pane = React.useContext(PaneCtx);
+  const main = pane !== "side"; // 서브창은 사이드바와 따로 논다
+  const setRef = React.useRef(setSub); setRef.current = setSub;
+  React.useEffect(() => { if (main) SB_SUB.report(tab, sub); }, [tab, sub, main]);
+  React.useLayoutEffect(() => {
+    if (!main) return;
+    const p = SB_SUB.take(tab); if (p != null) setRef.current(p);
+    const h = e => { if (e.detail && e.detail.tab === tab) { SB_SUB.take(tab); setRef.current(e.detail.id); } };
+    window.addEventListener("frw-sb-sub", h);
+    return () => window.removeEventListener("frw-sb-sub", h);
+  }, [tab, main]);
+}
 // 첫 실행 시 이미 localStorage에 들어 있는 큰 값을 IndexedDB로 옮겨 공간을 비운다.
 // (이걸 안 하면 다른 작은 값 저장이 계속 실패한 채로 남는다)
 (function migrateBigLocalStorage() {
