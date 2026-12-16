@@ -3,13 +3,15 @@
 // 구글 뉴스는 Cloudflare 서버에서 오는 요청을 503 으로 막을 때가 많다 → 출처를 차례로 시도한다:
 //   ① 네이버 뉴스 검색 API (시크릿 NAVER_CLIENT_ID · NAVER_CLIENT_SECRET 이 있을 때만, 한국어 피드)
 //   ② 구글 뉴스 RSS (브라우저처럼 요청)   ③ 빙 뉴스 RSS (같은 검색어)   ④ rss2json 경유 구글 뉴스
+//   ⑤ 국내 언론사 RSS 직접(연합뉴스·한국경제 — 검색어 대신 주제 낱말로 거름, 한국어 피드만)  (2026-12-16 구글 503·빙 0건·rss2json 하루 한도가 겹쳐 뉴스가 비던 일)
+//   ⑥ 다 안 되면 마지막으로 받아 둔 결과(최대 7일)를 「예전 뉴스」 표시와 함께 돌려준다
 // 아무 주소나 대신 받아 주지 않게 피드(검색어)는 여기 정한 것만.
 //   GET /api/news?feed=ko-economy[&fresh=1] → { ok, feed, via, items:[{ title, link, date, source, desc }], fetchedAt, tried }
 // 성공한 결과는 30분 동안 Cloudflare 캐시에 둔다.
 export const NEWS_FEEDS = {
-  "ko-economy": { q: "경제 OR 제조업 OR 수출", naver: "제조업 수출 경제", lang: "ko" },
-  "fr-safety": { q: "방염 OR 난연 OR 방화복 OR 소방복 OR 산업안전", naver: "방염복 산업안전", lang: "ko" },
-  "fr-industry": { q: "조선 OR 플랜트 OR 석유화학 안전", naver: "조선 플랜트 석유화학 안전", lang: "ko" },
+  "ko-economy": { q: "경제 OR 제조업 OR 수출", naver: "제조업 수출 경제", lang: "ko", press: ["https://www.yna.co.kr/rss/economy.xml", "https://www.hankyung.com/feed/economy"], kw: null },
+  "fr-safety": { q: "방염 OR 난연 OR 방화복 OR 소방복 OR 산업안전", naver: "방염복 산업안전", lang: "ko", press: ["https://www.yna.co.kr/rss/news.xml", "https://www.hankyung.com/feed/all-news", "https://www.yna.co.kr/rss/society.xml"], kw: /방염|난연|방화복|소방복|안전복|보호복|작업복|산업안전|중대재해|산재|화재|소방/ },
+  "fr-industry": { q: "조선 OR 플랜트 OR 석유화학 안전", naver: "조선 플랜트 석유화학 안전", lang: "ko", press: ["https://www.yna.co.kr/rss/industry.xml", "https://www.yna.co.kr/rss/economy.xml", "https://www.hankyung.com/feed/all-news"], kw: /조선|플랜트|석유화학|정유|화학|제철|철강|발전소|LNG|해양/ },
   "global-fr": { q: "flame resistant workwear OR FR clothing", lang: "en" },
 };
 const BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
@@ -57,11 +59,32 @@ async function viaBing(f) {
   if (!r.ok) throw new Error(`빙 ${r.status}`);
   return parseRss(await r.text());
 }
+// 국내 언론사 RSS — 여러 곳을 한꺼번에 받아 합치고, 주제 낱말(kw)이 있으면 제목·요약에 그 낱말이 든 기사만 남긴다
+async function viaPress(f) {
+  if (!f.press || !f.press.length) return null;
+  const errs = [];
+  const lists = await Promise.all(f.press.map(async (u) => {
+    try {
+      const r = await fetch(u, { headers: { "User-Agent": BROWSER_UA, "Accept": "application/rss+xml, application/xml;q=0.9, */*;q=0.8", "Accept-Language": "ko-KR,ko;q=0.9" } });
+      if (!r.ok) { errs.push(`${host(u)} ${r.status}`); return []; }
+      return parseRss(await r.text()).map(it => ({ ...it, source: it.source || pressName(u) }));
+    } catch (e) { errs.push(`${host(u)} 연결 실패`); return []; }
+  }));
+  const seen = new Set(), out = [];
+  for (const it of lists.flat()) {
+    if (f.kw && !f.kw.test(`${it.title} ${it.desc}`)) continue;
+    const k = it.title.replace(/\s+/g, ""); if (seen.has(k)) continue; seen.add(k); out.push(it);
+  }
+  out.sort((a, b) => (Date.parse(b.date) || 0) - (Date.parse(a.date) || 0));
+  if (!out.length && errs.length === f.press.length) throw new Error(`언론사 RSS ${errs.join(", ")}`);
+  return out.slice(0, 40);
+}
+const pressName = (u) => /yna\.co\.kr/.test(u) ? "연합뉴스" : /hankyung\.com/.test(u) ? "한국경제" : host(u);
 async function viaRss2json(f) {
   const loc = f.lang === "en" ? "hl=en-US&gl=US&ceid=US:en" : "hl=ko&gl=KR&ceid=KR:ko";
   const r = await fetch(`https://api.rss2json.com/v1/api.json?rss_url=${encodeURIComponent(`https://news.google.com/rss/search?q=${encodeURIComponent(f.q)}&${loc}`)}`);
   const j = await r.json().catch(() => ({}));
-  if (j.status !== "ok") throw new Error(`rss2json ${j.message || r.status}`);
+  if (j.status !== "ok") throw new Error(/limit/i.test(j.message || "") ? "rss2json 하루 사용량 초과" : `rss2json ${r.status}`);
   return (j.items || []).map(it => ({ title: stripHtml(it.title), link: it.link, date: it.pubDate, source: it.author || "", desc: stripHtml(it.description).slice(0, 200) }));
 }
 export async function newsFeed(feedKey, { fresh = false, env = {} } = {}) {
@@ -69,17 +92,23 @@ export async function newsFeed(feedKey, { fresh = false, env = {} } = {}) {
   if (!f) return { ok: false, error: "없는 뉴스 묶음입니다" };
   const cache = typeof caches !== "undefined" ? caches.default : null;
   const ck = new Request(`https://nj-news-cache.local/v2/${feedKey}`);
+  const lastK = new Request(`https://nj-news-cache.local/v2-last/${feedKey}`);   // 마지막 성공 결과 — 모든 출처가 막힐 때 대신 보여 줌 (7일)
   if (cache && !fresh) { const hit = await cache.match(ck); if (hit) return await hit.json(); }
   const tried = [];
-  for (const [via, fn] of [["naver", viaNaver], ["google", viaGoogle], ["bing", viaBing], ["rss2json", viaRss2json]]) {
+  for (const [via, fn] of [["naver", viaNaver], ["google", viaGoogle], ["bing", viaBing], ["press", viaPress], ["rss2json", viaRss2json]]) {
     try {
       const items = await fn(f, env);
       if (items == null) continue;                       // 이 출처는 안 씀(키 없음)
       if (!items.length) { tried.push(`${via}: 0건`); continue; }
       const out = { ok: true, feed: feedKey, via, items, fetchedAt: new Date().toISOString(), tried };
-      if (cache) await cache.put(ck, new Response(JSON.stringify(out), { headers: { "Content-Type": "application/json", "Cache-Control": "max-age=1800" } }));
+      if (cache) {
+        await cache.put(ck, new Response(JSON.stringify(out), { headers: { "Content-Type": "application/json", "Cache-Control": "max-age=1800" } }));
+        await cache.put(lastK, new Response(JSON.stringify(out), { headers: { "Content-Type": "application/json", "Cache-Control": "max-age=604800" } }));
+      }
       return out;
     } catch (e) { tried.push(e && e.message || String(e)); }
   }
-  return { ok: false, error: `뉴스 출처가 모두 응답하지 않아요 (${tried.join(" · ")})`, tried };
+  const msg = `뉴스 출처가 모두 응답하지 않아요 (${tried.join(" · ")})`;
+  if (cache) { const last = await cache.match(lastK); if (last) { const j = await last.json(); return { ...j, stale: true, staleReason: msg, tried }; } }
+  return { ok: false, error: msg, tried };
 }
