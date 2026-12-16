@@ -23,7 +23,7 @@ import { fileURLToPath } from "node:url";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 
-const VERSION = "2026-12-08-login2";
+const VERSION = "2026-12-16-pwnotice";
 // 기다리는 시간(시험 때만 줄인다): 인증번호 기다림 횟수(1.5초마다), 첫 화면 「판매조회」 기다림(ms)
 const AUTH_POLLS = Number(process.env.NJ_AUTH_POLLS) || 176, HOME_WAIT = Number(process.env.NJ_HOME_WAIT) || 40000;
 const GH = !!process.env.GITHUB_ACTIONS;   // GitHub Actions 에서 도는 중
@@ -455,9 +455,23 @@ try {
     //   그 사이 잠깐 칸이 없다(2026-11-19 이걸 성공으로 잘못 보고 세 번 실패). 주소가 로그인 화면을 벗어났는지로 판단한다.
     let extra = false, inside = 0;
     let retried = 0;
+    // 「비밀번호 정기 변경 및 관련정보 알림」(3개월마다 바꾸라는 안내) 창 — 「다음에변경」을 눌러 넘긴다. 비밀번호는 절대 바꾸지 않는다.
+    //   (2026-12-16 12:41·12:42 GitHub: 로그인 뒤 이 창이 떠서 로그인 화면에 머물러 실패)
+    let pwLater = 0;
+    const skipPwNotice = async (txt) => {
+      if (pwLater >= 3 || !/비밀번호\s*정기\s*변경/.test(txt == null ? await bodyText() : txt)) return false;
+      const b = await findVisible(["button:has-text('다음에변경')", "a:has-text('다음에변경')", "[role=button]:has-text('다음에변경')", "button:has-text('다음에 변경')", "a:has-text('다음에 변경')", "[role=button]:has-text('다음에 변경')"]);
+      if (!b) return false;
+      pwLater++;
+      await b.click().catch(() => {});
+      steps.push({ name: "2 비밀번호 변경 알림 넘김", note: `「다음에변경」 누름 (${pwLater}번째) — 비밀번호는 그대로` });
+      return true;
+    };
     for (let i = 0; i < 90 && inside < 2; i++) {
       await sleep(400);
-      if (/추가\s*보안\s*인증|2단계\s*인증/.test(await bodyText())) { extra = true; break; }
+      const txt = await bodyText();
+      if (/추가\s*보안\s*인증|2단계\s*인증/.test(txt)) { extra = true; break; }
+      if (await skipPwNotice(txt)) { inside = 0; continue; }
       inside = loggedIn() ? inside + 1 : 0;
       // 8초·18초가 지나도 로그인이 시작조차 안 됐으면(누른 게 안 먹음) 다시 넣고 다시 누른다 — 처음엔 Enter, 그다음 단추
       if (!loginStarted && !loggedIn() && (i === 20 || i === 45) && retried < 2) { retried++; steps.push({ name: "2 로그인 다시 누름", note: `${retried}번째 — 누른 뒤 ${Math.round((i + 1) * 0.4)}초 동안 로그인이 시작되지 않음` }); await pressLogin(retried === 1 ? "enter" : "click").catch(() => {}); }
@@ -523,13 +537,15 @@ try {
         const okBtn = (await findVisible(["button:has-text('인증번호확인')", "a:has-text('인증번호확인')", "[role=button]:has-text('인증번호확인')", "button:has-text('인증번호 확인')", "a:has-text('인증번호 확인')"]))
           || (await findVisible(["button:has-text('인증 완료')", "button:has-text('확인')"]));
         if (okBtn) await okBtn.click().catch(() => {}); else await page.keyboard.press("Enter");
-        for (let k = 0, ok2 = 0; k < 50; k++) { await sleep(400); ok2 = loggedIn() ? ok2 + 1 : 0; if (ok2 >= 2) { passed = true; break; } }
+        for (let k = 0, ok2 = 0; k < 50; k++) { await sleep(400); if (!loggedIn() && await skipPwNotice()) { k = Math.min(k, 30); continue; } ok2 = loggedIn() ? ok2 + 1 : 0; if (ok2 >= 2) { passed = true; break; } }
         await snap(`2-8 인증번호 넣은 뒤 (${attempt + 1}번째)`, "", !passed);
         if (!passed) await struct("2-9 인증번호 넣은 뒤 화면 구조");
       }
       if (!passed) { out.error = `문자 인증을 마치지 못했습니다 — ${why || "인증번호를 넣었지만 로그인으로 넘어가지 않았습니다"}`; await finish(); }
       say("문자 인증 통과");
     }
+    // 마지막으로 한 번 더 — 알림 창이 늦게 떠서 위에서 못 넘긴 경우
+    if (!loggedIn() && await skipPwNotice()) { for (let k = 0, ok3 = 0; k < 40 && ok3 < 2; k++) { await sleep(400); ok3 = loggedIn() ? ok3 + 1 : 0; } }
     if (!loggedIn()) await fail(`로그인이 안 됐습니다${dialogs.length ? ` — ${dialogs.join(" / ")}` : " — 화면 사진의 안내 문구를 확인해 주세요"}`);
   } else await snap("2 이미 로그인돼 있음", "", false);
 
