@@ -773,7 +773,7 @@ async function toolGetSection(args, env) {
   // 배포 확인용 마커 — 어떤 커밋이 라이브인지 원격에서 검증 (Claude가 배포 상태 점검에 사용)
   if (section === "_version") {
     // 배포 확인용 — 앱(index.html)만 바뀐 커밋은 자동 배포가 안 걸리는 경우가 있어, 앱을 고칠 때 이 값을 같이 올려 배포를 확실히 한다
-    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-16-ledger1", note: "장부 판매 현황 줄 — 반품이 더 많은(마이너스) 거래처 때문에 합계가 다르면 「장부와 같아요」 대신 이유를 보여 줌" }) }] };
+    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-16-ledger2", note: "장부 반품(마이너스) 줄 · 테마 고르기 글자 · 다크 메뉴판 분리" }) }] };
   }
   // 회의 녹음 받아쓰기·요약이 서버에서 실제로 도는지 진단 (Workers AI 를 몇 번 부른다)
   if (section === "_meeting:selftest") return textContent(await meetingSelfTest(env));
@@ -1461,6 +1461,7 @@ async function toolLedgerStatus(a, env) {
     if (!hit) return errContent(`${month} 장부에 '${name}' 거래처가 없습니다.`);
     const [k, cur] = hit;
     if (cur.status === "법인 거래") return errContent("법인 거래 행은 바꾸지 않습니다.");
+    if (cur.status === "반품") return errContent("「반품」(판매 현황 합계가 마이너스인 거래처) 행은 받을 돈이 아니라 입금 상태를 바꾸지 않습니다.");
     if (cur.status === status && !memo) return { done: true, result: { 결과: "변경 없음", 거래처: cur.name, 상태: status } };
     if (cur.status === "입금완료" && status !== "입금완료") {
       // 입금이 연결돼 있거나 여러 입금으로 닫은(마감 기록) 청구는 장부만 되돌리면 입금이 「처리완료」로 남아 어긋난다
