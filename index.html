@@ -12244,24 +12244,36 @@ function arPayEntries(name, clientAR) {
   const es = ((((clientAR || {})[(name || "").trim()]) || {}).entries || []).filter(e => e.type === "입금" && (parseFloat(e.amount) || 0) > 0);
   return [...es].sort((a, b) => String(a.date || "").localeCompare(String(b.date || "")) || (Number(a.id) || 0) - (Number(b.id) || 0));
 }
+// 원장 입금 설명 끝의 전표 날짜(「은행입금 (…) — 10/2 전표 #7」, 「— 6/2~6/22·6/25 전표」) → 그 입금이 갚는 달 "YYYY-MM".
+// 날짜가 한 달 안에만 있을 때만 그 달을 돌려준다(여러 달에 걸치거나 날짜가 없으면 "" → 오래된 청구부터 채움).
+// 해는 입금 기록 날짜로 정한다 — 전표 달이 입금 달보다 뒤면 작년 전표.
+function arMemoMonth(desc, date) {
+  const t = String(desc || ""), cut = t.lastIndexOf("—");
+  if (cut < 0) return "";
+  const part = t.slice(cut);
+  if (!/전표/.test(part)) return "";
+  const ey = Number(String(date || "").slice(0, 4)), em = Number(String(date || "").slice(5, 7));
+  if (!ey || !em) return "";
+  const yms = new Set();
+  const add = (mo) => { if (mo >= 1 && mo <= 12) yms.add(`${mo > em ? ey - 1 : ey}-${String(mo).padStart(2, "0")}`); else yms.add("?"); };
+  for (const m of part.matchAll(/(\d{1,2})\/(\d{1,2})(?:\s*~\s*(?:(\d{1,2})\/)?\d{1,2})?/g)) { add(+m[1]); if (m[3]) add(+m[3]); }
+  return yms.size === 1 && !yms.has("?") ? [...yms][0] : "";
+}
+// 부분 입금 → 달별 청구. ① 메모에 전표 날짜가 적힌 입금은 그 달 청구에 먼저 채우고 ② 나머지(남는 돈 포함)는 오래된 청구부터.
+// (예전엔 메모를 보지 않고 전부 오래된 달부터 부어, 10월 전표 값이 6월을 채워 6월이 「다 찼다」고 나왔다)
 function arFifoPlan(name, ledgers, clientAR) {
   const months = arUnpaidRows(name, ledgers);
   const pays = arPayEntries(name, clientAR);
-  const left = pays.map(e => ({ id: e.id, rest: Math.round(Math.abs(parseFloat(e.amount) || 0)) }));
+  const left = pays.map(e => ({ id: e.id, rest: Math.round(Math.abs(parseFloat(e.amount) || 0)), ym: arMemoMonth(e.desc, e.date) }));
   const paySum = left.reduce((s, x) => s + x.rest, 0);
+  const rows = months.map(m => ({ ...m, need: m.total, picks: [], tagged: 0 }));
+  const give = (r, x) => { const take = Math.min(r.need, x.rest); if (take <= 0) return 0; const had = r.picks.find(p => p.id === x.id); if (had) had.take += take; else r.picks.push({ id: x.id, take }); x.rest -= take; r.need -= take; return take; };
+  left.forEach(x => { if (!x.ym) return; for (const r of rows) { if (x.rest <= 0) break; if (r.ym === x.ym && r.need > 0 && give(r, x) > 0) r.tagged++; } });
+  // 입금 하나가 다 쓰이면 다음 입금으로, 달이 다 차면 다음 달로 — 남은 입금은 다음 달에 이어서 쓴다
   let k = 0;
-  const plan = months.map(m => {
-    let need = m.total; const picks = [];
-    while (need > 0 && k < left.length) {
-      const take = Math.min(need, left[k].rest);
-      if (take > 0) picks.push({ id: left[k].id, take });
-      left[k].rest -= take; need -= take;
-      if (left[k].rest <= 0) k++;
-    }
-    const filled = m.total - need;
-    return { ...m, filled, full: need === 0, picks };
-  });
-  return { months: plan, pays, paySum };
+  rows.forEach(r => { while (r.need > 0 && k < left.length) { give(r, left[k]); if (left[k].rest <= 0) k++; } });
+  const plan = rows.map(({ need, ...r }) => ({ ...r, filled: r.total - need, full: need === 0 }));
+  return { months: plan, pays, paySum, tagged: left.filter(x => x.ym).length };
 }
 // picks: [{id, take}] — 원장 입금에서 이만큼 쓴다. mode: "exact" | "writeoff"(부족분 수수료·할인) | "carry"(부족분을 청구로 남김)
 function applyARSettle({ name, row, picks, mode, date, entries: curEntries = [] }, { setLedgers, setClientAR, setBankDeposits }) {
@@ -16934,7 +16946,7 @@ function ARDetailView({ ledgers, setLedgers, clientAR, setClientAR, darkMode, fo
                 <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <div style={{ flex: "1 1 200px", minWidth: 0 }}>
                     <div className="lg-h3">달별 청구와 맞춰 보기</div>
-                    <div className="lg-hint lg-num">부분 입금 {plan.pays.length}건 · {fmtW(plan.paySum)}원을 오래된 청구부터 채워요</div>
+                    <div className="lg-hint lg-num">부분 입금 {plan.pays.length}건 · {fmtW(plan.paySum)}원을 {plan.tagged > 0 ? <>메모에 전표 날짜가 적힌 {plan.tagged}건은 그 달에, {plan.tagged < plan.pays.length ? "나머지는 오래된 청구부터" : "모두 메모대로"} 채워요</> : "오래된 청구부터 채워요"}</div>
                   </div>
                   <button type="button" onClick={() => setSettlePick(picking ? null : { name: c.name, ids: [], ym: firstOpen.ym + "|" + firstOpen.id })}
                     className="lg-btn lg-sm" style={picking ? { background: "var(--ink)", color: "var(--on-ink)", boxShadow: "none" } : undefined}>
@@ -16943,15 +16955,17 @@ function ARDetailView({ ledgers, setLedgers, clientAR, setClientAR, darkMode, fo
                 </div>
 
                 {!picking && (() => {
-                  // 맞춤 요약 — 입금 합계가 앞에서부터 몇 달 청구 합계와 1원까지 같은지
-                  const fullRows = []; for (const m of plan.months) { if (!m.full) break; fullRows.push(m); }
+                  // 맞춤 요약 — 다 찬 달(메모로 배정된 달은 앞 달이 덜 찼어도 다 찰 수 있다)과 그 합계가 입금 합계와 1원까지 같은지
+                  const fullRows = plan.months.filter(m => m.full);
                   const fullSum = fullRows.reduce((s2, m) => s2 + m.total, 0);
-                  const next = plan.months[fullRows.length] || null;
+                  const next = plan.months.find(m => !m.full) || null;
                   const allSum = plan.months.reduce((s2, m) => s2 + m.total, 0);
                   const over = plan.paySum - allSum;                           // 모든 청구를 채우고 남는 돈(선입금)
-                  const restRows = plan.months.slice(fullRows.length);
+                  const restRows = plan.months.filter(m => !m.full);
                   const restSum = restRows.reduce((s2, m) => s2 + (m.total - m.filled), 0);
                   const span = (rows) => rows.length ? (rows.length > 1 ? `${rows[0].ym} ~ ${rows[rows.length - 1].ym}` : rows[0].ym) : "";
+                  // 화면 순서로 이어진 달이면 「06 ~ 09」, 떨어져 있으면 「06 · 10」 (메모로 배정해 가운데 달만 덜 찰 수 있다)
+                  const spanOf = (rows) => { const ix = rows.map(r => plan.months.indexOf(r)); return ix.every((v, i) => !i || v === ix[i - 1] + 1) ? span(rows) : rows.map(r => r.ym).join(" · "); };
                   const exact = fullRows.length > 0 && plan.paySum === fullSum;
                   const cumOpen = arCumOpen.has(c.name);
                   let cumBill = 0, cumPaid = 0;
@@ -16961,13 +16975,13 @@ function ARDetailView({ ledgers, setLedgers, clientAR, setClientAR, darkMode, fo
                         <div style={{ fontSize: 14, fontWeight: 700, color: exact ? "var(--positive-text)" : "var(--text1)", display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                           {exact ? <>✓ 1원까지 딱 맞아요</>
                             : over > 0 ? <>모든 청구를 채우고 {fmtW(over)}원이 남아요</>
-                            : fullRows.length === 0 ? <>아직 다 찬 달이 없어요</>
-                            : <>{span(fullRows)} 은 다 찼고, {next.ym} 청구가 {fmtW(next.total - next.filled)}원 모자라요</>}
+                            : fullRows.length === 0 ? <>아직 다 찬 달이 없어요{next && next.filled > 0 ? <> — {next.ym} 청구가 {fmtW(next.total - next.filled)}원 모자라요</> : null}</>
+                            : <>{spanOf(fullRows)} 은 다 찼고, {next.ym} 청구가 {fmtW(next.total - next.filled)}원 모자라요</>}
                         </div>
                         <div style={{ fontSize: 13, color: "var(--text2)" }}>
                           부분 입금 합계 <b style={{ color: "var(--text1)" }}>{fmtW(plan.paySum)}원</b>
-                          {fullRows.length > 0 && <> {exact ? "=" : over > 0 ? ">" : "→"} {span(fullRows)} 청구 합계 <b style={{ color: "var(--text1)" }}>{fmtW(fullSum)}원</b></>}
-                          {!exact && next && next.filled > 0 && <> + {next.ym} 일부 {fmtW(next.filled)}원</>}
+                          {fullRows.length > 0 && <> {exact ? "=" : over > 0 ? ">" : "→"} {spanOf(fullRows)} 청구 합계 <b style={{ color: "var(--text1)" }}>{fmtW(fullSum)}원</b></>}
+                          {!exact && over <= 0 && restRows.filter(m => m.filled > 0).map((m, i) => <React.Fragment key={m.ym + m.id}>{fullRows.length > 0 || i > 0 ? " +" : " →"} {m.ym} 일부 {fmtW(m.filled)}원</React.Fragment>)}
                           {exact && <> · 차이 0원</>}
                         </div>
                         {restRows.length > 0 && (
@@ -16979,7 +16993,7 @@ function ARDetailView({ ledgers, setLedgers, clientAR, setClientAR, darkMode, fo
                         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 4 }}>
                           {fullRows.length > 1 && (
                             <button type="button" onClick={() => settleARMany(c, fullRows)} className="btn-primary lg-btn lg-sm" style={{ whiteSpace: "normal", height: "auto", minHeight: 40, padding: "6px 14px" }}>
-                              다 찬 {fullRows.length}개월 한꺼번에 수금 완료 ({span(fullRows)})
+                              다 찬 {fullRows.length}개월 한꺼번에 수금 완료 ({spanOf(fullRows)})
                             </button>
                           )}
                           <button type="button" onClick={() => setArCumOpen(prev => { const n2 = new Set(prev); n2.has(c.name) ? n2.delete(c.name) : n2.add(c.name); return n2; })}
@@ -17029,12 +17043,13 @@ function ARDetailView({ ledgers, setLedgers, clientAR, setClientAR, darkMode, fo
                             </div>
                             <span className="lg-num" style={{ fontSize: 12, color: "var(--text3)" }}>
                               청구 {fmtW(m.total)}원 · {m.full ? <b style={{ color: "var(--positive-text)" }}>입금으로 다 찼어요</b> : m.filled > 0 ? <>들어옴 <b style={{ color: "var(--text2)" }}>{fmtW(m.filled)}</b> ({pct}%) · <b style={{ color: "var(--accent-strong)", whiteSpace: "nowrap" }}>{fmtW(m.total - m.filled)}원 남음</b></> : "아직 들어온 입금 없음"}
+                              {m.tagged > 0 && <> · 메모 {m.tagged}건</>}
                             </span>
                           </div>
-                          {mi === 0 && m.full ? (
+                          {m.full ? (
                             <button type="button" onClick={() => settleARRow(c, m, m.picks, "exact")}
                               className="btn-primary lg-btn lg-sm" style={arNarrow ? { gridColumn: "1 / -1" } : undefined}>{m.ym} 수금 완료</button>
-                          ) : mi === 0 && m.filled > 0 ? (
+                          ) : m.filled > 0 && !plan.months.slice(0, mi).some(o => o.filled > 0 && !o.full) ? (
                             <span className="lg-chip lg-etc" style={arNarrow ? { gridColumn: "2", justifySelf: "start", background: "var(--surface)" } : { background: "var(--surface)" }}>채우는 중</span>
                           ) : (arNarrow ? null : <span />)}
                         </div>
