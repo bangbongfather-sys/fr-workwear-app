@@ -32,6 +32,8 @@ const ALLOWED_SECTIONS = [
   "bids", "investments", "cashFlows", "scheduledExpenses", "todos", "notes", "recurringSchedules",
   "stock", "payables", "bankDeposits", "prodTrash", "companySeal", "taxes", "meetings", "finance",
 ];
+// 저장 자료가 아니라 서버가 계산해 주는 조회 — 판매 전표(이카운트 판매현황) · 입금↔전표 맞춰 보기(읽기 전용)
+const VIRTUAL_SECTIONS = ["salesSlips", "slipMatch"];
 
 // 단가 계산기 로직 (index.html computeProduct와 동일 공식) ──
 const DEFAULT_MARGINS = { A: 50, B: 40, C: 30, D: 20 };
@@ -114,6 +116,7 @@ const TOOLS = [
     description: "앱의 모든 데이터 탭 원본을 조회합니다. (단가 계산기의 등급 단가는 get_pricing이 더 정확) " +
       "자료가 크면 응답이 잘리므로 month·client·from·to·q 로 나눠 조회하세요 — 예: 장부 12월만 {section:\"ledgers\", month:\"2026-12\"}, " +
       "한 거래처의 여러 달 {section:\"ledgers\", month:\"2026-06~2026-12\", client:\"다인\"}, 12/10 입금 {section:\"bankDeposits\", from:\"2026-12-10\", to:\"2026-12-10\"}. " +
+      "판매 전표(이카운트)는 {section:\"salesSlips\", client:\"다인\", month:\"2026-10\"}, 입금이 어느 전표 값인지는 {section:\"slipMatch\", client:\"다인\"}. " +
       "잘렸을 때는 응답 끝에 나눠 보는 방법과 있는 달 목록이 나옵니다.",
     inputSchema: {
       type: "object",
@@ -125,9 +128,11 @@ const TOOLS = [
         q: { type: "string", description: "아무 낱말 — 그 낱말이 들어간 항목만 (목록형 자료)" },
         section: {
           type: "string",
-          enum: ALLOWED_SECTIONS,
+          enum: [...ALLOWED_SECTIONS, ...VIRTUAL_SECTIONS],
           description:
-            "clients(거래처별 단가), suppliers(공급처), clientAR(거래처 미수금), ledgers(장부), monthlySales(월매출), accounts(통장 잔액), products(단가계산기 제품-원본), materials(원단 단가표), laborItems(공임 단가표), orders(판매), purchaseOrders(발주), fabricIntakes(매입현황), bids(입찰캘린더-수동), investments(투자), cashFlows(자금흐름), scheduledExpenses(예정지출), todos(일정), notes(메모), recurringSchedules(정기일정)",
+            "clients(거래처별 단가), suppliers(공급처), clientAR(거래처 미수금), ledgers(장부), monthlySales(월매출), accounts(통장 잔액), products(단가계산기 제품-원본), materials(원단 단가표), laborItems(공임 단가표), orders(예전 수기 판매 기록 — 이카운트 전표는 salesSlips), purchaseOrders(발주), fabricIntakes(매입현황), bids(입찰캘린더-수동), investments(투자), cashFlows(자금흐름), scheduledExpenses(예정지출), todos(일정), notes(메모), recurringSchedules(정기일정), " +
+            "salesSlips(이카운트 판매 전표 한 장씩 — 날짜·전표번호·금액. client·month·from·to 로 거름), " +
+            "slipMatch(입금↔전표 맞춰 보기 — client 필수. 아직 처리 안 된 입금마다 1원까지 맞는 전표(또는 같은 달 이어진 전표 묶음) 후보와, 달마다 아직 안 받은 전표를 보여 줌. 읽기만 함)",
         },
       },
       required: ["section"],
@@ -785,7 +790,7 @@ async function toolGetSection(args, env) {
   // 배포 확인용 마커 — 어떤 커밋이 라이브인지 원격에서 검증 (Claude가 배포 상태 점검에 사용)
   if (section === "_version") {
     // 배포 확인용 — 앱(index.html)만 바뀐 커밋은 자동 배포가 안 걸리는 경우가 있어, 앱을 고칠 때 이 값을 같이 올려 배포를 확실히 한다
-    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-16-mcp1", note: "조회: 달·거래처·날짜 거르기 · 압축 응답 · 잘림 안내" }) }] };
+    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-16-slip1", note: "판매 전표 조회(salesSlips) · 입금↔전표 맞춰 보기(slipMatch)" }) }] };
   }
   // 뉴스 탭 진단 — "_news:피드" (캐시 사용) · "_news:피드:fresh" (출처를 새로 시도). 어느 출처로 받았는지·실패 이유·첫 기사 제목 몇 개
   if (section.startsWith("_news:")) {
@@ -1012,12 +1017,16 @@ async function toolGetSection(args, env) {
   // 거르기 인자 — 도구 목록이 예전 것이라 month 등을 못 넘길 때는 section 에 "ledgers:{\"month\":\"2026-12\"}" 로 붙여도 된다
   let filt = { month: args.month, client: args.client, from: args.from, to: args.to, q: args.q };
   const cm = section.match(/^([A-Za-z]+):(\{[\s\S]*\})$/);
-  if (cm && ALLOWED_SECTIONS.includes(cm[1])) {
+  if (cm && (ALLOWED_SECTIONS.includes(cm[1]) || VIRTUAL_SECTIONS.includes(cm[1]))) {
     try { filt = { ...filt, ...JSON.parse(cm[2]) }; } catch { return errContent(`거르기 인자 JSON 이 잘못됐습니다: ${cm[2].slice(0, 80)}`); }
     section = cm[1];
   }
+  if (section === "salesSlips" || section === "slipMatch") {
+    try { return { content: [{ type: "text", text: JSON.stringify(section === "salesSlips" ? await salesSlipsRead(env, filt) : await slipMatchRead(env, filt)) }] }; }
+    catch (e) { return errContent(e.message); }
+  }
   if (!ALLOWED_SECTIONS.includes(section)) {
-    return errContent(`허용되지 않은 섹션: "${section}". 가능: ${ALLOWED_SECTIONS.join(", ")}`);
+    return errContent(`허용되지 않은 섹션: "${section}". 가능: ${[...ALLOWED_SECTIONS, ...VIRTUAL_SECTIONS].join(", ")}`);
   }
   let data = await fbGet(`/frw/${section}`, env.FIREBASE_DB_SECRET);
   // products의 base64 이미지는 응답 폭증 방지를 위해 제거 (단가는 get_pricing 사용)
@@ -2156,6 +2165,118 @@ async function salesRows(env, o) {
   });
   const off = Math.max(0, parseInt(o.offset) || 0), lim = Math.min(5000, Math.max(1, parseInt(o.limit) || 200));
   return { from, to, count: rows.length, qty: rows.reduce((t, r) => t + r.qty, 0), total: rows.reduce((t, r) => t + r.total, 0), offset: off, limit: lim, rows: rows.slice(off, off + lim) };
+}
+// ── 판매 전표 조회 · 입금↔전표 맞춰 보기 (2026-12-16) ──
+// 프로젝트 대화가 「판매 전표는 커넥터에 없다」고 막히던 일: 전표는 /frw_sales 에 있는데 목록에 안 나왔고, 거래처 이름도 정확히 써야만 찾아졌다.
+// 맞춰 보기는 읽기만 한다 — 자동 연결은 하지 않고, 1원까지 맞는 후보가 하나뿐인지 여럿인지만 알려 준다.
+const slipNameOk = (name, cn) => { if (!cn) return true; const n = sNorm(name); return n.includes(cn) || (n.length >= 3 && cn.includes(n)); };
+const lastDay = (ym) => { const [y, m] = ym.split("-").map(Number); return `${ym}-${String(new Date(Date.UTC(y, m, 0)).getUTCDate()).padStart(2, "0")}`; };
+function slipRange(f, backDays) {
+  const mr = monthRange(f.month);
+  if (mr && mr.bad) throw new Error(`month 형식이 잘못됐습니다: "${mr.bad}" (예: 2026-12 또는 2026-06~2026-12)`);
+  const today = kstToday();
+  let from = f.from ? String(f.from) : "", to = f.to ? String(f.to) : "";
+  if (mr) { from = from && from > `${mr.a}-01` ? from : `${mr.a}-01`; to = to && to < lastDay(mr.b) ? to : lastDay(mr.b); }
+  if (!to) to = today;
+  if (!from) from = new Date(Date.parse(to) - backDays * 86400e3).toISOString().slice(0, 10);
+  if (!SALES_DAY.test(from) || !SALES_DAY.test(to) || from > to) throw new Error("from·to 는 YYYY-MM-DD 이고 from 이 to 보다 앞이어야 합니다.");
+  if ((Date.parse(to) - Date.parse(from)) / 86400e3 > 800) throw new Error("기간이 너무 깁니다 (800일까지). month 나 from·to 로 줄여 주세요.");
+  return { from, to };
+}
+async function clientSlips(env, from, to, cn, q) {
+  const byDay = await salesDays(env, from, to), m = depQueryMatcher(q), out = [];
+  for (const d of Object.keys(byDay).sort()) salesList(byDay[d]).forEach((r, i) => {
+    if (!r || !slipNameOk(r.c, cn)) return;
+    if (m && !m(`${r.c || ""} ${r.name || ""} ${r.code || ""} ${r.no || ""}`)) return;
+    out.push({ d, i, no: String(r.no || ""), c: r.c || "", name: r.name || "", total: Math.round(Number(r.total || r.supply || 0)), slip: !!r.slip, ...(r.slip ? {} : { qty: r.qty || 0, price: r.price || 0 }) });
+  });
+  return out;
+}
+async function salesSlipsRead(env, f) {
+  const { from, to } = slipRange(f, 89);
+  const cn = f.client ? sNorm(f.client) : "";
+  const rows = await clientSlips(env, from, to, cn, f.q);
+  const byMonth = {}, byClient = {};
+  rows.forEach((r) => { const ym = r.d.slice(0, 7); (byMonth[ym] ||= { 건수: 0, 합계: 0 }); byMonth[ym].건수++; byMonth[ym].합계 += r.total; (byClient[r.c] ||= { 건수: 0, 합계: 0 }); byClient[r.c].건수++; byClient[r.c].합계 += r.total; });
+  const LIM = 1500;
+  return { 안내: "이카운트 판매현황(판매조회)에서 올라온 전표. 금액은 부가세 포함 합계. 이 기간 중 판매 자료를 아직 안 올린 날은 비어 있을 수 있음", 기간: `${from}~${to}`,
+    건수: rows.length, 합계: rows.reduce((a, r) => a + r.total, 0), 거래처: byClient, 달별: byMonth,
+    전표: rows.slice(0, LIM).map((r) => ({ 날짜: r.d, 번호: r.no, ...(cn ? {} : { 거래처: r.c }), 품목: r.name, 금액: r.total, ...(r.slip ? {} : { 수량: r.qty, 단가: r.price }) })),
+    ...(rows.length > LIM ? { 잘림: `전표가 ${rows.length}건이라 앞 ${LIM}건만 보냄 — month 나 client 로 나눠 보세요` } : {}) };
+}
+// 미수금 원장 입금 기록의 메모에 적힌 전표 날짜 ("… — 6/2~6/22·6/25 전표") → 이미 받은 전표로 본다
+function arSlipDays(desc, entryDate) {
+  const t = String(desc || ""); if (!/전표/.test(t)) return [];
+  const part = t.includes("—") ? t.slice(t.lastIndexOf("—")) : t;
+  const ey = Number(String(entryDate || "").slice(0, 4)) || new Date().getUTCFullYear(), em = Number(String(entryDate || "").slice(5, 7)) || 12;
+  const ymd = (mo, da) => `${mo > em ? ey - 1 : ey}-${String(mo).padStart(2, "0")}-${String(da).padStart(2, "0")}`;
+  const out = [];
+  for (const m of part.matchAll(/(\d{1,2})\/(\d{1,2})(?:\s*~\s*(?:(\d{1,2})\/)?(\d{1,2}))?/g)) {
+    const a = ymd(+m[1], +m[2]); const b = m[4] ? ymd(m[3] ? +m[3] : +m[1], +m[4]) : a;
+    out.push([a, b]);
+  }
+  return out;
+}
+async function slipMatchRead(env, f) {
+  if (!f.client || !sNorm(f.client)) throw new Error("slipMatch 는 client(거래처 이름 일부)가 필요합니다. 예: {section:\"slipMatch\", client:\"다인\"}");
+  const cn = sNorm(f.client);
+  const { from, to } = slipRange(f, 364);
+  const S = env.FIREBASE_DB_SECRET;
+  const [slipsAll, L, D, AR] = await Promise.all([clientSlips(env, from, to, cn), fbGet("/frw/ledgers", S), fbGet("/frw/bankDeposits", S), fbGet("/frw/clientAR", S)]);
+  const slips = slipsAll.filter((r) => r.total !== 0);
+  const names = [...new Set(slips.map((r) => r.c))];
+  // 장부 — 달마다 이 거래처 줄
+  const led = {};
+  for (const [ym, m] of Object.entries(L || {})) {
+    if (!/^\d{4}-\d{2}$/.test(ym) || ym < from.slice(0, 7) || ym > to.slice(0, 7)) continue;
+    const rows = asList(m && m.clients).filter((c) => slipNameOk(c.name, cn));
+    if (rows.length) led[ym] = { 합계: rows.reduce((a, c) => a + Math.round(toNumber(c.total)), 0), 상태: [...new Set(rows.map((c) => c.status || "미입금"))].join("·"), 다받음: rows.every((c) => c.status === "입금완료") };
+  }
+  // 미수금 원장 — 입금 기록과 메모에 적힌 전표 날짜
+  const arEntries = [];
+  for (const [name, v] of Object.entries(AR || {})) if (slipNameOk(name, cn)) asList(v && v.entries).forEach((e) => arEntries.push({ 거래처: name, 날짜: e.date || "", 종류: e.type || "", 금액: Math.round(toNumber(e.amount)), 메모: e.desc || "" }));
+  const covered = []; arEntries.filter((e) => e.종류 === "입금").forEach((e) => covered.push(...arSlipDays(e.메모, e.날짜)));
+  const isCovered = (d) => covered.some(([a, b]) => d >= a && d <= b);
+  // 달마다 남은 전표 (장부가 입금완료인 달, 원장 메모로 받은 전표는 뺀다)
+  const months = [...new Set([...slips.map((r) => r.d.slice(0, 7)), ...Object.keys(led)])].sort();
+  const open = [], monthInfo = {};
+  for (const ym of months) {
+    const ms = slips.filter((r) => r.d.startsWith(ym)), lg = led[ym];
+    const paid = !!(lg && lg.다받음), cov = ms.filter((r) => !paid && isCovered(r.d)), left = paid ? [] : ms.filter((r) => !isCovered(r.d));
+    left.forEach((r) => open.push(r));
+    const slipSum = ms.reduce((a, r) => a + r.total, 0);
+    monthInfo[ym] = { 장부: lg ? `${lg.합계} (${lg.상태})` : "장부 줄 없음", 전표: `${ms.length}건 ${slipSum}`,
+      ...(lg && lg.합계 !== slipSum ? { 차이: `장부 ${lg.합계} − 전표 ${slipSum} = ${lg.합계 - slipSum}` } : {}),
+      ...(cov.length ? { 원장메모로받은전표: `${cov.length}건 ${cov.reduce((a, r) => a + r.total, 0)}` } : {}),
+      ...(paid ? { 남은전표: "없음 (장부 입금완료)" } : { 남은전표: left.map((r) => `${r.d} #${r.no} ${r.total}`), 남은합계: left.reduce((a, r) => a + r.total, 0) }) };
+  }
+  // 처리 안 된 입금
+  const deps = asList(D && D.items).filter((x) => x.status !== "done" && (slipNameOk(x.name, cn) || slipNameOk(x.client, cn)) && Math.round(toNumber(x.amount)) > 0)
+    .sort((a, b) => `${a.date} ${a.time || ""}`.localeCompare(`${b.date} ${b.time || ""}`));
+  // 금액 → 후보 (한 장 / 같은 달 이어진 여러 장)
+  const candOf = (amt) => {
+    const c = [];
+    for (const ym of months) {
+      const ms = open.filter((r) => r.d.startsWith(ym));
+      for (let i = 0; i < ms.length; i++) { let sum = 0; for (let j = i; j < ms.length && j < i + 80; j++) { sum += ms[j].total; if (sum === amt) c.push({ key: `${ms[i].d}#${ms[i].no}~${ms[j].d}#${ms[j].no}`, 설명: i === j ? `${ms[i].d} 전표 #${ms[i].no} (${ms[i].name}) ${amt}` : `${ms[i].d}~${ms[j].d} 이어진 전표 ${j - i + 1}장 합계 ${amt}${i === 0 && j === ms.length - 1 ? " (그 달 남은 전표 전부)" : ""}` }); } }
+      const lg = led[ym]; if (lg && !lg.다받음 && lg.합계 === amt && !c.some((x) => x.설명.includes("그 달 남은 전표 전부") && x.key.startsWith(ym))) c.push({ key: `장부${ym}`, 설명: `${ym} 장부 합계 ${amt}` });
+    }
+    return c;
+  };
+  const paidRef = (amt) => slips.filter((r) => r.total === amt && !open.includes(r)).map((r) => `${r.d} #${r.no} (이미 받은 달·전표)`);
+  const res = deps.map((x) => { const amt = Math.round(toNumber(x.amount)); return { id: x.id, 날짜: x.date, 시각: x.time || "", 입금자: x.name || x.client || "", 금액: amt, 후보: candOf(amt), 참고: paidRef(amt) }; });
+  const keyCount = {}; res.forEach((r) => { if (r.후보.length === 1) keyCount[r.후보[0].key] = (keyCount[r.후보[0].key] || 0) + 1; });
+  const verdict = (r) => !r.후보.length ? "맞는 전표 없음 — 여러 달에 걸친 돈이거나 일부만 낸 돈일 수 있음. 사람이 확인"
+    : r.후보.length > 1 ? `후보 ${r.후보.length}개 — 사람이 골라야 함`
+    : keyCount[r.후보[0].key] > 1 ? "같은 전표에 맞는 입금이 여럿 — 사람이 골라야 함" : "1원까지 맞는 전표가 하나뿐";
+  // 같은 날 들어온 여러 입금의 합계도 맞춰 본다 (전표마다 나눠 보낸 경우 등)
+  const byDay = {}; res.forEach((r) => (byDay[r.날짜] ||= []).push(r));
+  const dayGroups = Object.entries(byDay).filter(([, g]) => g.length > 1).map(([d, g]) => { const sum = g.reduce((a, r) => a + r.금액, 0); return { 날짜: d, 건수: g.length, 합계: sum, 후보: candOf(sum).map((c) => c.설명) }; });
+  return { 안내: "읽기만 함 — 자료를 바꾸지 않음. 후보는 금액이 1원까지 같은 것만. 연결·처리는 앱 입금내역에서 하세요. 장부가 입금완료인 달과 미수금 원장 메모에 적힌 전표는 「이미 받은 것」으로 보고 뺌",
+    거래처: f.client, 전표거래처이름: names, 기간: `${from}~${to}`,
+    처리안된입금: res.map((r) => ({ ...r, 판단: verdict(r), 후보: r.후보.map((c) => c.설명) })),
+    ...(dayGroups.length ? { 같은날입금합계: dayGroups } : {}),
+    달별: monthInfo, 미수금원장입금: arEntries };
 }
 // 줄 하나 고치기 {d, i, match:{name,c,total}, fields:{d?, c, name, code, spec, qty, price, supply, vat, total}} / 지우기 {rows:[{d,i,match}]}
 async function toolSalesRow(a, env) {
