@@ -15,14 +15,14 @@ import { PL_WK, plArr, plannerNormalize, plMonday, plAdd, plDow, plMin, plWeekOf
 //  - 쓰기 도구(납부일·일정·입고·플래너·단가표·세무·회의록·발주서 등)가 있으므로
 //    MCP_TOKEN 이 설정돼 엔드포인트가 잠겨 있을 때를 전제로 한다. 토큰을 해제하면
 //    누구나 회사 자료를 고칠 수 있으니 반드시 유지할 것.
-//  - 단가표·세무·회의록·발주서 쓰기(save_price_item·save_tax·save_meeting·save_purchase_order)는 넣기·고치기만 한다.
+//  - 단가표·단가 계산기·세무·회의록·발주서 쓰기(save_price_item·save_product·save_tax·save_meeting·save_purchase_order)는 넣기·고치기만 한다.
 //    지우기는 앱 화면에서 사람이 한다. 장부·입금·미수금(MONEY_SECTIONS)은 이 도구들이 건드리지 않는다.
 //
 // 도구는 worker가 이미 쓰는 FIREBASE_DB_SECRET으로 RTDB를 직접 읽는다.
 
 const FB_HOST = "njsafety-2ee24-default-rtdb.asia-southeast1.firebasedatabase.app";
 const SERVER_NAME = "nj-safety";
-const SERVER_VERSION = "1.4.0";   // 도구가 늘거나 바뀌면 올린다 (claude.ai 커넥터가 새 목록을 받아 가게)
+const SERVER_VERSION = "1.5.0";   // 도구가 늘거나 바뀌면 올린다 (claude.ai 커넥터가 새 목록을 받아 가게)
 const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
 
 const ALLOWED_SECTIONS = [
@@ -371,6 +371,48 @@ const TOOLS = [
         token: { type: "string", description: "새로 넣을 때 같은 요청이 두 번 반영되지 않게 하는 임의의 문자열" },
       },
       required: ["kind"],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+  },
+  {
+    name: "save_product",
+    description:
+      "단가 계산기의 제품 1개를 고치거나 새로 만듭니다. 고칠 수 있는 것: 요척서의 원단 줄·공임 줄(넣기·수량 바꾸기·빼기), 일반관리비율, 등급 마진율, 등급 수동 단가, 시장 소비자가, 요척서 이름, 납품가 요척서 지정, 제품 이름·분류·메모. " +
+      "새 제품(add:true + name), 새 요척서(newSpec — 고르는 요척서를 복사한 뒤 고침)도 만듭니다. 제품·요척서 지우기는 하지 않습니다(앱 화면에서). " +
+      "제품 찾기: id → 이름 정확히 일치(띄어쓰기 무시) → 이름 일부가 딱 1개. 요척서 고르기: specId → spec(이름) → 납품가 요척서 → 요척서가 하나뿐일 때. 애매하면 고치지 않고 후보를 돌려줍니다. " +
+      "원단·공임 줄은 단가표 품목 이름(material·labor)으로 가리키며 단가는 단가표 값을 씁니다(단가표 단가 변경은 save_price_item). 단가표에 없는 것은 customName+price 로 직접 입력합니다. " +
+      "마진율(margins)은 앱 화면과 같은 「납품가 대비 %」입니다. 수동 단가(prices)를 넣으면 그 등급은 마진율 대신 그 값이 쓰이고, \"\" 이면 지워 마진율 계산으로 돌아갑니다. " +
+      "응답에 바뀐 것 목록과 등급 단가 이전·이후가 옵니다. 넘긴 것 중 하나라도 틀리면 아무것도 바꾸지 않습니다.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: ["string", "number"], description: "제품 id (get_business_section products 또는 get_pricing 으로 확인)" },
+        name: { type: "string", description: "제품 이름. id 가 없으면 이 이름으로 찾고, add:true 면 새 제품 이름" },
+        add: { type: "boolean", description: "true 면 새 제품을 만듭니다 (같은 이름이 있으면 만들지 않음). 원단·공임 줄과 마진율 등을 같은 요청에 함께 줄 수 있습니다" },
+        newName: { type: "string", description: "제품 이름을 바꿀 때 새 이름" },
+        category: { type: "string", description: "제품 분류 (예: 동계·하계). \"\" 이면 미분류" },
+        memo: { type: "string", description: "제품 메모" },
+        spec: { type: "string", description: "고칠 요척서 이름 (없으면 납품가 요척서, 요척서가 하나뿐이면 그것)" },
+        specId: { type: ["string", "number"], description: "고칠 요척서 id" },
+        newSpec: { type: "string", description: "이 이름으로 새 요척서를 만듭니다 — spec 으로 고른(또는 기본) 요척서를 복사한 뒤 이 요청의 변경을 새 요척서에 적용" },
+        specNewName: { type: "string", description: "고르는 요척서의 이름을 바꿀 때 새 이름" },
+        setDelivery: { type: "boolean", description: "true 면 고르는 요척서를 납품가 요척서로 지정 (get_pricing·견적 기준이 됨)" },
+        fabrics: {
+          type: "array",
+          description: "원단 줄 바꾸기 목록. 단가표 원단: {material:\"원단 이름 또는 id\", qty:1.8} (없으면 넣고 있으면 수량 변경), {material:\"…\", remove:true} 빼기. 직접 입력: {customName:\"이름\", price:17000, qty:1.5, unit:\"yard\"}",
+          items: { type: "object", properties: { material: { type: ["string", "number"] }, customName: { type: "string" }, price: { type: ["string", "number"] }, qty: { type: ["string", "number"] }, unit: { type: "string" }, remove: { type: "boolean" } } },
+        },
+        extras: {
+          type: "array",
+          description: "공임·부자재 줄 바꾸기 목록. 단가표 공임: {labor:\"공임 이름 또는 id\", qty:1} (qty 없으면 1), {labor:\"…\", remove:true}. 직접 입력: {customName:\"자수\", price:2500, qty:1}",
+          items: { type: "object", properties: { labor: { type: ["string", "number"] }, customName: { type: "string" }, price: { type: ["string", "number"] }, qty: { type: ["string", "number"] }, remove: { type: "boolean" } } },
+        },
+        adminRate: { type: ["string", "number"], description: "일반관리비율 % (0~100)" },
+        margins: { type: "object", description: "등급별 마진율 — 화면과 같은 납품가 대비 %. 예: {\"A\": 35, \"D\": 15}" },
+        prices: { type: "object", description: "등급별 수동 단가(원). 예: {\"A\": 52000}. \"\" 이면 수동 단가를 지우고 마진율 계산으로" },
+        marketPrice: { type: ["string", "number"], description: "고르는 요척서의 시장 소비자가(원). \"\" 이면 비움" },
+        token: { type: "string", description: "같은 요청이 두 번 반영되지 않게 하는 임의의 문자열 (새 제품·새 요척서를 만들 때 권장)" },
+      },
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
   },
@@ -731,7 +773,7 @@ async function toolGetSection(args, env) {
   // 배포 확인용 마커 — 어떤 커밋이 라이브인지 원격에서 검증 (Claude가 배포 상태 점검에 사용)
   if (section === "_version") {
     // 배포 확인용 — 앱(index.html)만 바뀐 커밋은 자동 배포가 안 걸리는 경우가 있어, 앱을 고칠 때 이 값을 같이 올려 배포를 확실히 한다
-    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-15-themeD2", note: "테마 D — 장부 입금완료·입금내역 처리완료 줄을 원래 웹앱처럼 연한 초록으로 채움" }) }] };
+    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-16-product1", note: "연결 도구에 단가 계산기 제품 고치기(save_product) 추가 — 원단·공임 줄, 관리비율, 마진율, 수동 단가, 새 제품·새 요척서" }) }] };
   }
   // 회의 녹음 받아쓰기·요약이 서버에서 실제로 도는지 진단 (Workers AI 를 몇 번 부른다)
   if (section === "_meeting:selftest") return textContent(await meetingSelfTest(env));
@@ -2776,6 +2818,296 @@ async function toolSavePriceItem(a, env) {
   return plan.isError ? plan : textContent(plan.result);
 }
 
+// ── 단가 계산기 제품 쓰기 (save_product) ──
+// 제품 1개의 요척서 1개를 고친다: 원단·공임 줄(넣기·수량 바꾸기·빼기), 관리비율, 마진율, 등급 수동 단가, 시장 소비자가,
+// 제품 이름·분류·메모, 납품가 요척서 지정. 새 제품(add)·새 요척서(newSpec, 지금 요척서를 복사)도 만든다.
+// 제품·요척서 지우기는 하지 않는다(앱 화면에서 사람이). 장부·입금·미수금은 건드리지 않는다.
+// 마진율은 앱 화면과 같은 「납품가 대비 %」로 받고, 저장은 앱처럼 「원가 대비(마크업)」로 바꿔 넣는다(index.html markupFromSellRate).
+// 어느 요척서를 고칠지 애매하면(요척서 여러 개 + 납품가 미지정 + spec 안 줌) 고치지 않고 후보를 돌려준다.
+const PROD_GRADES = ["A", "B", "C", "D"];
+const PROD_MARGINS = { A: 50, B: 40, C: 30, D: 20 };
+const prodSellRate = (m) => { const v = Number(m) || 0; return v <= -100 ? 0 : (100 * v) / (100 + v); };   // index.html sellRateFromMarkup
+const prodMarkup = (s) => { const v = Math.min(99, Math.max(0, Number(s) || 0)); return (100 * v) / (100 - v); };   // index.html markupFromSellRate
+const round1 = (n) => Math.round((Number(n) || 0) * 10) / 10;
+// 비교용 — Firebase 가 지우는 빈 값(null·빈 배열·빈 객체)을 빼고 열쇠 순서를 맞춘다
+function prodCanon(v) {
+  const walk = (x) => {
+    if (Array.isArray(x)) { const a = x.map(walk); while (a.length && a[a.length - 1] == null) a.pop(); return a.length ? a : null; }
+    if (x && typeof x === "object") { const o = {}; for (const k of Object.keys(x).sort()) { const n = walk(x[k]); if (n != null) o[k] = n; } return Object.keys(o).length ? o : null; }
+    return x === undefined ? null : x;
+  };
+  return JSON.stringify(walk(v));
+}
+function prodBrief(p) {
+  return { id: p.id, 이름: p.name, 분류: p.category || "", 요척서: (Array.isArray(p.specs) ? p.specs : []).map((s) => s.name), 납품가요척서: ((p.specs || []).find((s) => String(s.id) === String(p.deliverySpecId)) || {}).name || "(미지정)" };
+}
+function prodPickSpec(p, a) {
+  const specs = Array.isArray(p.specs) ? p.specs.filter(Boolean) : [];
+  if (!specs.length) return { error: `「${p.name}」은(는) 요척서가 없는 옛 모양이라 고칠 수 없습니다. 앱 단가 계산기에서 이 제품을 한 번 연 뒤 다시 요청하세요.` };
+  const names = specs.map((s) => ({ id: s.id, 이름: s.name }));
+  if (a.specId != null && String(a.specId).trim() !== "") {
+    const s = specs.find((x) => String(x.id) === String(a.specId).trim());
+    return s ? { spec: s, how: "specId 지정" } : { error: `「${p.name}」에 id=${a.specId} 요척서가 없습니다.`, 후보: names };
+  }
+  if (a.spec != null && String(a.spec).trim() !== "") {
+    const want = secName(a.spec);
+    const exact = specs.filter((s) => secName(s.name) === want);
+    const list = exact.length ? exact : specs.filter((s) => secName(s.name).includes(want));
+    if (list.length === 1) return { spec: list[0], how: "spec 이름 지정" };
+    return { error: list.length ? `「${p.name}」에서 요척서 「${a.spec}」에 걸리는 것이 ${list.length}개입니다. 정확한 이름이나 specId 로 다시 요청하세요.` : `「${p.name}」에 요척서 「${a.spec}」이(가) 없습니다.`, 후보: names };
+  }
+  if (p.deliverySpecId != null) { const d = specs.find((s) => String(s.id) === String(p.deliverySpecId)); if (d) return { spec: d, how: "납품가 요척서" }; }
+  if (specs.length === 1) return { spec: specs[0], how: "하나뿐인 요척서" };
+  return { error: `「${p.name}」은(는) 요척서가 ${specs.length}개이고 납품가 요척서가 지정되지 않아 어느 것을 고칠지 정할 수 없습니다. spec(요척서 이름)으로 골라 주세요.`, 후보: names };
+}
+// 단가표(원단·공임)에서 이름 또는 id 로 하나 찾기 — 애매하면 후보
+function prodFindItem(list, ref, label) {
+  const rows = (list || []).filter((r) => r && typeof r === "object");
+  const s = String(ref ?? "").trim();
+  if (!s) return { error: `${label} 이름이 비었습니다.` };
+  const byId = rows.find((r) => String(r.id) === s);
+  if (byId) return { item: byId };
+  const want = secName(s);
+  const exact = rows.filter((r) => secName(r.name) === want);
+  const list2 = exact.length ? exact : rows.filter((r) => secName(r.name).includes(want));
+  if (list2.length === 1) return { item: list2[0] };
+  const cand = (list2.length ? list2 : rows).slice(0, 30).map((r) => ({ id: r.id, 이름: r.name, 단가: r.price, 단위: r.unit }));
+  return { error: list2.length ? `${label}에서 「${s}」에 걸리는 품목이 ${list2.length}개라 고르지 않았습니다. 정확한 이름이나 id 로 다시 요청하세요.` : `${label}에 「${s}」이(가) 없습니다. 단가표에 먼저 넣거나(save_price_item) 직접 입력(customName+price)으로 넣으세요.`, 후보: cand };
+}
+function prodQty(v, label) {
+  const n = parseNum(v);
+  return n > 0 ? { n } : { error: `${label} 수량이 잘못됐습니다: "${v}". 0보다 큰 숫자여야 합니다.` };
+}
+function prodRowId(p, used) {
+  let id = Date.now();
+  const taken = used || new Set();
+  for (const s of p.specs || []) { taken.add(String(s.id)); for (const r of [...(s.fabrics || []), ...(s.extras || [])]) if (r) taken.add(String(r.id)); }
+  while (taken.has(String(id))) id++;
+  taken.add(String(id));
+  return id;
+}
+const fabEmpty = (f) => f && (f.matId === "" || f.matId == null) && !String(f.customName || "").trim() && !(parseFloat(f.price) > 0) && !(parseFloat(f.qty) > 0);
+const extEmpty = (e) => e && (e.laborId === "" || e.laborId == null) && !String(e.customName || "").trim() && !(parseFloat(e.price) > 0);
+
+// 요척서 한 개에 원단·공임 줄 바꾸기를 적용한다. 틀린 것이 하나라도 있으면 { error }
+function prodApplyRows(p, spec, a, mats, labor, log) {
+  const used = new Set();
+  const doList = (items, kind) => {
+    const isFab = kind === "fabric";
+    const L = isFab ? "원단" : "공임";
+    const key = isFab ? "fabrics" : "extras", idKey = isFab ? "matId" : "laborId", refKey = isFab ? "material" : "labor";
+    let rows = Array.isArray(spec[key]) ? spec[key].filter(Boolean).map((r) => ({ ...r })) : [];
+    for (const it0 of items) {
+      const it = it0 && typeof it0 === "object" ? it0 : {};
+      const ref = it[refKey];
+      const custom = String(it.customName ?? "").trim();
+      if (ref != null && String(ref).trim() !== "") {
+        const f = prodFindItem(isFab ? mats : labor, ref, isFab ? "원단 단가표" : "공임 단가표");
+        if (f.error) return f;
+        const m = f.item;
+        const hits = rows.filter((r) => String(r[idKey]) === String(m.id));
+        if (hits.length > 1) return { error: `요척서 「${spec.name}」에 ${L} 「${m.name}」 줄이 ${hits.length}개라 어느 줄인지 정할 수 없습니다. 앱 화면에서 고쳐 주세요.` };
+        const row = hits[0];
+        if (it.remove === true) {
+          if (!row) return { error: `요척서 「${spec.name}」에 ${L} 「${m.name}」 줄이 없어 뺄 수 없습니다.` };
+          rows = rows.filter((r) => r !== row);
+          log.push(`${L} 빼기: ${m.name} (수량 ${row.qty || "-"})`);
+          continue;
+        }
+        if (it.price !== undefined) return { error: `${L} 「${m.name}」은(는) 단가표 품목이라 단가는 단가표에서 고칩니다(save_price_item). 여기서는 수량(qty)만 바꿉니다.` };
+        if (it.qty === undefined) { if (row) continue; if (!isFab) { /* 공임은 수량 1 기본 */ } else return { error: `원단 「${m.name}」을(를) 새로 넣으려면 qty(요척 수량)가 필요합니다.` }; }
+        const q = it.qty === undefined ? { n: 1 } : prodQty(it.qty, `${L} 「${m.name}」`);
+        if (q.error) return q;
+        if (row) {
+          if (parseFloat(row.qty) !== q.n) { log.push(`${L} 수량: ${m.name} ${row.qty || "(없음)"} → ${q.n}`); row.qty = String(q.n); }
+        } else {
+          const blank = rows.find((r) => (isFab ? fabEmpty(r) : extEmpty(r)));
+          const nr = isFab ? { id: blank ? blank.id : prodRowId(p, used), matId: m.id, qty: String(q.n) } : { id: blank ? blank.id : prodRowId(p, used), laborId: m.id, customName: "", price: "", qty: String(q.n) };
+          if (blank) rows[rows.indexOf(blank)] = nr; else rows.push(nr);
+          log.push(`${L} 넣기: ${m.name} 수량 ${q.n} (단가표 단가 ${m.price}원)`);
+        }
+        continue;
+      }
+      if (custom) {
+        const hits = rows.filter((r) => (r[idKey] === "" || r[idKey] == null) && secName(r.customName) === secName(custom));
+        if (hits.length > 1) return { error: `요척서 「${spec.name}」에 직접 입력 ${L} 「${custom}」 줄이 ${hits.length}개라 어느 줄인지 정할 수 없습니다.` };
+        const row = hits[0];
+        if (it.remove === true) {
+          if (!row) return { error: `요척서 「${spec.name}」에 직접 입력 ${L} 「${custom}」 줄이 없어 뺄 수 없습니다.` };
+          rows = rows.filter((r) => r !== row);
+          log.push(`${L} 빼기: ${custom} (직접 입력)`);
+          continue;
+        }
+        let price;
+        if (it.price !== undefined) { price = parseNum(it.price); if (!(price > 0)) return { error: `${L} 「${custom}」 단가가 잘못됐습니다: "${it.price}". 0보다 큰 숫자여야 합니다.` }; }
+        let q;
+        if (it.qty !== undefined) { q = prodQty(it.qty, `${L} 「${custom}」`); if (q.error) return q; }
+        if (row) {
+          if (price !== undefined && parseFloat(row.price) !== price) { log.push(`${L} 단가: ${custom} ${row.price || "(없음)"} → ${price}`); row.price = String(price); }
+          if (q && parseFloat(row.qty) !== q.n) { log.push(`${L} 수량: ${custom} ${row.qty || "(없음)"} → ${q.n}`); row.qty = String(q.n); }
+          if (isFab && it.unit !== undefined && String(it.unit).trim() && row.unit !== String(it.unit).trim()) { log.push(`${L} 단위: ${custom} ${row.unit || "yard"} → ${String(it.unit).trim()}`); row.unit = String(it.unit).trim().slice(0, 20); }
+        } else {
+          if (price === undefined) return { error: `직접 입력 ${L} 「${custom}」을(를) 새로 넣으려면 price(단가)가 필요합니다.` };
+          if (isFab && !q) return { error: `직접 입력 원단 「${custom}」을(를) 새로 넣으려면 qty(요척 수량)가 필요합니다.` };
+          const n = q ? q.n : 1;
+          const blank = rows.find((r) => (isFab ? fabEmpty(r) : extEmpty(r)));
+          const id = blank ? blank.id : prodRowId(p, used);
+          const nr = isFab ? { id, matId: "", customName: custom.slice(0, 100), price: String(price), qty: String(n), unit: String(it.unit || "yard").trim().slice(0, 20) } : { id, laborId: "", customName: custom.slice(0, 100), price: String(price), qty: String(n) };
+          if (blank) rows[rows.indexOf(blank)] = nr; else rows.push(nr);
+          log.push(`${L} 넣기: ${custom} (직접 입력) 단가 ${price} · 수량 ${n}`);
+        }
+        continue;
+      }
+      return { error: `${L} 줄에는 ${refKey}(단가표 품목 이름 또는 id) 또는 customName(직접 입력 이름)이 필요합니다.` };
+    }
+    spec[key] = rows;
+    return null;
+  };
+  if (a.fabrics !== undefined) { if (!Array.isArray(a.fabrics)) return { error: "fabrics 는 목록이어야 합니다." }; const e = doList(a.fabrics, "fabric"); if (e) return e; }
+  if (a.extras !== undefined) { if (!Array.isArray(a.extras)) return { error: "extras 는 목록이어야 합니다." }; const e = doList(a.extras, "extra"); if (e) return e; }
+  return null;
+}
+// 요척서 칸(관리비율·마진율·수동 단가·시장 소비자가·이름) 바꾸기
+function prodApplySpecFields(p, spec, a, log) {
+  const grades = Array.isArray(spec.grades) && spec.grades.length ? spec.grades : PROD_GRADES;
+  const gradeOf = (g0) => { const g = String(g0).trim().toUpperCase().replace(/급$/, ""); return grades.includes(g) ? g : null; };
+  if (a.specNewName !== undefined) {
+    const n = String(a.specNewName ?? "").trim().slice(0, 60);
+    if (!n) return { error: "specNewName(요척서 새 이름)이 비었습니다." };
+    if ((p.specs || []).some((s) => s !== spec && secName(s.name) === secName(n))) return { error: `「${p.name}」에 요척서 「${n}」이(가) 이미 있습니다.` };
+    if (spec.name !== n) { log.push(`요척서 이름: ${spec.name} → ${n}`); spec.name = n; }
+  }
+  if (a.adminRate !== undefined) {
+    const n = parseNum(String(a.adminRate).replace(/%$/, ""));
+    if (!(n >= 0 && n <= 100)) return { error: `관리비율이 잘못됐습니다: "${a.adminRate}". 0~100 사이 숫자(%)여야 합니다.` };
+    if (Number(spec.adminRate ?? 10) !== n) { log.push(`일반관리비율: ${spec.adminRate ?? 10}% → ${n}%`); spec.adminRate = n; }
+  }
+  if (a.margins !== undefined) {
+    if (!a.margins || typeof a.margins !== "object" || Array.isArray(a.margins)) return { error: 'margins 는 {"A": 35, "B": 30} 모양이어야 합니다 (화면과 같은 납품가 대비 %).' };
+    const next = { ...(spec.margins || {}) };
+    for (const [g0, v] of Object.entries(a.margins)) {
+      const g = gradeOf(g0);
+      if (!g) return { error: `요척서 「${spec.name}」에 「${g0}」 등급이 없습니다. 있는 등급: ${grades.join(", ")}` };
+      const s = parseNum(String(v).replace(/%$/, ""));
+      if (!(s >= 0 && s < 100)) return { error: `${g}등급 마진율이 잘못됐습니다: "${v}". 0 이상 100 미만(납품가 대비 %)이어야 합니다.` };
+      const cur = next[g] ?? PROD_MARGINS[g] ?? 30;
+      if (Math.abs(prodSellRate(cur) - s) > 0.05) { next[g] = prodMarkup(s); log.push(`${g}등급 마진율(납품가 대비): ${round1(prodSellRate(cur))}% → ${s}%`); }
+    }
+    spec.margins = next;
+  }
+  if (a.prices !== undefined) {
+    if (!a.prices || typeof a.prices !== "object" || Array.isArray(a.prices)) return { error: 'prices 는 {"A": 52000, "B": ""} 모양이어야 합니다 ("" 이면 수동 단가를 지우고 마진율 계산으로).' };
+    const next = { ...(spec.priceOverrides || {}) };
+    for (const [g0, v] of Object.entries(a.prices)) {
+      const g = gradeOf(g0);
+      if (!g) return { error: `요척서 「${spec.name}」에 「${g0}」 등급이 없습니다. 있는 등급: ${grades.join(", ")}` };
+      let val = "";
+      if (!(v === null || String(v).trim() === "")) { const n = parseNum(v); if (!(n > 0)) return { error: `${g}등급 단가가 잘못됐습니다: "${v}". 0보다 큰 숫자 또는 ""(지우기)여야 합니다.` }; val = n; }
+      if (secCanon(next[g]) !== secCanon(val)) { log.push(`${g}등급 수동 단가: ${secShow(next[g])} → ${val === "" ? "(지움 — 마진율 계산)" : val}`); next[g] = val; }
+    }
+    spec.priceOverrides = next;
+  }
+  if (a.marketPrice !== undefined) {
+    let val = "";
+    if (!(a.marketPrice === null || String(a.marketPrice).trim() === "")) { const n = parseNum(a.marketPrice); if (!(n > 0)) return { error: `시장 소비자가가 잘못됐습니다: "${a.marketPrice}".` }; val = n; }
+    const cur = spec.marketPrice !== undefined ? spec.marketPrice : p.marketPrice;
+    if (secCanon(cur) !== secCanon(val)) { log.push(`시장 소비자가: ${secShow(cur)} → ${val === "" ? "(지움)" : val}`); spec.marketPrice = val; }
+  }
+  return null;
+}
+function prodPriceView(p, spec, mats, labor) {
+  const c = computeProduct(p, mats, labor, spec);
+  const g = {}; for (const k of c.gradeList) g[k] = Math.round(c.grades[k] || 0);
+  return { 원가: Math.round(c.base), 관리비포함원가: Math.round(c.beforeMargin), 등급단가: g };
+}
+
+async function toolSaveProduct(a, env) {
+  const S = env.FIREBASE_DB_SECRET;
+  const [m0, l0] = await Promise.all([fbGet("/frw/materials", S), fbGet("/frw/laborItems", S)]);
+  const mats = secList(m0).map(([, r]) => r), labor = secList(l0).map(([, r]) => r);
+  const token = secToken(a) || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  if (a.add === true && a.id != null && String(a.id).trim() !== "") return errContent("새 제품(add:true)에는 id 를 주지 않습니다. name 으로 이름을 주세요.");
+  const plan = await safeSectionWrite("products", (d) => {
+    const log = [];
+    let key, p, how, isNew = false;
+    if (a.add === true) {
+      const name = String(a.name ?? "").trim().slice(0, 100);
+      if (!name) return errContent("새 제품에는 name(제품 이름)이 필요합니다.");
+      const mine = secList(d).find(([, r]) => r.campusToken === token);
+      if (mine) return { done: true, result: { 결과: "이미 반영됨 (같은 token 의 요청)", 제품: prodBrief(mine[1]) } };
+      const same = secList(d).find(([, r]) => secName(r.name) === secName(name));
+      if (same) return errContent(`단가 계산기에 「${same[1].name}」(id=${same[1].id})이(가) 이미 있어 새로 만들지 않았습니다. 고치려면 add 없이 이 이름이나 id 로 요청하세요.`);
+      const id = secNewId(d), sid = id + 1;
+      const specName = String(a.newSpec ?? "").trim().slice(0, 60) || "요척서 1";
+      // 앱의 newProduct / newSpec 과 같은 모양
+      p = { id, name, specs: [{ id: sid, name: specName, fabrics: [{ id: sid + 1, matId: "", qty: "" }], extras: [{ id: sid + 2, laborId: "", customName: "", price: "", qty: "1" }], grades: [...PROD_GRADES], margins: { ...PROD_MARGINS }, priceOverrides: { A: "", B: "", C: "", D: "" }, selectedGrade: "A", adminRate: 10, marketPrice: "", createdAt: Date.now() }], activeSpecId: sid, include: true, marketPrice: "", campusToken: token };
+      if (a.category !== undefined) p.category = String(a.category ?? "").trim().slice(0, 40);
+      if (a.memo !== undefined) p.memo = String(a.memo ?? "").slice(0, 2000);
+      key = secNewKey(d); isNew = true; how = "새 제품";
+      log.push(`새 제품: ${name} (요척서 「${specName}」)`);
+    } else {
+      const f = findOne(d, a, "단가 계산기", prodBrief);
+      if (f.error) return secErr(f.error.includes("add:true") ? { ...f, error: f.error.replace("품목이 없습니다", "제품이 없습니다") } : f);
+      key = f.key; p = JSON.parse(JSON.stringify(f.record));
+    }
+    const before = JSON.parse(JSON.stringify(p));
+    // 제품 칸
+    if (!isNew) {
+      if (a.newName !== undefined) {
+        const n = String(a.newName ?? "").trim().slice(0, 100);
+        if (!n) return errContent("newName(제품 새 이름)이 비었습니다.");
+        const clash = secList(d).find(([k, r]) => k !== key && secName(r.name) === secName(n));
+        if (clash) return errContent(`단가 계산기에 「${clash[1].name}」(id=${clash[1].id})이(가) 이미 있어 그 이름으로 바꾸지 않았습니다.`);
+        if (p.name !== n) { log.push(`제품 이름: ${p.name} → ${n}`); p.name = n; }
+      }
+      if (a.category !== undefined) { const c = String(a.category ?? "").trim().slice(0, 40); if ((p.category || "") !== c) { log.push(`분류: ${p.category || "(미분류)"} → ${c || "(미분류)"}`); p.category = c; } }
+      if (a.memo !== undefined) { const m = String(a.memo ?? "").slice(0, 2000); if ((p.memo || "") !== m) { log.push(`제품 메모: ${secShow(p.memo)} → ${secShow(m)}`); p.memo = m; } }
+    }
+    // 고칠 요척서
+    let spec;
+    if (isNew) { spec = p.specs[0]; }
+    else {
+      const ps = prodPickSpec(p, a);
+      if (ps.error) return secErr(ps);
+      spec = ps.spec; how = ps.how;
+      if (a.newSpec !== undefined) {
+        const n = String(a.newSpec ?? "").trim().slice(0, 60);
+        if (!n) return errContent("newSpec(새 요척서 이름)이 비었습니다.");
+        const mine = p.specs.find((s) => s && s.campusToken === token);
+        if (mine) spec = mine;
+        else {
+          if (p.specs.some((s) => s && secName(s.name) === secName(n))) return errContent(`「${p.name}」에 요척서 「${n}」이(가) 이미 있습니다. 그 요척서를 고치려면 spec 으로 이름을 주세요.`);
+          const copy = JSON.parse(JSON.stringify(spec));
+          const used = new Set();
+          copy.id = prodRowId(p, used); copy.name = n; copy.createdAt = Date.now(); copy.campusToken = token;
+          copy.fabrics = (copy.fabrics || []).filter(Boolean).map((r) => ({ ...r, id: prodRowId(p, used) }));
+          copy.extras = (copy.extras || []).filter(Boolean).map((r) => ({ ...r, id: prodRowId(p, used) }));
+          p.specs = [...p.specs, copy];
+          log.push(`새 요척서: 「${n}」 (「${spec.name}」 복사)`);
+          spec = copy; how = `새 요척서 (「${before.specs.find((s) => String(s.id) === String(ps.spec.id)).name}」 복사)`;
+        }
+      }
+    }
+    const beforeSpec = before.specs ? before.specs.find((s) => String(s.id) === String(spec.id)) : null;
+    let e = prodApplyRows(p, spec, a, mats, labor, log); if (e) return secErr(e);
+    e = prodApplySpecFields(p, spec, a, log); if (e) return secErr(e);
+    if (a.setDelivery === true && String(p.deliverySpecId) !== String(spec.id)) {
+      const old = (p.specs.find((s) => String(s.id) === String(p.deliverySpecId)) || {}).name;
+      log.push(`납품가 요척서: ${old || "(미지정)"} → ${spec.name}`); p.deliverySpecId = spec.id;
+    }
+    const view = { 제품: prodBrief(p), 고친_요척서: spec.name, 고른_기준: how };
+    if (!log.length) return { done: true, result: { 결과: "변경 없음", 사유: "넘긴 값이 지금 값과 같거나 바꿀 칸이 없습니다.", ...view, 단가: prodPriceView(p, spec, mats, labor) } };
+    const want = String(p.id), canon = prodCanon(p), row = p;
+    return {
+      // replace: 제품 묶음이 비어 있을 때도 목록(배열) 모양을 지키도록 secPut 으로 통째 만든다 (fbApplyPatch 는 빈 값에서 객체를 만든다)
+      replace: true, patch: { [key]: row }, apply: (dd) => secPut(dd, key, row),
+      check: (dd) => { const g = secList(dd).find(([, r]) => String(r.id) === want); return !!g && prodCanon(g[1]) === canon; },
+      result: { 결과: isNew ? "새 제품 추가" : "수정", ...view, 바뀐_것: log, 단가_이전: beforeSpec ? prodPriceView(before, beforeSpec, mats, labor) : null, 단가_이후: prodPriceView(p, spec, mats, labor), 안내: "앱 단가 계산기에 곧 반영됩니다(다른 기기는 새로 고침 없이 따라옵니다). 마진율은 화면과 같은 납품가 대비 % 입니다." },
+    };
+  }, env);
+  return plan.isError ? plan : textContent(plan.result);
+}
+
 const TAX_LABELS = { biz: "사업체", taxType: "세목", period: "귀속", amount: "금액", dueDate: "납부기한", memo: "메모" };
 function taxBrief(r) {
   return { id: r.id, 사업체: r.biz, 세목: r.taxType, 귀속: r.period || "", 금액: r.amount, 납부기한: r.dueDate, 납부일: r.paidDate || "(미납)", ...(r.memo ? { 메모: r.memo } : {}) };
@@ -3181,6 +3513,7 @@ export async function callTool(params, env) {
     if (name === "list_backups") return await toolListBackups(args, env);
     if (name === "get_backup_section") return await toolGetBackupSection(args, env);
     if (name === "save_price_item") return await toolSavePriceItem(args, env);
+    if (name === "save_product") return await toolSaveProduct(args, env);
     if (name === "save_tax") return await toolSaveTax(args, env);
     if (name === "save_meeting") return await toolSaveMeeting(args, env);
     if (name === "save_purchase_order") return await toolSavePurchaseOrder(args, env);
