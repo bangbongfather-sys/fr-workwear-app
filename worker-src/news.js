@@ -16,12 +16,15 @@ export const NEWS_FEEDS = {
     press: [{ url: "https://www.safetynews.co.kr/rss/allArticle.xml", all: true }, { url: "https://www.anjunj.com/rss/allArticle.xml", all: true }, { url: "https://www.fpn119.co.kr/rss/allArticle.xml", all: true },
       "https://www.yna.co.kr/rss/news.xml", "https://www.yna.co.kr/rss/society.xml", "https://www.hankyung.com/feed/all-news"],
     kw: /방염|난연|방화복|소방복|안전복|보호복|보호구|작업복|산업안전|중대재해|산재|화재|소방|폭발|안전보건/,
-    gdelt: "(방염 OR 방화복 OR 산업안전 OR 중대재해) sourcelang:korean" },
+    gdelt: "(방염 OR 방화복 OR 산업안전 OR 중대재해) sourcelang:korean", bingQ: "산업안전 방화복" },
   "fr-industry": { q: "조선 OR 플랜트 OR 석유화학 안전", naver: "조선 플랜트 석유화학 안전", lang: "ko",
-    press: ["https://www.yna.co.kr/rss/industry.xml", "https://www.yna.co.kr/rss/economy.xml", "https://www.yna.co.kr/rss/news.xml", "https://www.hankyung.com/feed/all-news", "https://www.hankyung.com/feed/economy"],
-    kw: /조선|플랜트|석유화학|정유|화학|제철|철강|발전소|LNG|해양|원전|건설현장/,
+    press: ["https://www.yna.co.kr/rss/industry.xml", "https://www.yna.co.kr/rss/economy.xml", "https://www.yna.co.kr/rss/news.xml", "https://www.hankyung.com/feed/all-news", "https://www.hankyung.com/feed/economy",
+      "https://www.energy-news.co.kr/rss/allArticle.xml", "https://www.gasnews.com/rss/allArticle.xml"],
+    // 「조선」만 쓰면 조선대·조선일보·조선시대가 걸려서 조선업 쪽 말로만
+    kw: /조선업|조선소|조선사|조선해양|조선 ?3사|중공업|한화오션|HD현대|수주|선박|플랜트|석유화학|정유|화학공장|제철|철강|발전소|발전사|LNG|해양플랜트|원전|건설현장|가스안전/,
+    bingQ: "조선소 플랜트 안전",
     gdelt: "(조선 OR 플랜트 OR 석유화학) sourcelang:korean" },
-  "global-fr": { q: "flame resistant workwear OR FR clothing", lang: "en",
+  "global-fr": { q: "flame resistant workwear OR FR clothing", lang: "en", bingQ: "flame resistant clothing", yahooQ: "flame resistant clothing",
     gdelt: '("flame resistant" OR "flame-resistant" OR "fire resistant clothing" OR "arc flash" OR "protective clothing" OR "FR clothing") sourcelang:english' },
 };
 const BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
@@ -64,8 +67,12 @@ async function viaGoogle(f) {
   return parseRss(await r.text());
 }
 async function viaBing(f) {
+  try { return await viaBingQ(f, f.q); }
+  catch (e) { if (!f.bingQ) throw e; try { return await viaBingQ(f, f.bingQ); } catch (e2) { throw new Error(`${e.message} / 단순 검색어도 ${e2.message.replace(/^빙 /, "")}`); } }
+}
+async function viaBingQ(f, q) {
   const loc = f.lang === "en" ? "cc=US&setlang=en-US" : "cc=KR&setlang=ko-KR";
-  const r = await fetch(`https://www.bing.com/news/search?q=${encodeURIComponent(f.q)}&format=rss&${loc}`, { headers: { "User-Agent": BROWSER_UA, "Accept": "application/rss+xml, application/xml;q=0.9, */*;q=0.8", "Accept-Language": f.lang === "en" ? "en-US,en;q=0.9" : "ko-KR,ko;q=0.9" } });
+  const r = await fetch(`https://www.bing.com/news/search?q=${encodeURIComponent(q)}&format=rss&${loc}`, { headers: { "User-Agent": BROWSER_UA, "Accept": "application/rss+xml, application/xml;q=0.9, */*;q=0.8", "Accept-Language": f.lang === "en" ? "en-US,en;q=0.9" : "ko-KR,ko;q=0.9" } });
   if (!r.ok) throw new Error(`빙 ${r.status}`);
   const txt = await r.text(), items = parseRss(txt);
   if (!items.length) throw new Error(`빙 0건 (${(r.headers.get("content-type") || "").split(";")[0]} ${txt.length}자)`);
@@ -95,10 +102,22 @@ async function viaPress(f) {
   if (!out.length) throw new Error(`언론사 RSS 맞는 기사 없음 (받음: ${stat.join(", ") || "없음"}${errs.length ? ` · 실패: ${errs.join(", ")}` : ""})`);
   return out.slice(0, 40);
 }
+// 야후 뉴스 검색 RSS — 영어 묶음 예비 출처
+async function viaYahoo(f) {
+  if (!f.yahooQ) return null;
+  const r = await fetch(`https://news.search.yahoo.com/rss?p=${encodeURIComponent(f.yahooQ)}`, { headers: { "User-Agent": BROWSER_UA, "Accept": "application/rss+xml, application/xml;q=0.9, */*;q=0.8", "Accept-Language": "en-US,en;q=0.9" } });
+  if (!r.ok) throw new Error(`야후 ${r.status}`);
+  const txt = await r.text(), items = parseRss(txt);
+  if (!items.length) throw new Error(`야후 0건 (${(r.headers.get("content-type") || "").split(";")[0]} ${txt.length}자)`);
+  return items.map(it => ({ ...it, source: it.source || host(it.link) }));
+}
 // GDELT 세계 뉴스 검색 — 키 없이 쓰는 공개 검색. 최근 2주 기사를 최신순으로
 async function viaGdelt(f) {
   if (!f.gdelt) return null;
-  const r = await fetch(`https://api.gdeltproject.org/api/v2/doc/doc?query=${encodeURIComponent(f.gdelt)}&mode=artlist&format=json&maxrecords=40&sort=datedesc&timespan=14d`, { headers: { "User-Agent": BROWSER_UA } });
+  const url = `https://api.gdeltproject.org/api/v2/doc/doc?query=${encodeURIComponent(f.gdelt)}&mode=artlist&format=json&maxrecords=40&sort=datedesc&timespan=14d`;
+  let r = await fetch(url, { headers: { "User-Agent": BROWSER_UA } });
+  // GDELT 는 같은 곳에서 5초에 한 번만 받는다 — 여러 서버가 같이 쓰는 주소라 429 가 잦아 6초 쉬고 한 번 더
+  if (r.status === 429) { await new Promise(ok => setTimeout(ok, 6000)); r = await fetch(url, { headers: { "User-Agent": BROWSER_UA } }); }
   if (!r.ok) throw new Error(`GDELT ${r.status}`);
   const txt = await r.text(); let j; try { j = JSON.parse(txt); } catch { throw new Error(`GDELT 응답 이상 (${txt.slice(0, 40).replace(/\s+/g, " ")})`); }
   const d = (s) => { const m = String(s || "").match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/); return m ? `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}Z` : ""; };
@@ -122,7 +141,7 @@ export async function newsFeed(feedKey, { fresh = false, env = {} } = {}) {
   const lastK = new Request(`https://nj-news-cache.local/v2-last/${feedKey}`);   // 마지막 성공 결과 — 모든 출처가 막힐 때 대신 보여 줌 (7일)
   if (cache && !fresh) { const hit = await cache.match(ck); if (hit) return await hit.json(); }
   const tried = [];
-  for (const [via, fn] of [["naver", viaNaver], ["google", viaGoogle], ["bing", viaBing], ["press", viaPress], ["gdelt", viaGdelt], ["rss2json", viaRss2json]]) {
+  for (const [via, fn] of [["naver", viaNaver], ["google", viaGoogle], ["bing", viaBing], ["press", viaPress], ["yahoo", viaYahoo], ["gdelt", viaGdelt], ["rss2json", viaRss2json]]) {
     try {
       const items = await fn(f, env);
       if (items == null) continue;                       // 이 출처는 안 씀(키 없음)
