@@ -539,6 +539,71 @@ const TOOLS = [
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
   },
+  {
+    name: "save_money",
+    description:
+      "장부·입금내역·미수금 원장을 고쳐 저장합니다. 세 곳은 늘 함께 저장되고(한쪽만 바뀌지 않음), 저장 뒤 다시 읽어 확인합니다. " +
+      "규칙: 장부를 「입금완료」로 만드는 건 입금을 골라 처리할 때뿐이며 입금액이 청구액과 1원까지 같아야 합니다(적거나 많으면 미수금 원장 입금 link.kind \"ar\"). " +
+      "입금완료·입금 연결·부분 입금 마감 줄의 금액·이름은 바꾸지 않습니다(앱에서). 사용자 자료를 바꾸기 전에 무엇을 몇 건 바꾸는지 먼저 말하고, 필요하면 dry:true 로 미리 보세요. 같은 token 으로 다시 보내면 한 번만 반영됩니다.\n" +
+      "op: deposit_process {depositId, client, link:{kind:\"ledger\",ym,clientId}|{kind:\"ar\"}|{kind:\"none\"}, memo} — 입금 한 건 처리(memo 는 미수금 원장 설명 끝과 입금 메모에 적힘, 예: \"10/2 전표 #7\") · " +
+      "deposit_batch {depositIds, client, link, memos[] 또는 memo} — 여러 입금 · deposit_undo {depositId} — 처리 되돌리기 · " +
+      "deposit_memo {depositId, memo} · ar_memo {client, entryId, memo} — 미수금 원장 기록 설명 끝 메모 · ledger_memo {month, name|clientId, memo} · " +
+      "ledger_status {month, name, status:\"미입금\"} — 입금이 안 붙은 입금완료를 미입금으로 · ledger_add {month, name, supply, tax?, total?, memo?} — 장부 줄 추가(세액 없으면 공급가 10%, 마이너스면 「반품」) · " +
+      "ledger_edit {month, name|clientId, fields:{supply,tax,total,name,memo}} · ledger_delete {month, name|clientId}. " +
+      "입금 id 는 get_business_section(bankDeposits) 또는 slipMatch, 장부 줄 id 는 ledgers 에서 확인합니다.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        op: { type: "string", enum: ["deposit_process", "deposit_batch", "deposit_undo", "deposit_memo", "ar_memo", "ledger_status", "ledger_memo", "ledger_add", "ledger_edit", "ledger_delete"], description: "할 일" },
+        depositId: { type: ["string", "number"], description: "입금 id" },
+        depositIds: { type: "array", items: { type: ["string", "number"] }, description: "여러 입금 id (deposit_batch)" },
+        client: { type: "string", description: "거래처 이름 (입금 처리·미수금 원장)" },
+        link: { type: "object", description: "입금 연결: {kind:\"ledger\", ym:\"2026-10\", clientId:\"장부 줄 id\"} · {kind:\"ar\"} · {kind:\"none\"}" },
+        memo: { type: "string", description: "메모 (예: \"10/2 전표 #7\")" },
+        memos: { type: "array", items: { type: "string" }, description: "deposit_batch 에서 depositIds 와 같은 순서의 메모" },
+        entryId: { type: ["string", "number"], description: "미수금 원장 기록 id (ar_memo)" },
+        month: { type: "string", description: "장부 달 YYYY-MM" },
+        name: { type: "string", description: "장부 거래처 이름" },
+        clientId: { type: ["string", "number"], description: "장부 줄 id (이름이 겹칠 때)" },
+        status: { type: "string", description: "ledger_status 의 상태 (\"미입금\")" },
+        supply: { type: ["number", "string"], description: "공급가" }, tax: { type: ["number", "string"], description: "세액" }, total: { type: ["number", "string"], description: "합계" },
+        fields: { type: "object", description: "ledger_edit 에서 바꿀 칸 {supply, tax, total, name, memo}" },
+        allowDuplicate: { type: "boolean", description: "ledger_add 에서 같은 이름 줄이 있어도 한 줄 더 넣기" },
+        dry: { type: "boolean", description: "true 면 저장하지 않고 바뀔 내용만 보여 줌" },
+        token: { type: "string", description: "같은 요청이 두 번 반영되지 않게 하는 임의의 문자열" },
+      },
+      required: ["op"],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
+  },
+  {
+    name: "save_business_section",
+    description:
+      "앱의 나머지 탭을 고쳐 저장합니다(앱과 동시에 저장해도 덮어쓰지 않게 읽은 뒤 바뀌었으면 다시 계산). 바뀐 칸의 이전·이후를 돌려줍니다. dry:true 면 미리보기만. 같은 token 으로 다시 보내면 한 번만.\n" +
+      "목록형 탭 — clients(거래처·등급) suppliers(공급처) accounts(통장 잔액) investments(투자) cashFlows(자금흐름) scheduledExpenses(예정지출) recurringSchedules(정기일정) notes(메모) bids(입찰-수동) leaves(휴가): " +
+      "op update {section, id 또는 name, fields:{칸:값, 값 null 이면 칸 지움}} · add {section, fields} · delete {section, id 또는 name}. 칸 이름은 get_business_section 으로 먼저 보고 같은 이름을 쓰세요.\n" +
+      "열쇠형 탭 — monthlySales(월매출, key \"2026-12\") yearlyRevenue purchaseDateMemos dailyNotes(하루 기록, key 날짜) weeklyGoals: op set_key {section, key, value} · delete_key {section, key}.\n" +
+      "그 밖의 저장(op 만 주면 됨, 미리보기 없음): stock_adjust {code, qty, note} 재고 · orders_batch / order_update / order_delete 판매 기록 · payable_pay {supplier, amount, date, memo} / payable_pay_delete 공급처 지급 · " +
+      "hr_employee {rows} · hr_payroll {ym, rows} · quote_save 견적 · note_add / daily_append 메모 · sales_row_update / sales_row_delete {d, i, match, fields} 이카운트 판매 줄 · tax_paid {id, paidDate}. " +
+      "장부·입금내역·미수금은 save_money, 제품은 save_product, 원단·공임 단가는 save_price_item, 발주는 save_purchase_order, 세금은 save_tax, 회의록은 save_meeting, 매입은 record_intake, 일정은 add_todo/update_todo/delete_todo.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        op: { type: "string", description: "update · add · delete · set_key · delete_key, 또는 그 밖의 저장 op" },
+        section: { type: "string", description: "탭 이름 (위 목록)" },
+        id: { type: ["string", "number"], description: "고칠 항목 id" },
+        name: { type: "string", description: "id 대신 이름으로 고를 때 (하나만 맞아야 함)" },
+        fields: { type: "object", description: "바꿀 칸: 값" },
+        key: { type: "string", description: "열쇠형 탭의 열쇠 (예: \"2026-12\")" },
+        value: { description: "열쇠형 탭에 넣을 값 (숫자·글·객체)" },
+        dry: { type: "boolean", description: "true 면 저장하지 않고 바뀔 내용만" },
+        token: { type: "string", description: "같은 요청이 두 번 반영되지 않게 하는 임의의 문자열" },
+      },
+      required: ["op"],
+      additionalProperties: true,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
+  },
 ];
 
 /* ───────── 외부 정보 (AI 직원용) ───────── */
@@ -790,7 +855,7 @@ async function toolGetSection(args, env) {
   // 배포 확인용 마커 — 어떤 커밋이 라이브인지 원격에서 검증 (Claude가 배포 상태 점검에 사용)
   if (section === "_version") {
     // 배포 확인용 — 앱(index.html)만 바뀐 커밋은 자동 배포가 안 걸리는 경우가 있어, 앱을 고칠 때 이 값을 같이 올려 배포를 확실히 한다
-    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-16-slip2", note: "판매 전표 조회(salesSlips) · 입금↔전표 맞춰 보기(slipMatch) · 후보 없는 입금은 한 줄로" }) }] };
+    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-16-save1", note: "프로젝트에서 저장: save_money(장부·입금·미수금) · save_business_section(나머지 탭) · 입금 처리 메모" }) }] };
   }
   // 뉴스 탭 진단 — "_news:피드" (캐시 사용) · "_news:피드:fresh" (출처를 새로 시도). 어느 출처로 받았는지·실패 이유·첫 기사 제목 몇 개
   if (section.startsWith("_news:")) {
@@ -894,6 +959,12 @@ async function toolGetSection(args, env) {
     const st = await fbGet("/frw/stock", env.FIREBASE_DB_SECRET);
     const items = asList(st && st.items).map((i) => ({ 코드: i.code, 품명: i.name, 수량: toNumber(i.qty), 안전재고: i.safeQty === "" || i.safeQty == null ? null : toNumber(i.safeQty), ...(i.adjustedAt ? { 조정: i.adjustedAt, 조정사유: i.adjustNote || "" } : {}) }));
     return textContent({ 반영시각: (st && st.updatedAt) || null, 품목수: items.length, 품목: items, 조정가능: true });
+  }
+  // 도구 목록이 예전 것일 때 저장 우회 — "_money:" / "_save:" + JSON (save_money · save_business_section 과 같은 인자)
+  if (section.startsWith("_money:") || section.startsWith("_save:")) {
+    const cut = section.indexOf(":") + 1; let a;
+    try { a = JSON.parse(section.slice(cut)); } catch { return errContent("저장 인자 JSON 이 잘못됐습니다."); }
+    return section.startsWith("_money:") ? await toolSaveMoney(a || {}, env) : await toolSaveSection(a || {}, env);
   }
   // 커넥터가 record_intake 를 아직 못 볼 때의 우회: section = "_intake:" + JSON 인자
   if (section.startsWith("_write:")) {
@@ -1381,6 +1452,7 @@ async function safeSectionWrite(section, mutate, env) {
     const { etag, value: data } = await fbGetTagged(`/frw/${section}`, S);
     const plan = mutate(data);
     if (plan.isError || plan.done) return plan;
+    if (env.__dry) return { done: true, result: { 미리보기: "저장하지 않았습니다 — dry 없이 같은 요청을 다시 보내면 저장합니다", ...(plan.result || {}) } };
     const next = plan.replace ? plan.apply(data) : fbApplyPatch(data, plan.patch);   // 삭제처럼 배열을 다시 써야 할 때만 apply
     if (!(await fbPutIfMatch(`/frw/${section}`, next, etag, S))) continue;   // 읽은 뒤 누가 바꿨다 — 다시 읽고 다시 계산
     await fbPatch(`/frw`, { [`_sigs/${section}`]: sectionSignature(next) }, S);
@@ -1416,6 +1488,8 @@ async function moneyWrite(mutate, env) {
     const keys = Object.keys(plan.patch || {});
     if (!keys.length) return plan;
     if (keys.some((k) => !MONEY_SECTIONS.some((s) => k.startsWith(s + "/")))) throw new Error("moneyWrite: 세 묶음 밖 경로");
+    // 미리보기 — 무엇이 바뀌는지만 알려 주고 쓰지 않는다
+    if (env.__dry) return { done: true, result: { 미리보기: "저장하지 않았습니다 — dry 없이 같은 요청을 다시 보내면 저장합니다", ...(plan.result || {}), 바뀌는곳: keys.map((k) => k.split("/").slice(0, 3).join("/")) } };
     const body = { ...plan.patch }, nextRevs = { ...((revs && typeof revs === "object") ? revs : {}) };
     for (const s of MONEY_SECTIONS) {
       const sub = {}; for (const k of keys) if (k.startsWith(s + "/")) sub[k.slice(s.length + 1)] = plan.patch[k];
@@ -1943,8 +2017,11 @@ function billCloseCheck(D, ym, cid, client, deps, token) {
 function depFind(D, id) { const e = entriesOf(D.bankDeposits && D.bankDeposits.items).find(([, x]) => String(x.id) === id); return e ? { k: e[0], dep: e[1] } : null; }
 function arEntriesOf(D, key) { const c = D.clientAR && D.clientAR[key]; return { cur: c || { entries: [] }, list: c ? asList(c.entries) : [] }; }
 
+// 메모 — 미수금 원장 입금 기록 설명 끝(「은행입금 (입금자) — 10/2 전표 #7」)과 입금내역 메모에 함께 적는다
+const memoText = (v) => String(v ?? "").replace(/\s+/g, " ").trim().slice(0, 120);
+const depMemoJoin = (old, m) => { const o = String(old || "").trim(); return !m ? o : !o ? m : o.includes(m) ? o : `${o} · ${m}`; };
 async function toolDepositProcess(a, env) {
-  const want = String(a.depositId || ""), client = String(a.client || "").trim();
+  const want = String(a.depositId || ""), client = String(a.client || "").trim(), memo = memoText(a.memo);
   const token = String(a.token || `${Date.now()}`).slice(0, 64);
   const link = a.link && typeof a.link === "object" ? a.link : { kind: "none" };
   if (!want) return errContent("depositId 가 필요합니다.");
@@ -1968,15 +2045,15 @@ async function toolDepositProcess(a, env) {
       const key = fbEsc(client), { cur, list } = arEntriesOf(D, key);
       const had = list.find((e) => e.campusToken === token);
       const entryId = had ? had.id : tokenEntryId(token, new Set(list.map((e) => String(e.id))));
-      if (!had) patch[`clientAR/${key}`] = { ...cur, entries: [...list, { id: entryId, type: "입금", desc: `은행입금 (${dep.name || ""})`, amount: Math.round(toNumber(dep.amount)), date: dep.date, campusToken: token }] };
+      if (!had) patch[`clientAR/${key}`] = { ...cur, entries: [...list, { id: entryId, type: "입금", desc: `은행입금 (${dep.name || ""})${memo ? ` — ${memo}` : ""}`, amount: Math.round(toNumber(dep.amount)), date: dep.date, campusToken: token }] };
       checks.push((dd) => arEntriesOf(dd, key).list.some((e) => String(e.id) === String(entryId)));
       finalLink = { kind: "ar", entryId };
     }
     const nmKey = fbEsc(payNorm(dep.name));
-    patch[`bankDeposits/items/${dk}`] = { ...dep, status: "done", client, link: finalLink, doneAt: Date.now(), campusToken: token };
+    patch[`bankDeposits/items/${dk}`] = { ...dep, status: "done", client, link: finalLink, doneAt: Date.now(), campusToken: token, ...(memo ? { memo: depMemoJoin(dep.memo, memo) } : {}) };
     if (nmKey) patch[`bankDeposits/nameMap/${nmKey}`] = client;
     checks.push((dd) => { const g = depFind(dd, want); return !!g && g.dep.status === "done" && g.dep.campusToken === token; });
-    return { patch, check: (dd) => checks.every((fn) => fn(dd)), result: { 결과: "입금완료 처리", 입금: { 날짜: dep.date, 입금자: dep.name, 금액: toNumber(dep.amount) }, 거래처: client, 연결: finalLink } };
+    return { patch, check: (dd) => checks.every((fn) => fn(dd)), result: { 결과: "입금완료 처리", 입금: { 날짜: dep.date, 입금자: dep.name, 금액: toNumber(dep.amount) }, 거래처: client, 연결: finalLink, ...(memo ? { 메모: memo } : {}) } };
   }, env);
   return plan.isError ? plan : textContent(plan.result);
 }
@@ -1986,6 +2063,8 @@ async function toolDepositBatch(a, env) {
   const ids = [...new Set((Array.isArray(a.depositIds) ? a.depositIds : []).map(String))].slice(0, 200);
   const client = String(a.client || "").trim(), token = String(a.token || `${Date.now()}`).slice(0, 64);
   const link = a.link && typeof a.link === "object" ? a.link : { kind: "none" };
+  // 메모 — memos 는 depositIds 와 같은 순서, memo 는 모두에 같은 글
+  const memoOf = (id) => { const i = (Array.isArray(a.depositIds) ? a.depositIds.map(String) : []).indexOf(String(id)); return memoText(Array.isArray(a.memos) && i >= 0 ? a.memos[i] : a.memo); };
   if (!ids.length) return errContent("선택한 입금이 없습니다.");
   if (!client) return errContent("거래처(client)를 정해 주세요.");
   if (!["ledger", "ar", "none"].includes(link.kind || "none")) return errContent('link.kind 는 "ledger" · "ar" · "none" 중 하나입니다.');
@@ -2012,7 +2091,7 @@ async function toolDepositBatch(a, env) {
       deps.forEach((x, i) => {
         const tk = `${token}#${i}`, had = list.find((e) => e.campusToken === tk);
         const id = had ? had.id : tokenEntryId(tk, taken); taken.add(String(id));
-        if (!had) adds.push({ id, type: "입금", desc: `은행입금 (${x.name || ""})`, amount: Math.round(toNumber(x.amount)), date: x.date, campusToken: tk });
+        if (!had) adds.push({ id, type: "입금", desc: `은행입금 (${x.name || ""})${memoOf(x.id) ? ` — ${memoOf(x.id)}` : ""}`, amount: Math.round(toNumber(x.amount)), date: x.date, campusToken: tk });
         linkOf[x.id] = { kind: "ar", entryId: id };
       });
       if (adds.length) patch[`clientAR/${key}`] = { ...cur, entries: [...list, ...adds] };
@@ -2020,7 +2099,7 @@ async function toolDepositBatch(a, env) {
       checks.push((dd) => { const have = new Set(arEntriesOf(dd, key).list.map((e) => String(e.id))); return want.every((id) => have.has(id)); });
     } else deps.forEach((x) => { linkOf[x.id] = { kind: "none" }; });
     const now = Date.now();
-    found.forEach(({ k, dep }) => { patch[`bankDeposits/items/${k}`] = { ...dep, status: "done", client, link: linkOf[dep.id], doneAt: now, campusToken: token }; });
+    found.forEach(({ k, dep }) => { const m = memoOf(dep.id); patch[`bankDeposits/items/${k}`] = { ...dep, status: "done", client, link: linkOf[dep.id], doneAt: now, campusToken: token, ...(m ? { memo: depMemoJoin(dep.memo, m) } : {}) }; });
     deps.forEach((x) => { const nk = fbEsc(payNorm(x.name)); if (nk) patch[`bankDeposits/nameMap/${nk}`] = client; });
     checks.push((dd) => ids.every((id) => { const g = depFind(dd, id); return !!g && g.dep.status === "done" && g.dep.campusToken === token; }));
     return { patch, check: (dd) => checks.every((fn) => fn(dd)), result: { 결과: "일괄 입금완료", 건수: deps.length, 합계: total, 거래처: client, 연결: link.kind === "ledger" ? { 월: link.ym } : (link.kind || "none") } };
@@ -2069,6 +2148,208 @@ async function toolDepositUndo(a, env) {
     checks.push((dd) => { const g = depFind(dd, want); return !!g && g.dep.status === "pending"; });
     return { patch, check: (dd) => checks.every((fn) => fn(dd)), result: { 결과: "되돌림", 입금자: dep.name, 금액: toNumber(dep.amount), 거래처: dep.client } };
   }, env);
+  return plan.isError ? plan : textContent(plan.result);
+}
+
+// ── 프로젝트 대화에서 고치고 저장하기 (2026-12-16) ──
+// 「저장하는 도구가 없다」던 일: 저장 기능은 _write 등 숨은 주소에만 있었다. 두 도구로 모은다.
+//   save_money — 장부·입금내역·미수금 원장(세 묶음은 늘 함께, moneyWrite)
+//   save_business_section — 나머지 탭(통장·거래처·공급처·투자·자금흐름·예정지출·정기일정·메모·입찰·월매출 …)과 기존 쓰기들
+// 둘 다 dry:true 면 무엇이 바뀌는지만 알려 주고 쓰지 않는다.
+const ledgerLinkedDeps = (D, ym, cid) => entriesOf(D.bankDeposits && D.bankDeposits.items).filter(([, x]) => x.status === "done" && depLinkMonths(x.link).some((m) => m.ym === ym && m.clientId === cid)).map(([, x]) => x);
+function ledgerRowFind(D, ym, a) {
+  const rows = entriesOf(D.ledgers && D.ledgers[ym] && D.ledgers[ym].clients);
+  if (a.clientId != null && a.clientId !== "") { const h = rows.find(([, r]) => String(r.id) === String(a.clientId)); return h ? { k: h[0], row: h[1] } : errContent(`${ym} 장부에 id=${a.clientId} 줄이 없습니다.`); }
+  const nm = String(a.name || "").trim(); if (!nm) return errContent("장부 줄을 고르려면 clientId 또는 name(거래처 이름)이 필요합니다.");
+  const exact = rows.filter(([, r]) => String(r.name || "").trim() === nm), near = exact.length ? exact : rows.filter(([, r]) => sNorm(r.name).includes(sNorm(nm)));
+  if (near.length === 1) return { k: near[0][0], row: near[0][1] };
+  if (!near.length) return errContent(`${ym} 장부에 「${nm}」 줄이 없습니다.`);
+  return errContent(`${ym} 장부에 「${nm}」에 맞는 줄이 ${near.length}개입니다 — clientId 로 골라 주세요: ${near.map(([, r]) => `${r.name}(id ${r.id}, ${toNumber(r.total)}원)`).join(", ")}`);
+}
+const retStatus = (total) => (Math.round(total) < 0 ? "반품" : "미입금");
+async function toolSaveMoney(a, env) {
+  const op = String(a.op || ""), token = String(a.token || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`).slice(0, 64);
+  const run = (fn) => (a.dry ? fn({ ...env, __dry: true }) : fn(env));
+  if (op === "deposit_process") return await run((e) => toolDepositProcess(a, e));
+  if (op === "deposit_batch") return await run((e) => toolDepositBatch(a, e));
+  if (op === "deposit_undo") return await run((e) => toolDepositUndo(a, e));
+  if (op === "ledger_status") return await run((e) => toolLedgerStatus(a, e));
+  const W = (n) => Math.round(toNumber(n)).toLocaleString("ko-KR");
+  const go = async (mutate) => { const plan = await moneyWrite(mutate, a.dry ? { ...env, __dry: true } : env); return plan.isError ? plan : textContent(plan.result); };
+  if (op === "deposit_memo") {
+    const want = String(a.depositId || ""), memo = memoText(a.memo);
+    if (!want) return errContent("depositId 가 필요합니다.");
+    return await go((D) => {
+      const f = depFind(D, want); if (!f) return errContent(`입금 id=${want} 이(가) 없습니다.`);
+      if (String(f.dep.memo || "") === memo) return { done: true, result: { 결과: "이미 같은 메모" } };
+      return { patch: { [`bankDeposits/items/${f.k}`]: { ...f.dep, memo } }, check: (dd) => { const g = depFind(dd, want); return !!g && String(g.dep.memo || "") === memo; }, result: { 결과: "입금 메모 저장", 입금: `${f.dep.date} ${f.dep.name} ${W(f.dep.amount)}원`, 이전: f.dep.memo || "", 이후: memo } };
+    });
+  }
+  if (op === "ar_memo") {
+    const client = String(a.client || "").trim(), eid = String(a.entryId || ""), memo = memoText(a.memo);
+    if (!client || !eid) return errContent("client(미수금 원장 거래처 이름)와 entryId 가 필요합니다.");
+    return await go((D) => {
+      const key = fbEsc(client), { cur, list } = arEntriesOf(D, key);
+      const e = list.find((x) => String(x.id) === eid); if (!e) return errContent(`미수금 원장 「${client}」에 기록 id=${eid} 이(가) 없습니다.`);
+      const base = String(e.desc || "").replace(/\s+—\s+[^—]*$/, "");
+      const desc = memo ? `${base} — ${memo}` : base;
+      if (desc === e.desc) return { done: true, result: { 결과: "이미 같은 메모" } };
+      return { patch: { [`clientAR/${key}`]: { ...cur, entries: list.map((x) => (String(x.id) === eid ? { ...x, desc } : x)) } },
+        check: (dd) => arEntriesOf(dd, key).list.some((x) => String(x.id) === eid && x.desc === desc), result: { 결과: "미수금 원장 기록 메모 저장", 이전: e.desc || "", 이후: desc } };
+    });
+  }
+  const ym = String(a.month || a.ym || "");
+  if (["ledger_add", "ledger_edit", "ledger_delete", "ledger_memo"].includes(op) && !/^\d{4}-\d{2}$/.test(ym)) return errContent("month 는 YYYY-MM 입니다.");
+  if (op === "ledger_memo") {
+    const memo = memoText(a.memo);
+    return await go((D) => {
+      const h = ledgerRowFind(D, ym, a); if (h.isError) return h;
+      if (h.row.settle) return errContent("부분 입금으로 닫은 청구라 메모 끝에 마감 글이 붙어 있습니다 — 앱 장부에서 고쳐 주세요(아무것도 바꾸지 않음).");
+      if (String(h.row.memo || "") === memo) return { done: true, result: { 결과: "이미 같은 메모" } };
+      return { patch: { [`ledgers/${ym}/clients/${h.k}`]: { ...h.row, memo } }, check: (dd) => { const g = ledgerBillFor(dd, ym, String(h.row.id)); return !!g && String(g.row.memo || "") === memo; }, result: { 결과: "장부 메모 저장", 월: ym, 거래처: h.row.name, 이전: h.row.memo || "", 이후: memo } };
+    });
+  }
+  // 장부 줄 추가·고치기·지우기 — 입금이 붙지 않은 미입금(또는 반품) 줄만. 입금완료·입금 연결·부분 입금 마감 줄은 금액을 바꾸면 입금내역·미수금과 어긋나므로 거절
+  const editable = (D, h) => {
+    if (h.row.settle) return "부분 입금으로 닫은 청구입니다";
+    if (h.row.status === "입금완료") return "「입금완료」 청구입니다";
+    if (h.row.status === "법인 거래") return "「법인 거래」 줄입니다";
+    const linked = ledgerLinkedDeps(D, ym, String(h.row.id));
+    if (linked.length) return `입금 ${linked.length}건이 연결돼 있습니다`;
+    return "";
+  };
+  const num = (v) => { const x = Number(String(v ?? "").replace(/[,\s원]/g, "")); return Number.isFinite(x) ? Math.round(x) : NaN; };
+  if (op === "ledger_add") {
+    const name = String(a.name || "").trim(), supply = num(a.supply);
+    if (!name) return errContent("name(거래처 이름)이 필요합니다.");
+    if (!Number.isFinite(supply)) return errContent("supply(공급가)는 숫자여야 합니다.");
+    const tax = a.tax == null || a.tax === "" ? Math.round(supply * 0.1) : num(a.tax);
+    if (!Number.isFinite(tax)) return errContent("tax(세액)는 숫자여야 합니다.");
+    const total = a.total == null || a.total === "" ? supply + tax : num(a.total);
+    if (!Number.isFinite(total) || total === 0) return errContent("합계가 0 이거나 숫자가 아닙니다.");
+    return await go((D) => {
+      const rows = entriesOf(D.ledgers && D.ledgers[ym] && D.ledgers[ym].clients);
+      const mine = rows.find(([, r]) => r.campusToken === token); if (mine) return { done: true, result: { 결과: "이미 반영됨", id: mine[1].id } };
+      const same = rows.find(([, r]) => sNorm(r.name) === sNorm(name));
+      if (same && !a.allowDuplicate) return errContent(`${ym} 장부에 「${same[1].name}」 줄이 이미 있습니다(id ${same[1].id}, ${W(same[1].total)}원) — 금액을 바꾸려면 ledger_edit, 그래도 한 줄 더 넣으려면 allowDuplicate:true`);
+      const ids = new Set(rows.map(([, r]) => String(r.id))); let id = Date.now(); while (ids.has(String(id))) id++;
+      const row = { id, name, supply, tax, total, status: retStatus(total), memo: memoText(a.memo), ar: [], campusToken: token };
+      const L = D.ledgers && D.ledgers[ym], arr = L && L.clients;
+      const key = Array.isArray(arr) || arr == null ? String(Array.isArray(arr) ? arr.length : 0) : `c${id}`;
+      return { patch: { [`ledgers/${ym}/clients/${key}`]: row }, check: (dd) => !!ledgerBillFor(dd, ym, String(id)), result: { 결과: "장부 줄 추가", 월: ym, 거래처: name, 공급가: supply, 세액: tax, 합계: total, 상태: row.status, id } };
+    });
+  }
+  if (op === "ledger_edit") {
+    const F = a.fields && typeof a.fields === "object" ? a.fields : {};
+    return await go((D) => {
+      const h = ledgerRowFind(D, ym, a); if (h.isError) return h;
+      const why = editable(D, h); if (why) return errContent(`${why} — 서버에서는 금액·이름을 바꾸지 않습니다(아무것도 바꾸지 않음). 앱 장부에서 「미입금」으로 되돌린 뒤 고쳐 주세요.`);
+      const row = { ...h.row };
+      if (F.name != null && String(F.name).trim()) row.name = String(F.name).trim().slice(0, 80);
+      if (F.memo != null) row.memo = memoText(F.memo);
+      const changedMoney = ["supply", "tax", "total"].some((k) => F[k] != null && F[k] !== "");
+      if (changedMoney) {
+        if (F.supply != null && F.supply !== "") row.supply = num(F.supply);
+        if (F.tax != null && F.tax !== "") row.tax = num(F.tax); else if (F.supply != null && F.supply !== "") row.tax = Math.round(row.supply * 0.1);
+        row.total = F.total != null && F.total !== "" ? num(F.total) : row.supply + row.tax;
+        if (![row.supply, row.tax, row.total].every(Number.isFinite)) return errContent("금액은 숫자여야 합니다.");
+        row.status = retStatus(row.total);
+      }
+      if (row.name !== h.row.name && D.clientAR && D.clientAR[fbEsc(h.row.name)]) return errContent(`「${h.row.name}」은 미수금 원장이 있는 이름이라 바꾸면 원장과 갈라집니다 — 앱에서 바꿔 주세요.`);
+      const diff = {}; for (const k of ["name", "supply", "tax", "total", "status", "memo"]) if (String(row[k] ?? "") !== String(h.row[k] ?? "")) diff[k] = { 이전: h.row[k] ?? "", 이후: row[k] };
+      if (!Object.keys(diff).length) return { done: true, result: { 결과: "바뀐 것 없음" } };
+      return { patch: { [`ledgers/${ym}/clients/${h.k}`]: row }, check: (dd) => { const g = ledgerBillFor(dd, ym, String(h.row.id)); return !!g && Object.keys(diff).every((k) => String(g.row[k] ?? "") === String(row[k] ?? "")); }, result: { 결과: "장부 줄 고침", 월: ym, 거래처: row.name, 바뀜: diff } };
+    });
+  }
+  if (op === "ledger_delete") {
+    return await go((D) => {
+      const h = ledgerRowFind(D, ym, a); if (h.isError) return h;
+      const why = editable(D, h); if (why) return errContent(`${why} — 서버에서는 지우지 않습니다(아무것도 바꾸지 않음).`);
+      const L = D.ledgers[ym], arr = L.clients;
+      const next = Array.isArray(arr) ? arr.filter((r, i) => r && String(i) !== h.k) : Object.fromEntries(Object.entries(arr).filter(([k]) => k !== h.k));
+      return { patch: { [`ledgers/${ym}/clients`]: next }, check: (dd) => !ledgerBillFor(dd, ym, String(h.row.id)), result: { 결과: "장부 줄 지움", 월: ym, 거래처: h.row.name, 합계: toNumber(h.row.total) } };
+    });
+  }
+  return errContent('op 는 deposit_process · deposit_batch · deposit_undo · deposit_memo · ar_memo · ledger_status · ledger_memo · ledger_add · ledger_edit · ledger_delete 중 하나입니다.');
+}
+
+// 일반 탭 — 목록형(id 가 있는 항목)과 열쇠형(달·날짜 → 값)
+const GEN_LIST = ["clients", "suppliers", "accounts", "investments", "cashFlows", "scheduledExpenses", "recurringSchedules", "notes", "bids", "leaves"];
+const GEN_KEYED = ["monthlySales", "yearlyRevenue", "purchaseDateMemos", "dailyNotes", "weeklyGoals"];
+// 전용 저장이 있는 탭 — 그쪽으로 안내 (계산·연결 규칙을 지키려고)
+const SAVE_ROUTE = {
+  ledgers: "save_money", bankDeposits: "save_money", clientAR: "save_money",
+  products: "save_product", materials: "save_price_item", laborItems: "save_price_item",
+  purchaseOrders: "save_purchase_order", taxes: "save_tax (내기 표시는 mark_tax_paid)", meetings: "save_meeting", fabricIntakes: "record_intake",
+  todos: "add_todo · update_todo · delete_todo", planner: "get_planner · update_planner_item 등",
+  stock: "이 도구 op:\"stock_adjust\" {code, qty, note}", orders: "이 도구 op:\"orders_batch\"·\"order_update\"·\"order_delete\"",
+  payables: "이 도구 op:\"payable_pay\" {supplier, amount, date, memo}", employees: "이 도구 op:\"hr_employee\" {rows}", payrolls: "이 도구 op:\"hr_payroll\" {ym, rows}",
+  quoteHistory: "이 도구 op:\"quote_save\"", finance: "get_business_section 의 _finance_set",
+};
+const CAMPUS_OPS = ["stock_adjust", "orders_batch", "order_update", "order_delete", "payable_pay", "payable_pay_delete", "hr_employee", "hr_payroll", "quote_save", "note_add", "daily_append", "sales_row_update", "sales_row_delete", "tax_paid", "intake", "todo_add", "todo_done", "todo_update", "todo_delete", "po_save"];
+async function toolSaveSection(a, env) {
+  const op = String(a.op || "");
+  if (CAMPUS_OPS.includes(op)) {
+    if (a.dry) return errContent(`op "${op}" 는 미리보기(dry)를 지원하지 않습니다 — 아무것도 바꾸지 않았습니다. 사용자에게 바뀔 내용을 말로 확인받은 뒤 dry 없이 보내 주세요.`);
+    return await toolCampusWrite(a, env);
+  }
+  const section = String(a.section || "");
+  if (SAVE_ROUTE[section] && !GEN_LIST.includes(section) && !GEN_KEYED.includes(section)) return errContent(`「${section}」은 ${SAVE_ROUTE[section]} 로 저장합니다(계산·연결 규칙 때문에 이 도구의 일반 고치기는 쓰지 않음).`);
+  const isList = GEN_LIST.includes(section), isKeyed = GEN_KEYED.includes(section);
+  if (!isList && !isKeyed) return errContent(`이 도구로 고칠 수 있는 탭: ${[...GEN_LIST, ...GEN_KEYED].join(", ")}. 그 밖: ${Object.entries(SAVE_ROUTE).map(([k, v]) => `${k}→${v}`).join(" / ")}`);
+  const F = a.fields && typeof a.fields === "object" && !Array.isArray(a.fields) ? a.fields : null;
+  if (JSON.stringify(a).length > 20000) return errContent("한 번에 보내는 내용이 너무 큽니다 (2만 자까지).");
+  const token = String(a.token || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`).slice(0, 64);
+  const label = (x) => x && (x.name || x.title || x.bank || x.text || x.memo || "");
+  const fit = (old, v) => (typeof old === "number" && typeof v === "string" && /^-?[\d,]+(\.\d+)?$/.test(v.replace(/원|\s/g, "")) ? Number(v.replace(/[,원\s]/g, "")) : v);
+  const stamp = (old) => (typeof old === "number" ? Date.now() : new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 19) + "+09:00");
+  let mutate;
+  if (isList) {
+    if (!["update", "add", "delete"].includes(op)) return errContent(`목록형 탭(${section})의 op 는 update · add · delete 입니다.`);
+    if (op !== "delete" && !F) return errContent("fields(바꿀 칸: 값)가 필요합니다.");
+    if (F && "id" in F) return errContent("id 는 바꿀 수 없습니다.");
+    const pick = (list) => {
+      if (a.id != null && a.id !== "") { const h = list.find(([, x]) => String(x.id) === String(a.id)); return h || errContent(`${section} 에 id=${a.id} 항목이 없습니다.`); }
+      const nm = String(a.name || "").trim(); if (!nm) return errContent("고칠 항목을 id 또는 name 으로 골라 주세요.");
+      const ex = list.filter(([, x]) => sNorm(label(x)) === sNorm(nm)), near = ex.length ? ex : list.filter(([, x]) => sNorm(label(x)).includes(sNorm(nm)));
+      if (near.length === 1) return near[0];
+      return errContent(near.length ? `「${nm}」에 맞는 항목이 ${near.length}개입니다 — id 로 골라 주세요: ${near.slice(0, 10).map(([, x]) => `${label(x)}(id ${x.id})`).join(", ")}` : `${section} 에 「${nm}」 항목이 없습니다.`);
+    };
+    mutate = (data) => {
+      const list = entriesOf(data);
+      const asArr = Array.isArray(data) || data == null;
+      const write = (fn) => ({ replace: true, apply: (d) => fn(d) });
+      if (op === "add") {
+        const mine = list.find(([, x]) => x.campusToken === token); if (mine) return { done: true, result: { 결과: "이미 반영됨", id: mine[1].id } };
+        const ids = new Set(list.map(([, x]) => String(x.id))); let id = Date.now(); while (ids.has(String(id))) id++;
+        const sample = list.length ? list[list.length - 1][1] : {};
+        const item = { id, ...Object.fromEntries(Object.entries(F).map(([k, v]) => [k, fit(sample[k], v)])), ...("createdAt" in sample || !list.length ? { createdAt: stamp(sample.createdAt ?? 0) } : {}), campusToken: token };
+        return { ...write((d) => (asArr ? [...asList(d), item] : { ...(d || {}), [`c${id}`]: item })), check: (dd) => entriesOf(dd).some(([, x]) => String(x.id) === String(id)), result: { 결과: "추가", 탭: section, 항목: item } };
+      }
+      const h = pick(list); if (h.isError) return h;
+      const [k, cur] = h;
+      if (op === "delete") return { ...write((d) => (Array.isArray(d) ? d.filter((x, i) => x && String(i) !== k) : Object.fromEntries(Object.entries(d || {}).filter(([kk]) => kk !== k)))), check: (dd) => !entriesOf(dd).some(([, x]) => String(x.id) === String(cur.id)), result: { 결과: "지움", 탭: section, 항목: cur } };
+      const next = { ...cur }, diff = {};
+      for (const [f, v0] of Object.entries(F)) { const v = fit(cur[f], v0); if (JSON.stringify(cur[f] ?? null) === JSON.stringify(v ?? null)) continue; diff[f] = { 이전: cur[f] ?? "", 이후: v ?? "(지움)" }; if (v == null) delete next[f]; else next[f] = v; }
+      if (!Object.keys(diff).length) return { done: true, result: { 결과: "바뀐 것 없음", 항목: cur } };
+      if ("updatedAt" in cur) next.updatedAt = stamp(cur.updatedAt);
+      return { ...write((d) => (Array.isArray(d) ? d.map((x, i) => (String(i) === k ? next : x)) : { ...d, [k]: next })), check: (dd) => entriesOf(dd).some(([, x]) => String(x.id) === String(cur.id) && Object.keys(diff).every((f) => JSON.stringify(x[f] ?? null) === JSON.stringify(next[f] ?? null))), result: { 결과: "고침", 탭: section, 항목: label(cur) || cur.id, 바뀜: diff } };
+    };
+  } else {
+    if (!["set_key", "delete_key"].includes(op)) return errContent(`열쇠형 탭(${section})의 op 는 set_key {key, value} · delete_key {key} 입니다. (예: monthlySales key "2026-12")`);
+    const key = String(a.key || "").trim();
+    if (!key || /[.#$\/\[\]]/.test(key)) return errContent("key 가 필요합니다 (예: \"2026-12\"). . # $ / [ ] 는 쓸 수 없습니다.");
+    mutate = (data) => {
+      const cur = data && typeof data === "object" ? data[key] : undefined;
+      if (op === "delete_key") { if (cur === undefined) return { done: true, result: { 결과: "이미 없음" } }; return { replace: true, apply: (d) => { const o = { ...(d || {}) }; delete o[key]; return o; }, check: (dd) => !(dd && key in dd), result: { 결과: "지움", 탭: section, key, 이전: cur } }; }
+      let v = a.value; if (v === undefined) return errContent("value 가 필요합니다.");
+      v = fit(cur !== undefined ? cur : Object.values(data && typeof data === "object" ? data : {}).find((x) => x != null), v);   // 새 열쇠면 다른 값의 모양(숫자 등)을 따름
+      if (cur && typeof cur === "object" && v && typeof v === "object" && !Array.isArray(v)) v = { ...cur, ...v, ...("updatedAt" in cur ? { updatedAt: stamp(cur.updatedAt) } : {}) };
+      if (JSON.stringify(cur ?? null) === JSON.stringify(v)) return { done: true, result: { 결과: "바뀐 것 없음" } };
+      return { replace: true, apply: (d) => ({ ...(d && typeof d === "object" && !Array.isArray(d) ? d : {}), [key]: v }), check: (dd) => !!dd && JSON.stringify(dd[key]) === JSON.stringify(v), result: { 결과: "저장", 탭: section, key, 이전: cur ?? "(없음)", 이후: v } };
+    };
+  }
+  const plan = await safeSectionWrite(section, mutate, a.dry ? { ...env, __dry: true } : env);
   return plan.isError ? plan : textContent(plan.result);
 }
 
@@ -3736,6 +4017,8 @@ export async function callTool(params, env) {
     if (name === "save_tax") return await toolSaveTax(args, env);
     if (name === "save_meeting") return await toolSaveMeeting(args, env);
     if (name === "save_purchase_order") return await toolSavePurchaseOrder(args, env);
+    if (name === "save_money") return await toolSaveMoney(args, env);
+    if (name === "save_business_section") return await toolSaveSection(args, env);
     return errContent(`알 수 없는 도구: ${name}`);
   } catch (e) {
     return errContent(`도구 실행 오류: ${e?.message || String(e)}`);
