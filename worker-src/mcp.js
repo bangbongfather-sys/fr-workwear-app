@@ -790,7 +790,7 @@ async function toolGetSection(args, env) {
   // 배포 확인용 마커 — 어떤 커밋이 라이브인지 원격에서 검증 (Claude가 배포 상태 점검에 사용)
   if (section === "_version") {
     // 배포 확인용 — 앱(index.html)만 바뀐 커밋은 자동 배포가 안 걸리는 경우가 있어, 앱을 고칠 때 이 값을 같이 올려 배포를 확실히 한다
-    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-16-slip1", note: "판매 전표 조회(salesSlips) · 입금↔전표 맞춰 보기(slipMatch)" }) }] };
+    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-16-slip2", note: "판매 전표 조회(salesSlips) · 입금↔전표 맞춰 보기(slipMatch) · 후보 없는 입금은 한 줄로" }) }] };
   }
   // 뉴스 탭 진단 — "_news:피드" (캐시 사용) · "_news:피드:fresh" (출처를 새로 시도). 어느 출처로 받았는지·실패 이유·첫 기사 제목 몇 개
   if (section.startsWith("_news:")) {
@@ -2251,8 +2251,11 @@ async function slipMatchRead(env, f) {
       ...(paid ? { 남은전표: "없음 (장부 입금완료)" } : { 남은전표: left.map((r) => `${r.d} #${r.no} ${r.total}`), 남은합계: left.reduce((a, r) => a + r.total, 0) }) };
   }
   // 처리 안 된 입금
-  const deps = asList(D && D.items).filter((x) => x.status !== "done" && (slipNameOk(x.name, cn) || slipNameOk(x.client, cn)) && Math.round(toNumber(x.amount)) > 0)
+  // 아직 안 받은 가장 이른 전표보다 먼저 들어온 입금은 그 전표 값일 수 없으므로 건수만 알린다
+  const firstOpen = open.length ? open.map((r) => r.d).sort()[0] : to;
+  const depsAll = asList(D && D.items).filter((x) => x.status !== "done" && (slipNameOk(x.name, cn) || slipNameOk(x.client, cn)) && Math.round(toNumber(x.amount)) > 0)
     .sort((a, b) => `${a.date} ${a.time || ""}`.localeCompare(`${b.date} ${b.time || ""}`));
+  const deps = depsAll.filter((x) => String(x.date || "") >= firstOpen), older = depsAll.filter((x) => String(x.date || "") < firstOpen);
   // 금액 → 후보 (한 장 / 같은 달 이어진 여러 장)
   const candOf = (amt) => {
     const c = [];
@@ -2274,8 +2277,10 @@ async function slipMatchRead(env, f) {
   const dayGroups = Object.entries(byDay).filter(([, g]) => g.length > 1).map(([d, g]) => { const sum = g.reduce((a, r) => a + r.금액, 0); return { 날짜: d, 건수: g.length, 합계: sum, 후보: candOf(sum).map((c) => c.설명) }; });
   return { 안내: "읽기만 함 — 자료를 바꾸지 않음. 후보는 금액이 1원까지 같은 것만. 연결·처리는 앱 입금내역에서 하세요. 장부가 입금완료인 달과 미수금 원장 메모에 적힌 전표는 「이미 받은 것」으로 보고 뺌",
     거래처: f.client, 전표거래처이름: names, 기간: `${from}~${to}`,
-    처리안된입금: res.map((r) => ({ ...r, 판단: verdict(r), 후보: r.후보.map((c) => c.설명) })),
-    ...(dayGroups.length ? { 같은날입금합계: dayGroups } : {}),
+    처리안된입금: res.filter((r) => r.후보.length).map((r) => ({ ...r, 판단: verdict(r), 후보: r.후보.map((c) => c.설명) })),
+    맞는전표없는입금: res.filter((r) => !r.후보.length).map((r) => `${r.날짜} ${r.입금자} ${r.금액} (id ${r.id})${r.참고.length ? ` · 참고: ${r.참고.join(", ")}` : ""}`),
+    ...(older.length ? { 더이른미처리입금: `${older.length}건 ${older.reduce((a, x) => a + Math.round(toNumber(x.amount)), 0)}원 — 아직 안 받은 가장 이른 전표(${firstOpen})보다 먼저 들어와 이 전표들의 값일 수 없어 뺌 (${older[0].date}~${older[older.length - 1].date})` } : {}),
+    ...(dayGroups.filter((g) => g.후보.length).length ? { 같은날입금합계: dayGroups.filter((g) => g.후보.length) } : {}),
     달별: monthInfo, 미수금원장입금: arEntries };
 }
 // 줄 하나 고치기 {d, i, match:{name,c,total}, fields:{d?, c, name, code, spec, qty, price, supply, vat, total}} / 지우기 {rows:[{d,i,match}]}
