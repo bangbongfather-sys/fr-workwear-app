@@ -547,21 +547,21 @@ const TOOLS = [
       "입금완료·입금 연결·부분 입금 마감 줄의 금액·이름은 바꾸지 않습니다(앱에서). 사용자 자료를 바꾸기 전에 무엇을 몇 건 바꾸는지 먼저 말하고, 필요하면 dry:true 로 미리 보세요. 같은 token 으로 다시 보내면 한 번만 반영됩니다.\n" +
       "op: deposit_process {depositId, client, link:{kind:\"ledger\",ym,clientId}|{kind:\"ar\"}|{kind:\"none\"}, memo} — 입금 한 건 처리(memo 는 미수금 원장 설명 끝과 입금 메모에 적힘, 예: \"10/2 전표 #7\") · " +
       "deposit_batch {depositIds, client, link, memos[] 또는 memo} — 여러 입금 · deposit_undo {depositId} — 처리 되돌리기 · " +
-      "deposit_memo {depositId, memo} · ar_memo {client, entryId, memo} — 미수금 원장 기록 설명 끝 메모 · ledger_memo {month, name|clientId, memo} · " +
+      "deposit_memo {depositId, memo} · ar_memo {client, entryId, memo} — 미수금 원장 기록 설명 끝 메모 · ar_month {client, entryId, month:\"YYYY-MM\" 또는 \"\"} — 원장 「입금」 한 줄을 특정 달 청구분으로 연결(앱 「달별 청구와 맞춰 보기」에서 그 달을 먼저 채움, 금액·잔액은 그대로, 청구는 닫지 않음. \"\" 이면 연결 풀기) · ledger_memo {month, name|clientId, memo} · " +
       "ledger_status {month, name, status:\"미입금\"} — 입금이 안 붙은 입금완료를 미입금으로 · ledger_add {month, name, supply, tax?, total?, memo?} — 장부 줄 추가(세액 없으면 공급가 10%, 마이너스면 「반품」) · " +
       "ledger_edit {month, name|clientId, fields:{supply,tax,total,name,memo}} · ledger_delete {month, name|clientId}. " +
       "입금 id 는 get_business_section(bankDeposits) 또는 slipMatch, 장부 줄 id 는 ledgers 에서 확인합니다.",
     inputSchema: {
       type: "object",
       properties: {
-        op: { type: "string", enum: ["deposit_process", "deposit_batch", "deposit_undo", "deposit_memo", "ar_memo", "ledger_status", "ledger_memo", "ledger_add", "ledger_edit", "ledger_delete"], description: "할 일" },
+        op: { type: "string", enum: ["deposit_process", "deposit_batch", "deposit_undo", "deposit_memo", "ar_memo", "ar_month", "ledger_status", "ledger_memo", "ledger_add", "ledger_edit", "ledger_delete"], description: "할 일" },
         depositId: { type: ["string", "number"], description: "입금 id" },
         depositIds: { type: "array", items: { type: ["string", "number"] }, description: "여러 입금 id (deposit_batch)" },
         client: { type: "string", description: "거래처 이름 (입금 처리·미수금 원장)" },
         link: { type: "object", description: "입금 연결: {kind:\"ledger\", ym:\"2026-10\", clientId:\"장부 줄 id\"} · {kind:\"ar\"} · {kind:\"none\"}" },
         memo: { type: "string", description: "메모 (예: \"10/2 전표 #7\")" },
         memos: { type: "array", items: { type: "string" }, description: "deposit_batch 에서 depositIds 와 같은 순서의 메모" },
-        entryId: { type: ["string", "number"], description: "미수금 원장 기록 id (ar_memo)" },
+        entryId: { type: ["string", "number"], description: "미수금 원장 기록 id (ar_memo · ar_month)" },
         month: { type: "string", description: "장부 달 YYYY-MM" },
         name: { type: "string", description: "장부 거래처 이름" },
         clientId: { type: ["string", "number"], description: "장부 줄 id (이름이 겹칠 때)" },
@@ -855,7 +855,7 @@ async function toolGetSection(args, env) {
   // 배포 확인용 마커 — 어떤 커밋이 라이브인지 원격에서 검증 (Claude가 배포 상태 점검에 사용)
   if (section === "_version") {
     // 배포 확인용 — 앱(index.html)만 바뀐 커밋은 자동 배포가 안 걸리는 경우가 있어, 앱을 고칠 때 이 값을 같이 올려 배포를 확실히 한다
-    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-17-depmemo1", note: "입금 처리 칸에 메모 입력 — 미수금 원장 줄·입금에 함께 기록" }) }] };
+    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-17-armonth1", note: "부분 입금을 특정 달 청구에 직접 연결(앱 입금마다 달 고르기 · save_money ar_month)" }) }] };
   }
   // 뉴스 탭 진단 — "_news:피드" (캐시 사용) · "_news:피드:fresh" (출처를 새로 시도). 어느 출처로 받았는지·실패 이유·첫 기사 제목 몇 개
   if (section.startsWith("_news:")) {
@@ -2198,6 +2198,22 @@ async function toolSaveMoney(a, env) {
         check: (dd) => arEntriesOf(dd, key).list.some((x) => String(x.id) === eid && x.desc === desc), result: { 결과: "미수금 원장 기록 메모 저장", 이전: e.desc || "", 이후: desc } };
     });
   }
+  if (op === "ar_month") {
+    // 원장 입금 한 줄이 어느 달 청구 값인지 표시만 한다(forYm). 금액·종류·장부·입금내역은 그대로 — 청구를 닫는 건 앱의 「수금 완료」
+    const client = String(a.client || "").trim(), eid = String(a.entryId || ""), to = String(a.month || a.ym || "").trim();
+    if (!client || !eid) return errContent("client(미수금 원장 거래처 이름)와 entryId 가 필요합니다.");
+    if (to && !/^\d{4}-\d{2}$/.test(to)) return errContent("month 는 YYYY-MM 이거나 빈 문자열(연결 풀기)입니다.");
+    return await go((D) => {
+      const key = fbEsc(client), { cur, list } = arEntriesOf(D, key);
+      const e = list.find((x) => String(x.id) === eid); if (!e) return errContent(`미수금 원장 「${client}」에 기록 id=${eid} 이(가) 없습니다.`);
+      if (e.type !== "입금") return errContent("「입금」 기록만 달에 연결할 수 있습니다(아무것도 바꾸지 않음).");
+      if (String(e.forYm || "") === to) return { done: true, result: { 결과: to ? `이미 ${to} 청구분` : "이미 연결 없음" } };
+      const next = (x) => { const { forYm, ...rest } = x; return to ? { ...rest, forYm: to } : rest; };
+      return { patch: { [`clientAR/${key}`]: { ...cur, entries: list.map((x) => (String(x.id) === eid ? next(x) : x)) } },
+        check: (dd) => arEntriesOf(dd, key).list.some((x) => String(x.id) === eid && String(x.forYm || "") === to),
+        result: { 결과: to ? `${to} 청구분으로 연결` : "달 연결 풀기", 기록: `${e.date || ""} ${e.desc || ""} ${W(Math.abs(Number(e.amount) || 0))}원`, 이전: e.forYm || "(자동)", 이후: to || "(자동)" } };
+    });
+  }
   const ym = String(a.month || a.ym || "");
   if (["ledger_add", "ledger_edit", "ledger_delete", "ledger_memo"].includes(op) && !/^\d{4}-\d{2}$/.test(ym)) return errContent("month 는 YYYY-MM 입니다.");
   if (op === "ledger_memo") {
@@ -2270,7 +2286,7 @@ async function toolSaveMoney(a, env) {
       return { patch: { [`ledgers/${ym}/clients`]: next }, check: (dd) => !ledgerBillFor(dd, ym, String(h.row.id)), result: { 결과: "장부 줄 지움", 월: ym, 거래처: h.row.name, 합계: toNumber(h.row.total) } };
     });
   }
-  return errContent('op 는 deposit_process · deposit_batch · deposit_undo · deposit_memo · ar_memo · ledger_status · ledger_memo · ledger_add · ledger_edit · ledger_delete 중 하나입니다.');
+  return errContent('op 는 deposit_process · deposit_batch · deposit_undo · deposit_memo · ar_memo · ar_month · ledger_status · ledger_memo · ledger_add · ledger_edit · ledger_delete 중 하나입니다.');
 }
 
 // 일반 탭 — 목록형(id 가 있는 항목)과 열쇠형(달·날짜 → 값)

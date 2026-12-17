@@ -12428,21 +12428,30 @@ function arMemoMonth(desc, date) {
   for (const m of part.matchAll(/(\d{1,2})\/(\d{1,2})(?:\s*~\s*(?:(\d{1,2})\/)?\d{1,2})?/g)) { add(+m[1]); if (m[3]) add(+m[3]); }
   return yms.size === 1 && !yms.has("?") ? [...yms][0] : "";
 }
-// 부분 입금 → 달별 청구. ① 메모에 전표 날짜가 적힌 입금은 그 달 청구에 먼저 채우고 ② 나머지(남는 돈 포함)는 오래된 청구부터.
+// 이 원장 입금이 갚는 달 — ① 사람이 직접 고른 달(forYm) ② 메모의 전표 날짜 ③ 없음(오래된 청구부터)
+const arPayMonth = (e) => {
+  const v = String((e && e.forYm) || "");
+  if (/^\d{4}-\d{2}$/.test(v)) return { ym: v, src: "pick" };
+  const m = arMemoMonth(e && e.desc, e && e.date);
+  return m ? { ym: m, src: "memo" } : { ym: "", src: "" };
+};
+// 부분 입금 → 달별 청구. ① 직접 달을 고른 입금 ② 메모에 전표 날짜가 적힌 입금은 그 달 청구에 먼저 채우고 ③ 나머지(남는 돈 포함)는 오래된 청구부터.
 // (예전엔 메모를 보지 않고 전부 오래된 달부터 부어, 10월 전표 값이 6월을 채워 6월이 「다 찼다」고 나왔다)
+// 고른 달에 미입금 청구가 없으면(이미 닫힘 등) 그 입금은 오래된 청구부터 채운다 — assign[].miss 로 화면에 알린다.
 function arFifoPlan(name, ledgers, clientAR) {
   const months = arUnpaidRows(name, ledgers);
   const pays = arPayEntries(name, clientAR);
-  const left = pays.map(e => ({ id: e.id, rest: Math.round(Math.abs(parseFloat(e.amount) || 0)), ym: arMemoMonth(e.desc, e.date) }));
+  const left = pays.map(e => ({ id: e.id, rest: Math.round(Math.abs(parseFloat(e.amount) || 0)), ...arPayMonth(e) }));
   const paySum = left.reduce((s, x) => s + x.rest, 0);
-  const rows = months.map(m => ({ ...m, need: m.total, picks: [], tagged: 0 }));
+  const rows = months.map(m => ({ ...m, need: m.total, picks: [], tagged: 0, pinned: 0 }));
   const give = (r, x) => { const take = Math.min(r.need, x.rest); if (take <= 0) return 0; const had = r.picks.find(p => p.id === x.id); if (had) had.take += take; else r.picks.push({ id: x.id, take }); x.rest -= take; r.need -= take; return take; };
-  left.forEach(x => { if (!x.ym) return; for (const r of rows) { if (x.rest <= 0) break; if (r.ym === x.ym && r.need > 0 && give(r, x) > 0) r.tagged++; } });
+  const assign = left.map(x => ({ id: x.id, ym: x.ym, src: x.src, miss: !!x.ym && !rows.some(r => r.ym === x.ym) }));
+  ["pick", "memo"].forEach(src => left.forEach(x => { if (x.src !== src) return; for (const r of rows) { if (x.rest <= 0) break; if (r.ym === x.ym && r.need > 0 && give(r, x) > 0) { r.tagged++; if (src === "pick") r.pinned++; } } }));
   // 입금 하나가 다 쓰이면 다음 입금으로, 달이 다 차면 다음 달로 — 남은 입금은 다음 달에 이어서 쓴다
   let k = 0;
   rows.forEach(r => { while (r.need > 0 && k < left.length) { give(r, left[k]); if (left[k].rest <= 0) k++; } });
   const plan = rows.map(({ need, ...r }) => ({ ...r, filled: r.total - need, full: need === 0 }));
-  return { months: plan, pays, paySum, tagged: left.filter(x => x.ym).length };
+  return { months: plan, pays, paySum, tagged: left.filter(x => x.ym).length, pinned: left.filter(x => x.src === "pick").length, assign };
 }
 // picks: [{id, take}] — 원장 입금에서 이만큼 쓴다. mode: "exact" | "writeoff"(부족분 수수료·할인) | "carry"(부족분을 청구로 남김)
 function applyARSettle({ name, row, picks, mode, date, entries: curEntries = [] }, { setLedgers, setClientAR, setBankDeposits }) {
@@ -12455,7 +12464,7 @@ function applyARSettle({ name, row, picks, mode, date, entries: curEntries = [] 
   const carryId = short > 0 && mode === "carry" ? uid() : null;
   // name — 닫을 때의 거래처 이름(미수금 원장 키). 되돌릴 때 이 이름의 원장으로 돌려놓는다(그 사이 이름이 바뀌어도 두 번 잡히지 않게)
   const settle = { at: Date.now(), name: key, mode: short > 0 ? mode : "exact", used, short, note,
-    parts: picks.filter(p => p.take > 0).map(p => { const e = curEntries.find(x => x.id === p.id) || {}; return { entryId: p.id, take: p.take, desc: e.desc || "", date: e.date || "" }; }),
+    parts: picks.filter(p => p.take > 0).map(p => { const e = curEntries.find(x => x.id === p.id) || {}; return { entryId: p.id, take: p.take, desc: e.desc || "", date: e.date || "", ...(e.forYm ? { forYm: e.forYm } : {}) }; }),
     ...(carryId != null ? { carryId } : {}) };
   setLedgers(prev => {
     const m = prev[row.ym]; if (!m) return prev;
@@ -12589,7 +12598,7 @@ function revertLedgerSettle({ name, ym, row }, { setLedgers, setClientAR, setBan
     parts.forEach(p => {
       const i = entries.findIndex(e => e.id === p.entryId && e.type === "입금");
       if (i >= 0) entries[i] = { ...entries[i], amount: Math.round(Math.abs(parseFloat(entries[i].amount) || 0)) + p.take, desc: String(entries[i].desc || "").replace(/ \(나머지\)$/, "") };
-      else entries.push({ id: p.entryId, type: "입금", desc: p.desc || "입금", amount: p.take, date: p.date || "" });
+      else entries.push({ id: p.entryId, type: "입금", desc: p.desc || "입금", amount: p.take, date: p.date || "", ...(p.forYm ? { forYm: p.forYm } : {}) });
     });
     if (st.carryId != null) entries = entries.filter(e => e.id !== st.carryId);
     return { ...prev, [key]: { ...cur, entries } };
@@ -16771,6 +16780,23 @@ function ARDetailView({ ledgers, setLedgers, clientAR, setClientAR, darkMode, fo
   };
   // 거래처별 「누적으로 보기」 펼침
   const [arCumOpen, setArCumOpen] = useState(() => new Set());
+  // 거래처별 「입금마다 달 고르기」 펼침
+  const [arPinOpen, setArPinOpen] = useState(() => new Set());
+  // 원장 입금 한 줄을 특정 달 청구에 연결(forYm) — 달별 맞춰 보기에서 그 달을 먼저 채운다. ym 이 "" 이면 연결을 푼다.
+  // 금액·종류는 건드리지 않아 미수금 잔액·장부·입금내역은 그대로다(배분 순서만 바뀐다). 청구를 닫는 것은 「수금 완료」를 눌러야 한다.
+  const setPayMonth = (name, id, ym) => {
+    const key = (name || "").trim();
+    if (ym && !/^\d{4}-\d{2}$/.test(ym)) return;
+    setClientAR(prev => {
+      const cur = prev[key]; if (!cur) return prev;
+      return { ...prev, [key]: { ...cur, entries: (cur.entries || []).map(e => {
+        if (e.id !== id || e.type !== "입금") return e;
+        const { forYm, ...rest } = e;
+        return ym ? { ...rest, forYm: ym } : rest;
+      }) } };
+    });
+    showToast(ym ? `이 입금을 ${ym} 청구에 연결했어요 — 달별 맞춰 보기에 바로 반영돼요` : "달 연결을 풀었어요 — 메모·오래된 청구 순서로 채워요", "success");
+  };
   const [editArDraft, setEditArDraft] = useState(null);
   const [showPaidHistory, setShowPaidHistory] = useState(() => new Set()); // 완납 내역 펼친 거래처 목록
 
@@ -17056,7 +17082,7 @@ function ARDetailView({ ledgers, setLedgers, clientAR, setClientAR, darkMode, fo
                       <td colSpan={4} className="lg-wrap" style={{padding:"8px 0 0"}}>
                         <div style={{display:"flex",alignItems:"center",gap:8}}>
                           {typeChip}
-                          <span style={{flex:1,minWidth:0}}>{a.desc}</span>
+                          <span style={{flex:1,minWidth:0}}>{a.desc}{a.type === "입금" && a.forYm ? <span className="lg-chip lg-etc lg-num" style={{ marginLeft: 6, fontSize: 11 }}>{a.forYm} 청구분</span> : null}</span>
                           <span style={{fontWeight:500,whiteSpace:"nowrap",color:isCharge?"var(--text1)":"var(--positive-text)"}}>{amtText}</span>
                         </div>
                         <div style={{display:"flex",alignItems:"center",gap:4}}>
@@ -17069,7 +17095,7 @@ function ARDetailView({ ledgers, setLedgers, clientAR, setClientAR, darkMode, fo
                   return (
                     <tr key={a.id}>
                       <td>{typeChip}</td>
-                      <td className="lg-wrap">{a.desc}{memoLine}</td>
+                      <td className="lg-wrap">{a.desc}{a.type === "입금" && a.forYm ? <span className="lg-chip lg-etc lg-num" style={{ marginLeft: 6, fontSize: 11 }}>{a.forYm} 청구분</span> : null}{memoLine}</td>
                       <td className="lg-r" style={{fontWeight:500,color:isCharge?"var(--text1)":"var(--positive-text)"}}>{amtText}</td>
                       <td style={{color:"var(--text2)"}}>{a.date||"—"}</td>
                       <td style={{textAlign:"right",padding:0,whiteSpace:"nowrap"}}>{rowBtns}</td>
@@ -17120,7 +17146,7 @@ function ARDetailView({ ledgers, setLedgers, clientAR, setClientAR, darkMode, fo
                 <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <div style={{ flex: "1 1 200px", minWidth: 0 }}>
                     <div className="lg-h3">달별 청구와 맞춰 보기</div>
-                    <div className="lg-hint lg-num">부분 입금 {plan.pays.length}건 · {fmtW(plan.paySum)}원을 {plan.tagged > 0 ? <>메모에 전표 날짜가 적힌 {plan.tagged}건은 그 달에, {plan.tagged < plan.pays.length ? "나머지는 오래된 청구부터" : "모두 메모대로"} 채워요</> : "오래된 청구부터 채워요"}</div>
+                    <div className="lg-hint lg-num">부분 입금 {plan.pays.length}건 · {fmtW(plan.paySum)}원을 {plan.tagged > 0 ? <>{plan.pinned > 0 ? <>직접 달을 고른 {plan.pinned}건{plan.tagged > plan.pinned ? <>과 메모에 전표 날짜가 적힌 {plan.tagged - plan.pinned}건</> : null}</> : <>메모에 전표 날짜가 적힌 {plan.tagged}건</>}은 그 달에, {plan.tagged < plan.pays.length ? "나머지는 오래된 청구부터" : plan.pinned > 0 ? "모두 정한 달대로" : "모두 메모대로"} 채워요</> : "오래된 청구부터 채워요"}</div>
                   </div>
                   <button type="button" onClick={() => setSettlePick(picking ? null : { name: c.name, ids: [], ym: firstOpen.ym + "|" + firstOpen.id })}
                     className="lg-btn lg-sm" style={picking ? { background: "var(--ink)", color: "var(--on-ink)", boxShadow: "none" } : undefined}>
@@ -17172,8 +17198,39 @@ function ARDetailView({ ledgers, setLedgers, clientAR, setClientAR, darkMode, fo
                           )}
                           <button type="button" onClick={() => setArCumOpen(prev => { const n2 = new Set(prev); n2.has(c.name) ? n2.delete(c.name) : n2.add(c.name); return n2; })}
                             className="lg-btn lg-sm" aria-expanded={cumOpen}>{cumOpen ? "누적 표 접기" : "누적으로 맞춰 보기"}</button>
+                          <button type="button" onClick={() => setArPinOpen(prev => { const n2 = new Set(prev); n2.has(c.name) ? n2.delete(c.name) : n2.add(c.name); return n2; })}
+                            className="lg-btn lg-sm" aria-expanded={arPinOpen.has(c.name)}>{arPinOpen.has(c.name) ? "달 고르기 접기" : `입금마다 달 고르기${plan.pinned ? ` (${plan.pinned}건 지정)` : ""}`}</button>
                         </div>
                       </div>
+                      {arPinOpen.has(c.name) && (() => {
+                        const yms = [...new Set(plan.months.map(m => m.ym))];
+                        return (
+                          <div data-ar-pin={c.name} style={{ borderRadius: 12, background: "var(--surface)", padding: "10px 12px", display: "flex", flexDirection: "column", gap: 2 }}>
+                            <div className="lg-hint" style={{ marginBottom: 4 }}>앞달이 아니라 뒷달 값으로 들어온 입금은 여기서 그 달을 골라 주세요. 고른 달을 먼저 채우고, 남는 돈과 고르지 않은 입금은 오래된 청구부터 채워요. 고르기만 해서는 청구가 닫히지 않아요 — 다 찬 달의 「수금 완료」를 눌러야 닫혀요.</div>
+                            {plan.pays.map(e => {
+                              const as = plan.assign.find(x => x.id === e.id) || {};
+                              const picked = /^\d{4}-\d{2}$/.test(String(e.forYm || "")) ? e.forYm : "";
+                              const memoYm = as.src === "memo" ? as.ym : "";
+                              const opts = picked && !yms.includes(picked) ? [...yms, picked] : yms;
+                              return (
+                                <div key={e.id} data-ar-pin-row={e.id} style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", padding: "8px 0", borderTop: "1px solid var(--divider)" }}>
+                                  <div style={{ flex: "1 1 220px", minWidth: 0 }}>
+                                    <div style={{ fontSize: 13, color: "var(--text1)", overflowWrap: "anywhere" }}>{e.desc || "입금"}</div>
+                                    <div className="lg-num" style={{ fontSize: 12, color: "var(--text3)" }}>{e.date || "날짜 없음"} · <b style={{ color: "var(--positive-text)" }}>{fmtW(Math.abs(parseFloat(e.amount) || 0))}원</b>
+                                      {as.miss && <> · <span style={{ color: "var(--accent-strong)" }}>{as.ym} 미입금 청구가 없어 오래된 청구부터 채워요</span></>}
+                                    </div>
+                                  </div>
+                                  <select aria-label={`${e.desc || "입금"} 연결할 달`} value={picked} onChange={ev => setPayMonth(c.name, e.id, ev.target.value)}
+                                    style={{ width: "auto", maxWidth: "100%", height: 40, minHeight: 40, fontSize: 13, padding: "0 30px 0 10px", background: "var(--surface2)" }}>
+                                    <option value="">{memoYm ? `자동 — 메모대로 ${memoYm}` : "자동 — 오래된 청구부터"}</option>
+                                    {opts.map(ym => <option key={ym} value={ym}>{ym} 청구에 연결{yms.includes(ym) ? "" : " (미입금 청구 없음)"}</option>)}
+                                  </select>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        );
+                      })()}
                       {cumOpen && (
                         <div style={{ overflowX: "auto", borderRadius: 12, background: "var(--surface)" }}>
                           <table className="lg-num" style={{ display: "table", width: "100%", minWidth: 0, tableLayout: "auto", borderCollapse: "collapse", fontSize: 12.5 }}>
@@ -17217,7 +17274,8 @@ function ARDetailView({ ledgers, setLedgers, clientAR, setClientAR, darkMode, fo
                             </div>
                             <span className="lg-num" style={{ fontSize: 12, color: "var(--text3)" }}>
                               청구 {fmtW(m.total)}원 · {m.full ? <b style={{ color: "var(--positive-text)" }}>입금으로 다 찼어요</b> : m.filled > 0 ? <>들어옴 <b style={{ color: "var(--text2)" }}>{fmtW(m.filled)}</b> ({pct}%) · <b style={{ color: "var(--accent-strong)", whiteSpace: "nowrap" }}>{fmtW(m.total - m.filled)}원 남음</b></> : "아직 들어온 입금 없음"}
-                              {m.tagged > 0 && <> · 메모 {m.tagged}건</>}
+                              {m.pinned > 0 && <> · 직접 연결 {m.pinned}건</>}
+                              {m.tagged - m.pinned > 0 && <> · 메모 {m.tagged - m.pinned}건</>}
                             </span>
                           </div>
                           {m.full ? (
