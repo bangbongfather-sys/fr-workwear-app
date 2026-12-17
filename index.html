@@ -11784,6 +11784,9 @@ function depLinkTargets(link) {
 // 입금에 저장하는 연결 — 첫 달은 예전처럼 ym·clientId, 나머지 달은 more 에
 const depLedgerLinkOf = (targets) => ({ kind: "ledger", ym: targets[0].ym, clientId: String(targets[0].id), ...(targets.length > 1 ? { more: targets.slice(1).map(t => ({ ym: t.ym, clientId: String(t.id) })) } : {}) });
 const depLinkMonths = (link) => link && link.kind === "ledger" ? [{ ym: link.ym, clientId: String(link.clientId) }, ...((link.more || []).map(m => ({ ym: m.ym, clientId: String(m.clientId) })))] : [];
+// 입금 처리 메모 — 서버(deposit_process)와 같은 규칙: 공백 정리 · 120자까지, 이미 있는 메모 뒤에 「 · 」로 붙인다
+const depMemoText = v => String(v ?? "").replace(/\s+/g, " ").trim().slice(0, 120);
+const depMemoJoin = (old, m) => { const o = String(old || "").trim(); return !m ? o : !o ? m : o.includes(m) ? o : `${o} · ${m}`; };
 const depLinkLabel = (link, short) => { const l = link || {}; if (l.kind === "ledger") return `${depLinkMonths(l).map(m => m.ym).join(" + ")} 장부 입금완료`; if (l.kind === "ar") return short ? "미수금 입금 기록" : "미수금 원장 입금 기록"; return short ? "확인 처리" : "확인 처리만"; };
 
 // 입금 한 건을 "어디에 붙일지" 고르는 줄 — 목록 안에서 펼쳐진다.
@@ -11793,12 +11796,13 @@ const depLinkLabel = (link, short) => { const l = link || {}; if (l.kind === "le
 function DepositProcessPanel({ dep, initialClient, initialLink, clientNames, unpaidOf, defaultLinkFor, fmt, onComplete }) {
   const [client, setClient] = React.useState(initialClient || "");
   const [link, setLink] = React.useState(initialLink || "none");
+  const [memo, setMemo] = React.useState("");
   const ups = unpaidOf(client);
   const combo = ups.some(u => Math.round(u.total) === Math.round(dep.amount)) ? null : depBillCombo(ups, dep.amount);
   const many = depExactTarget(ups, dep.amount).many;
   return (
     <td colSpan={6} style={{ padding: "12px 16px", borderTop: "1px solid var(--divider)" }}>
-      <div style={{ display: "flex", gap: 10, alignItems: "flex-end", flexWrap: "wrap" }}>
+      <div style={{ display: "flex", gap: 10, alignItems: "flex-end", flexWrap: "wrap", maxWidth: "calc(100vw - 96px)" }}>
         <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
           <label style={{ fontSize: 12, fontWeight: 500, color: "var(--text3)" }}>거래처</label>
           <ClientSuggestInput listId="frw-dep-clients" names={clientNames} value={client}
@@ -11821,13 +11825,24 @@ function DepositProcessPanel({ dep, initialClient, initialLink, clientNames, unp
             <option value="none">연결 없이 확인 처리만</option>
           </select>
         </div>
-        <button onClick={() => onComplete(dep, client, link)}
+        <div style={{ display: "flex", flexDirection: "column", gap: 4, flex: "1 1 200px", minWidth: 180, maxWidth: 320 }}>
+          <label style={{ fontSize: 12, fontWeight: 500, color: "var(--text3)" }}>메모 (선택)</label>
+          <input value={memo} maxLength={120} onChange={e => setMemo(e.target.value)}
+            onKeyDown={e => { if (e.key === "Enter" && !e.nativeEvent.isComposing) onComplete(dep, client, link, memo); }}
+            placeholder={link === "ar" ? "예: 10월 전표 일부 · 잔액 다음 달" : "예: 10/2 전표 #7"}
+            aria-label="입금 처리 메모"
+            style={{ height: 40, padding: "0 10px", fontSize: 13, borderRadius: 8, border: "1px solid var(--border)", background: "var(--surface)", color: "var(--text1)", width: "100%", boxSizing: "border-box" }} />
+        </div>
+        <button onClick={() => onComplete(dep, client, link, memo)}
           style={{ height: 40, padding: "0 18px", borderRadius: 8, border: "none", background: "var(--accent-fill)", color: "#fff", fontSize: 13, fontWeight: 700, cursor: "pointer", fontFamily: "inherit" }}>
           ✓ 입금완료 처리
         </button>
       </div>
       {client.trim() && ups.length === 0 && (
         <div style={{ fontSize: 12, color: "var(--text3)", marginTop: 8 }}>이 거래처의 미입금 청구가 없어 미수금 원장 기록 또는 확인 처리만 가능합니다.</div>
+      )}
+      {memo.trim() && (
+        <div style={{ fontSize: 12, color: "var(--text3)", marginTop: 6, maxWidth: "calc(100vw - 96px)", whiteSpace: "normal" }}>메모는 이 입금에 남고{link === "ar" ? ", 미수금 원장 줄에도 「은행입금 (" + dep.name + ") — 메모」로 적힙니다." : "니다."}</div>
       )}
     </td>
   );
@@ -13351,8 +13366,11 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
 
   const openProcess = (dep) => setOpenId(dep.id);
   // 고른 값은 DepositProcessPanel 이 들고 있다가 여기로 넘겨준다
-  const completeDeposit = (dep, pickClient, pickLink) => {
+  const completeDeposit = (dep, pickClient, pickLink, pickMemo) => {
     const name = (pickClient || "").trim();
+    const memo = depMemoText(pickMemo);
+    // 메모는 입금 줄에 붙인다 — 장부·미수금 변경과 같은 순간에 넣어 세 묶음이 함께 저장되게 한다
+    const withMemo = (x) => memo ? { ...x, memo: depMemoJoin(x.memo, memo) } : x;
     if (!name) { showToast("거래처를 선택하세요"); return; }
     if (!pickLink) { showToast("연결할 항목을 고르세요 — 금액이 맞는 청구가 여러 개입니다"); return; }
     const curDep = allItems.find(x => x.id === dep.id);
@@ -13371,8 +13389,9 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
         if (amt > total) {
           if (!window.confirm(`입금 ${fmt(amt)}원이 ${tg[0].ym} 청구 ${fmt(total)}원보다 ${fmt(amt - total)}원 많습니다.\n\n· ${tg[0].ym} 청구는 입금완료로 닫습니다\n· 남는 ${fmt(amt - total)}원은 미수금 원장에 선입금으로 남겨 다음 청구에서 뺍니다\n\n계속할까요?`)) return;
           applyLedgerPayMatch({ name, row: { ym: tg[0].ym, id: tg[0].id, total }, sel: [depAsPayCand(dep)], mode: "exact", clientAR }, { setLedgers, setClientAR, setBankDeposits });
+          if (memo) setBankDeposits(prev => ({ ...(prev || {}), items: (((prev || {}).items) || []).map(x => x.id === dep.id ? withMemo(x) : x) }));
           setOpenId(null); markJustDone([dep.id]);
-          showToast(`${fmt(amt)}원 → "${name}" ${tg[0].ym} 입금완료 · 남는 ${fmt(amt - total)}원은 선입금으로`, "success");
+          showToast(`${fmt(amt)}원 → "${name}" ${tg[0].ym} 입금완료 · 남는 ${fmt(amt - total)}원은 선입금으로${memo ? " · 메모 저장" : ""}`, "success");
           return;
         }
         if (!window.confirm(`입금 ${fmt(amt)}원이 ${tg[0].ym} 청구 ${fmt(total)}원보다 ${fmt(total - amt)}원 적습니다.\n\n· 청구는 「미입금」으로 둡니다 (덜 받은 청구를 닫지 않습니다)\n· 이 입금은 미수금 원장에 「입금」으로 적어 미수금에서 뺍니다\n· 나머지가 들어와 합이 맞으면 그때 청구를 닫을 수 있습니다\n\n계속할까요?`)) return;
@@ -13390,18 +13409,18 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
       const entryId = Date.now();
       setClientAR(prev => {
         const cur = prev[name] || { entries: [] };
-        return { ...prev, [name]: { ...cur, entries: [...(cur.entries || []), { id: entryId, type: "입금", desc: `은행입금 (${dep.name})`, amount: dep.amount, date: dep.date }] } };
+        return { ...prev, [name]: { ...cur, entries: [...(cur.entries || []), { id: entryId, type: "입금", desc: `은행입금 (${dep.name})${memo ? ` — ${memo}` : ""}`, amount: dep.amount, date: dep.date }] } };
       });
       link = { kind: "ar", entryId };
     }
     setBankDeposits(prev => ({
       ...(prev || {}),
-      items: (((prev || {}).items) || []).map(x => x.id === dep.id ? { ...x, status: "done", client: name, link, doneAt: Date.now() } : x),
+      items: (((prev || {}).items) || []).map(x => x.id === dep.id ? withMemo({ ...x, status: "done", client: name, link, doneAt: Date.now() }) : x),
       nameMap: depNameMapAdd((prev || {}).nameMap, [[dep.name, name]]),
     }));
     setOpenId(null);
     markJustDone([dep.id]);
-    showToast(`${fmt(dep.amount)}원 → "${name}" 입금완료 처리했습니다`, "success");
+    showToast(`${fmt(dep.amount)}원 → "${name}" 입금완료 처리했습니다${memo ? (link.kind === "ar" ? " · 메모를 미수금 원장에도 적었습니다" : " · 메모 저장") : ""}`, "success");
   };
   const revertedSettles = useRef(new Set());   // 같은 마감을 한 번에 두 번 되돌리지 않게 (상태가 다시 그려지기 전의 연속 호출 대비)
   const undoDeposit = (dep, silent) => {
