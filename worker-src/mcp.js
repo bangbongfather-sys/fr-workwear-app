@@ -855,7 +855,7 @@ async function toolGetSection(args, env) {
   // 배포 확인용 마커 — 어떤 커밋이 라이브인지 원격에서 검증 (Claude가 배포 상태 점검에 사용)
   if (section === "_version") {
     // 배포 확인용 — 앱(index.html)만 바뀐 커밋은 자동 배포가 안 걸리는 경우가 있어, 앱을 고칠 때 이 값을 같이 올려 배포를 확실히 한다
-    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-17-armonth1", note: "부분 입금을 특정 달 청구에 직접 연결(앱 입금마다 달 고르기 · save_money ar_month)" }) }] };
+    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-18-pickclient1", note: "입금 처리 칸에 「거래처만 저장(미처리로 둠)」 — 문자 누락 입금 등" }) }] };
   }
   // 뉴스 탭 진단 — "_news:피드" (캐시 사용) · "_news:피드:fresh" (출처를 새로 시도). 어느 출처로 받았는지·실패 이유·첫 기사 제목 몇 개
   if (section.startsWith("_news:")) {
@@ -1950,6 +1950,8 @@ async function depositInbox(env, opt = {}) {
   Object.keys(ar || {}).forEach((k) => names.add(fbUnesc(k).trim()));
   const clientNames = [...names].filter(Boolean).sort((a, b) => a.localeCompare(b, "ko"));
   const suggest = (n) => nameMap[payNorm(n)] || clientNames.find((c) => payMatch(c, n)) || "";
+  // 앱 「거래처만 저장」으로 사람이 정해 둔 거래처(pickClient)가 있으면 이름 추천보다 먼저
+  const sugOf = (x) => String((x && x.pickClient) || "").trim() || suggest(x && x.name);
   const unpaid = {};
   Object.keys(ledgers || {}).sort().reverse().forEach((ym) => asList(ledgers[ym] && ledgers[ym].clients).forEach((c) => {
     if (c.status !== "미입금") return; const n = String(c.name || "").trim(); if (!n) return;
@@ -1963,17 +1965,17 @@ async function depositInbox(env, opt = {}) {
   const bizF = opt.biz === "nj" || opt.biz === "corp" ? opt.biz : null;
   const qm = depQueryMatcher(opt.q);
   const pendAll = items.filter((x) => x.status === "pending" && (!bizF || (x.biz === "corp" ? "corp" : "nj") === bizF)
-    && (!qm || qm([x.name, x.memo, suggest(x.name)].filter(Boolean).join("\u0001")))).sort(byDate);
+    && (!qm || qm([x.name, x.memo, sugOf(x)].filter(Boolean).join("\u0001")))).sort(byDate);
   const pending = pendAll.slice(off, off + lim)
-    .map((x) => ({ id: x.id, date: x.date, time: x.time || "", name: x.name || "", amount: toNumber(x.amount), biz: x.biz === "corp" ? "corp" : "nj", memo: x.memo || "", suggest: suggest(x.name) }));
+    .map((x) => ({ id: x.id, date: x.date, time: x.time || "", name: x.name || "", amount: toNumber(x.amount), biz: x.biz === "corp" ? "corp" : "nj", memo: x.memo || "", suggest: sugOf(x), ...(x.pickClient ? { pickClient: x.pickClient } : {}) }));
   // 전체 보기(opt.all): 미처리·처리 구분 없이 최신순
   let all = null, allFiltered = 0;
   if (opt.all) {
     const allAll = items.filter((x) => (!bizF || (x.biz === "corp" ? "corp" : "nj") === bizF)
-      && (!qm || qm([x.name, x.memo, x.client, suggest(x.name)].filter(Boolean).join("\u0001")))).sort(byDate);
+      && (!qm || qm([x.name, x.memo, x.client, sugOf(x)].filter(Boolean).join("\u0001")))).sort(byDate);
     allFiltered = allAll.length;
     all = allAll.slice(off, off + lim).map((x) => ({ id: x.id, date: x.date, time: x.time || "", name: x.name || "", amount: toNumber(x.amount), biz: x.biz === "corp" ? "corp" : "nj", memo: x.memo || "",
-      status: x.status === "done" ? "done" : "pending", client: x.client || "", link: x.link || null, doneAt: x.doneAt || null, suggest: x.status === "done" ? "" : suggest(x.name) }));
+      status: x.status === "done" ? "done" : "pending", client: x.client || "", link: x.link || null, doneAt: x.doneAt || null, suggest: x.status === "done" ? "" : sugOf(x) }));
   }
   const done = items.filter((x) => x.status === "done").sort((a, b) => (b.doneAt || 0) - (a.doneAt || 0)).slice(0, 15)
     .map((x) => ({ id: x.id, date: x.date, name: x.name || "", amount: toNumber(x.amount), client: x.client || "", link: x.link || null, doneAt: x.doneAt || null }));
