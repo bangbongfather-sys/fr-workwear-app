@@ -1837,6 +1837,13 @@
       body.frw-print-screen .card { break-inside: auto; border: 1px solid #ddd !important; }
       body.frw-print-screen tr { break-inside: avoid; }
       body.frw-print-screen thead { display: table-header-group; }
+      /* 골라서 인쇄 — 고른 칸만. 조상(길)은 틀만 남기고 테두리·여백·나란히 배치를 풀어 고른 칸이 종이 폭을 다 쓰게 */
+      body.frw-print-pick [data-frw-ph] { display: none !important; }
+      body.frw-print-pick [data-frw-pp] { display: block !important; position: static !important; margin: 0 !important; padding: 0 !important; border: 0 !important;
+        background: none !important; box-shadow: none !important; width: auto !important; max-width: none !important; min-width: 0 !important;
+        height: auto !important; min-height: 0 !important; max-height: none !important; overflow: visible !important; transform: none !important; }
+      body.frw-print-pick [data-frw-pp]::before, body.frw-print-pick [data-frw-pp]::after { display: none !important; }
+      body.frw-print-pick [data-frw-ps] { margin: 0 0 12px !important; width: auto !important; max-width: none !important; position: static !important; transform: none !important; }
     }
     @media print {
       .no-print, #frw-toast-host { display: none !important; }
@@ -11906,7 +11913,8 @@ function DepositProcessPanel({ dep, initialClient, initialLink, clientNames, unp
 const frwEsc = (v) => String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 let frwPrintCleanup = null;
 const frwPrintStamp = () => { const d = new Date(), p = n => String(n).padStart(2, "0"); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; };
-const frwPrintBegin = (bodyClass, { title = "", landscape = false, nodes = [] } = {}) => {
+const frwPrintBegin = (bodyClass, { title = "", landscape = false, nodes = [], onClean = null } = {}) => {
+  const classes = [].concat(bodyClass);
   if (frwPrintCleanup) frwPrintCleanup();
   const st = document.createElement("style");
   st.id = "frw-print-page";
@@ -11914,9 +11922,9 @@ const frwPrintBegin = (bodyClass, { title = "", landscape = false, nodes = [] } 
   document.head.appendChild(st);
   nodes.forEach(n => document.body.prepend(n));
   // 다크·유리는 종이에 그대로 찍히면 까맣게 나온다 — 인쇄하는 동안만 떼었다가 되돌린다
-  const themeOff = bodyClass === "frw-print-screen" ? ["dark", "glass", "glass-nav"].filter(c => document.body.classList.contains(c)) : [];
+  const themeOff = classes.includes("frw-print-screen") ? ["dark", "glass", "glass-nav"].filter(c => document.body.classList.contains(c)) : [];
   themeOff.forEach(c => document.body.classList.remove(c));
-  document.body.classList.add(bodyClass);
+  classes.forEach(c => document.body.classList.add(c));
   const oldTitle = document.title;
   if (title) document.title = title;
   let done = false, timer = 0;
@@ -11925,7 +11933,8 @@ const frwPrintBegin = (bodyClass, { title = "", landscape = false, nodes = [] } 
     clearTimeout(timer);
     window.removeEventListener("afterprint", clean);
     st.remove(); nodes.forEach(n => n.remove());
-    document.body.classList.remove(bodyClass);
+    classes.forEach(c => document.body.classList.remove(c));
+    if (onClean) onClean();
     themeOff.forEach(c => document.body.classList.add(c));
     document.title = oldTitle;
     if (frwPrintCleanup === clean) frwPrintCleanup = null;
@@ -11941,11 +11950,125 @@ function frwPrintSheet(html, opts = {}) {
   box.innerHTML = html;
   frwPrintBegin("frw-print-sheet-on", { ...opts, nodes: [box] });
 }
-function frwPrintScreen(label = "") {
+// picks: 고른 칸(요소)들 — 주면 그 칸만 찍는다. 고른 칸의 조상은 「길」로 남기고(테두리·여백 없이), 길 옆의 형제들은 숨긴다.
+function frwPrintScreen(label = "", picks = null) {
   const head = document.createElement("div");
   head.id = "frw-print-head";
   head.innerHTML = `<b>NJ SAFETY${label ? ` · ${frwEsc(label)}` : ""}</b><span>${frwPrintStamp()} 인쇄</span>`;
-  frwPrintBegin("frw-print-screen", { title: label ? `NJ SAFETY ${label}` : "", landscape: true, nodes: [head] });
+  const marks = [];
+  const ps = (picks || []).filter(e => e && e.isConnected);
+  if (ps.length) {
+    const root = document.getElementById("root");
+    const mark = (el, a) => { el.setAttribute(a, ""); marks.push([el, a]); };
+    const path = new Set();
+    ps.forEach(pk => { mark(pk, "data-frw-ps"); for (let e = pk.parentElement; e && e !== root && e !== document.body; e = e.parentElement) path.add(e); });
+    const keep = new Set([...ps, ...path]);
+    path.forEach(e => mark(e, "data-frw-pp"));
+    [root, ...path].forEach(e => { for (const c of e.children) if (!keep.has(c)) mark(c, "data-frw-ph"); });
+  }
+  frwPrintBegin(ps.length ? ["frw-print-screen", "frw-print-pick"] : "frw-print-screen", {
+    title: label ? `NJ SAFETY ${label}` : "", landscape: true, nodes: [head],
+    onClean: () => marks.forEach(([e, a]) => e.removeAttribute(a)),
+  });
+}
+// 골라서 인쇄 — 누른 곳에서 위로 올라가며 「카드처럼 보이는 칸」(카드·표·테두리나 바탕이 있는 덩어리)을 찾는다
+const FRW_PICK_SKIP = "button, a, input, select, textarea, label, svg, svg *, thead, tbody, tfoot, tr, td, th, .no-print";
+function frwPickTarget(el, main) {
+  if (!el || !main || !main.contains(el)) return null;
+  const ctl = el.closest("button, a, input, select, textarea, label, [role=button]");
+  let e = ctl && main.contains(ctl) ? ctl.parentElement : el;
+  const tb = e && e.closest("table");
+  if (tb && main.contains(tb)) e = tb;
+  let top = null;
+  for (; e && e !== main; e = e.parentElement) {
+    if (e.parentElement === main) top = e;
+    if (e.matches(FRW_PICK_SKIP)) continue;
+    const r = e.getBoundingClientRect();
+    if (r.width < 140 || r.height < 36) continue;
+    if (e.matches(".card, table, section, [data-print-block]")) return e;
+    const cs = getComputedStyle(e);
+    const bg = cs.backgroundColor;
+    const hasBg = bg && bg !== "transparent" && !/,\s*0\)$/.test(bg);
+    const hasBorder = parseFloat(cs.borderTopWidth) > 0 && cs.borderTopStyle !== "none" && parseFloat(cs.borderLeftWidth) > 0;
+    if (hasBg || hasBorder || cs.boxShadow !== "none" || cs.backgroundImage !== "none") return e;
+  }
+  return top && !top.matches(".no-print") ? top : null;
+}
+// 고른 칸끼리 겹치지 않게 — 같은 칸을 다시 누르면 빼고, 안쪽/바깥쪽 칸을 누르면 그걸로 바꾼다
+const frwPickToggle = (ps, c) => ps.includes(c) ? ps.filter(x => x !== c) : [...ps.filter(x => !x.contains(c) && !c.contains(x)), c];
+const frwDocOrder = (a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1;
+
+function PrintPicker({ label, tab, onClose }) {
+  const [picks, setPicks] = React.useState([]);
+  const [hover, setHover] = React.useState(null);
+  const [, setTick] = React.useState(0);
+  const first = React.useRef(true);
+  React.useEffect(() => { if (first.current) { first.current = false; return; } onClose(); }, [tab]);   // 다른 탭으로 가면 끝
+  React.useEffect(() => {
+    const main = () => document.querySelector(".main-content");
+    const isUI = (t) => t && t.closest && t.closest("[data-frw-pick-ui]");
+    const onMove = (ev) => { if (isUI(ev.target)) { setHover(null); return; } setHover(frwPickTarget(ev.target, main())); };
+    // 고르는 동안에는 화면의 단추·입력칸이 눌리지 않게 막는다 (스크롤은 그대로)
+    const block = (ev) => { if (isUI(ev.target)) return; ev.preventDefault(); ev.stopPropagation(); };
+    const onClick = (ev) => {
+      if (isUI(ev.target)) return;
+      ev.preventDefault(); ev.stopPropagation();
+      const c = frwPickTarget(ev.target, main());
+      if (c) setPicks(ps => frwPickToggle(ps, c));
+    };
+    const onKey = (ev) => { if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); onClose(); } };
+    let raf = 0;
+    const onScroll = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; setTick(t => t + 1); }); };
+    const blocked = ["pointerdown", "mousedown", "pointerup", "mouseup", "dblclick", "contextmenu"];
+    document.addEventListener("mousemove", onMove, true);
+    blocked.forEach(t => document.addEventListener(t, block, true));
+    document.addEventListener("click", onClick, true);
+    document.addEventListener("keydown", onKey, true);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", onScroll);
+    return () => {
+      document.removeEventListener("mousemove", onMove, true);
+      blocked.forEach(t => document.removeEventListener(t, block, true));
+      document.removeEventListener("click", onClick, true);
+      document.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", onScroll);
+      if (raf) cancelAnimationFrame(raf);
+    };
+  }, []);
+  const live = picks.filter(p => p.isConnected).sort(frwDocOrder);
+  const widen = () => {
+    const last = picks[picks.length - 1], m = document.querySelector(".main-content");
+    if (!last || !m) return;
+    const c = frwPickTarget(last.parentElement, m);
+    if (c && c !== last) setPicks(ps => frwPickToggle(ps.filter(x => x !== last), c));
+  };
+  const go = (all) => { const ps = all ? null : live; onClose(); frwPrintScreen(label, ps); };
+  const box = (r, on, n) => (
+    <div key={n ?? "h"} style={{ position: "fixed", left: r.left - 3, top: r.top - 3, width: r.width + 6, height: r.height + 6, pointerEvents: "none", zIndex: 2147482000, borderRadius: 12,
+      border: on ? "3px solid #DB6B2E" : "2px dashed #DB6B2E", background: on ? "rgba(219,107,46,0.10)" : "rgba(219,107,46,0.05)", boxSizing: "border-box" }}>
+      {on && <span style={{ position: "absolute", left: 6, top: 6, minWidth: 24, height: 24, padding: "0 7px", borderRadius: 12, background: "#DB6B2E", color: "#fff", fontSize: 13, fontWeight: 800, display: "inline-flex", alignItems: "center", justifyContent: "center", boxShadow: "0 2px 6px rgba(0,0,0,0.25)" }}>{n}</span>}
+    </div>
+  );
+  const btn = (primary, dis) => ({ height: 38, padding: "0 14px", borderRadius: 10, border: primary ? "none" : "1px solid rgba(255,255,255,0.28)", cursor: dis ? "default" : "pointer", fontFamily: "inherit", fontSize: 13, fontWeight: 700,
+    background: primary ? (dis ? "rgba(255,255,255,0.18)" : "#DB6B2E") : "transparent", color: dis && primary ? "rgba(255,255,255,0.55)" : "#fff", whiteSpace: "nowrap", display: "inline-flex", alignItems: "center", gap: 6 });
+  return ReactDOM.createPortal(
+    <div data-frw-pick-ui="" className="no-print">
+      {hover && hover.isConnected && !live.includes(hover) && box(hover.getBoundingClientRect(), false)}
+      {live.map((p, i) => box(p.getBoundingClientRect(), true, i + 1))}
+      <div data-frw-pick-ui="" role="toolbar" aria-label="골라서 인쇄" style={{ position: "fixed", left: "50%", transform: "translateX(-50%)", bottom: "max(16px, env(safe-area-inset-bottom))", zIndex: 2147482001,
+        width: "min(720px, calc(100vw - 24px))", boxSizing: "border-box", padding: "12px 14px", borderRadius: 16, background: "rgba(22,24,29,0.96)", color: "#fff", boxShadow: "0 12px 40px rgba(0,0,0,0.35)",
+        display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, fontSize: 13 }}>
+        <span style={{ flex: "1 1 220px", lineHeight: 1.45 }}>
+          <b style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><Icon name="printer" size={15}/>{live.length ? `${live.length}곳 골랐어요` : "인쇄할 부분을 눌러 고르세요"}</b>
+          <span style={{ display: "block", color: "rgba(255,255,255,0.66)", fontSize: 12 }}>{live.length ? "더 누르면 추가 · 다시 누르면 빼기 · 바깥 칸까지 넣으려면 「한 단계 넓게」" : "카드·표를 누르면 주황 테두리로 표시됩니다. 여러 곳 고를 수 있어요."}</span>
+        </span>
+        <button type="button" data-frw-pick-widen onClick={widen} disabled={!picks.length} style={btn(false, !picks.length)}>한 단계 넓게</button>
+        <button type="button" data-frw-pick-all onClick={() => go(true)} style={btn(false, false)}>화면 전체</button>
+        <button type="button" data-frw-pick-go onClick={() => live.length && go(false)} disabled={!live.length} style={btn(true, !live.length)}>{live.length ? `고른 ${live.length}곳 인쇄` : "고른 곳 인쇄"}</button>
+        <button type="button" data-frw-pick-close onClick={onClose} aria-label="골라서 인쇄 닫기" title="닫기 (Esc)" style={{ ...btn(false, false), width: 38, padding: 0, justifyContent: "center" }}>✕</button>
+      </div>
+    </div>, document.body);
 }
 
 const DEP_BIZ = [
@@ -28394,6 +28517,7 @@ function App() {
   const [glassTint, setGlassTint] = useState(() => load("frw_glass_tint", 0.35));    // 유리 진하기 0~1
   const [glassPhoto, setGlassPhoto] = useState(() => load("frw_glass_photo", ""));   // 내 사진 (줄인 dataURL)
   const [themeMenu, setThemeMenu] = useState(false);
+  const [printPick, setPrintPick] = useState(false);   // 골라서 인쇄 — 고르는 중인지
   useEffect(() => { save("frw_glass", glass); document.body.classList.toggle("glass", glass); if (glass && !darkMode) setDarkMode(true);
     const tc = document.querySelector('meta[name="theme-color"]'); if (tc) tc.setAttribute("content", glass ? "#0C1A36" : "#DB6B2E"); }, [glass]);   // 휴대폰 브라우저 맨 위 막대 — 유리(남색)에선 남색
   useEffect(() => {
@@ -32345,11 +32469,12 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
               )}
               <SyncBadge />
               {/* 인쇄 — 지금 보고 있는 화면을 종이로 (메뉴·단추 줄은 빼고 본문만, 다크·유리도 흰 바탕으로) */}
-              <button type="button" className="no-print hdr-print" onClick={() => frwPrintScreen((TABS.find(t => t[0] === tab) || [])[1] || "")}
-                title="이 화면 인쇄 — 메뉴는 빼고 본문만 종이로 (PDF 저장도 인쇄 창에서)" aria-label="이 화면 인쇄"
+              {printPick && <PrintPicker label={(TABS.find(t => t[0] === tab) || [])[1] || ""} tab={tab} onClose={() => setPrintPick(false)}/>}
+              <button type="button" className="no-print hdr-print" onClick={() => setPrintPick(v => !v)}
+                title="인쇄 — 화면 전체 또는 원하는 부분만 골라서 (PDF 저장도 인쇄 창에서)" aria-label="이 화면 인쇄" aria-pressed={printPick}
                 style={{
                   width: 36, height: 36, borderRadius: "50%", border: "none", cursor: "pointer",
-                  background: "var(--surface2)", color: "var(--text1)",
+                  background: printPick ? "#DB6B2E" : "var(--surface2)", color: printPick ? "#fff" : "var(--text1)",
                   display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0,
                   transition: "background 0.2s, transform 0.15s",
                 }}
