@@ -1798,6 +1798,46 @@
       .header-title { font-size: 13px !important; }
     }
 
+    /* ─── 인쇄 단추(frwPrintSheet · frwPrintScreen) ─── */
+    #frw-print-sheet, #frw-print-head { display: none; }
+    /* 인쇄 창이 뜨는 순간 다크·유리 → 흰 바탕으로 바뀌는데, 색이 천천히 바뀌는 효과가 있으면 종이에 중간색이 찍힌다 */
+    body.frw-print-screen, body.frw-print-screen *, body.frw-print-screen *::before, body.frw-print-screen *::after { transition: none !important; animation: none !important; }
+    @media print {
+      /* 종이용 표만 찍기 — 앱 화면은 통째로 숨긴다 */
+      body.frw-print-sheet-on > *:not(#frw-print-sheet) { display: none !important; }
+      body.frw-print-sheet-on #frw-print-sheet { display: block !important; }
+      body.frw-print-sheet-on, body.frw-print-screen { background: #fff !important; }
+      body.frw-print-sheet-on::before, body.frw-print-sheet-on::after,
+      body.frw-print-screen::before, body.frw-print-screen::after { display: none !important; }
+      #frw-print-sheet { color: #111; font-family: 'Pretendard Variable','Pretendard','Apple SD Gothic Neo',-apple-system,BlinkMacSystemFont,sans-serif;
+        -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+      #frw-print-sheet table { width: 100%; border-collapse: collapse; }
+      /* 앱 화면용 표 글씨색·바탕(th/td 공통 규칙)이 종이 표에 끼어들지 않게 — 줄에 적은 색을 그대로 따른다 */
+      #frw-print-sheet th, #frw-print-sheet td { color: inherit; background: transparent; text-transform: none; letter-spacing: normal; }
+      #frw-print-sheet thead { display: table-header-group; }
+      #frw-print-sheet tr { page-break-inside: avoid; break-inside: avoid; }
+
+      /* 지금 화면 그대로 찍기 — 앱 틀(메뉴·단추 줄·떠 있는 창)은 빼고 본문만 */
+      body.frw-print-screen > *:not(#root):not(#frw-print-head) { display: none !important; }
+      body.frw-print-screen #frw-print-head { display: flex !important; justify-content: space-between; align-items: baseline;
+        font: 12px 'Pretendard Variable','Pretendard','Apple SD Gothic Neo',sans-serif; color: #333; border-bottom: 1.5px solid #222; padding: 0 2px 6px; margin-bottom: 10px; }
+      body.frw-print-screen #frw-print-head b { font-size: 14px; color: #111; }
+      body.frw-print-screen .app-shell { display: block !important; min-height: 0 !important; background: #fff !important; }
+      body.frw-print-screen .app-main { display: block !important; margin: 0 !important; padding: 0 !important; }
+      body.frw-print-screen .main-content { padding: 0 !important; overflow: visible !important; }
+      body.frw-print-screen .main-content [style*="overflow: auto"], body.frw-print-screen .main-content [style*="overflow-x: auto"],
+      body.frw-print-screen .main-content [style*="overflow-y: auto"], body.frw-print-screen .main-content [style*="overflow: scroll"],
+      body.frw-print-screen .main-content [style*="overflow-x: scroll"], body.frw-print-screen .main-content [style*="overflow-y: scroll"] {
+        overflow: visible !important; max-height: none !important; }
+      body.frw-print-screen .main-content [style*="position: sticky"] { position: static !important; }
+      body.frw-print-screen .main-content [style*="position: fixed"] { display: none !important; }
+      body.frw-print-screen .card, body.frw-print-screen .main-content * { box-shadow: none !important; -webkit-backdrop-filter: none !important; backdrop-filter: none !important;
+        animation: none !important; transition: none !important; }
+      body.frw-print-screen .main-content { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+      body.frw-print-screen .card { break-inside: auto; border: 1px solid #ddd !important; }
+      body.frw-print-screen tr { break-inside: avoid; }
+      body.frw-print-screen thead { display: table-header-group; }
+    }
     @media print {
       .no-print, #frw-toast-host { display: none !important; }
       body { background: white !important; margin: 0; padding: 0; }
@@ -11859,6 +11899,55 @@ function DepositProcessPanel({ dep, initialClient, initialLink, clientNames, unp
 // 같은 일을 해도 매출이 개인사업자로 잡히는 건과 법인으로 잡히는 건이 따로 있다.
 // 통장도 신고도 따로라 섞이면 안 되므로, 입금내역을 사업자별 하위탭으로 나눈다.
 // biz 가 없는 예전 데이터는 전부 개인사업자(나정엔터프라이즈) 것으로 본다.
+// ─── 인쇄 도우미 ───
+// frwPrintSheet: 종이용으로 따로 만든 표(HTML)만 찍는다. 화면은 건드리지 않고, 인쇄하는 동안만
+//   body 에 종이 칸(#frw-print-sheet)을 붙였다가 인쇄 창이 닫히면 뗀다. 새 창·iframe 을 쓰지 않아 휴대폰에서도 같은 길.
+// frwPrintScreen: 지금 보고 있는 화면을 그대로 찍는다. 메뉴·단추 줄은 숨기고, 다크·유리 화면도 종이에는 흰 바탕으로.
+const frwEsc = (v) => String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+let frwPrintCleanup = null;
+const frwPrintStamp = () => { const d = new Date(), p = n => String(n).padStart(2, "0"); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; };
+const frwPrintBegin = (bodyClass, { title = "", landscape = false, nodes = [] } = {}) => {
+  if (frwPrintCleanup) frwPrintCleanup();
+  const st = document.createElement("style");
+  st.id = "frw-print-page";
+  st.textContent = `@page { size: A4 ${landscape ? "landscape" : "portrait"}; margin: 10mm; }`;
+  document.head.appendChild(st);
+  nodes.forEach(n => document.body.prepend(n));
+  // 다크·유리는 종이에 그대로 찍히면 까맣게 나온다 — 인쇄하는 동안만 떼었다가 되돌린다
+  const themeOff = bodyClass === "frw-print-screen" ? ["dark", "glass", "glass-nav"].filter(c => document.body.classList.contains(c)) : [];
+  themeOff.forEach(c => document.body.classList.remove(c));
+  document.body.classList.add(bodyClass);
+  const oldTitle = document.title;
+  if (title) document.title = title;
+  let done = false, timer = 0;
+  const clean = () => {
+    if (done) return; done = true;
+    clearTimeout(timer);
+    window.removeEventListener("afterprint", clean);
+    st.remove(); nodes.forEach(n => n.remove());
+    document.body.classList.remove(bodyClass);
+    themeOff.forEach(c => document.body.classList.add(c));
+    document.title = oldTitle;
+    if (frwPrintCleanup === clean) frwPrintCleanup = null;
+  };
+  window.addEventListener("afterprint", clean);
+  timer = setTimeout(clean, 120000);   // 인쇄 창 닫힘 알림이 안 오는 기기 대비
+  frwPrintCleanup = clean;
+  try { window.print(); } catch (e) { clean(); throw e; }
+};
+function frwPrintSheet(html, opts = {}) {
+  const box = document.createElement("div");
+  box.id = "frw-print-sheet";
+  box.innerHTML = html;
+  frwPrintBegin("frw-print-sheet-on", { ...opts, nodes: [box] });
+}
+function frwPrintScreen(label = "") {
+  const head = document.createElement("div");
+  head.id = "frw-print-head";
+  head.innerHTML = `<b>NJ SAFETY${label ? ` · ${frwEsc(label)}` : ""}</b><span>${frwPrintStamp()} 인쇄</span>`;
+  frwPrintBegin("frw-print-screen", { title: label ? `NJ SAFETY ${label}` : "", landscape: true, nodes: [head] });
+}
+
 const DEP_BIZ = [
   { id: "nj",   label: "나정엔터프라이즈", short: "나정" },
   { id: "corp", label: "엔제이세이프티(법인)", short: "법인" },
@@ -13649,6 +13738,49 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
   const shownSorted = React.useMemo(
     () => [...shown].sort(depNewestFirst),
     [shown]);
+  // 입금내역 인쇄 — 지금 고른 사업자·미처리/처리완료·청구월·검색에 맞는 입금 「전부」(화면의 더 보기와 상관없이)
+  const printDeposits = () => {
+    const rows = [...shownActive].sort(depNewestFirst);
+    if (rows.length === 0) { showToast("인쇄할 입금이 없습니다"); return; }
+    const won = n => Math.round(Number(n) || 0).toLocaleString("ko-KR");
+    const fLabel = { pending: "미처리", done: "처리완료", all: "전체", nosug: "추천 없음(미처리)" }[filter] || "전체";
+    const total = rows.reduce((t, x) => t + (Number(x.amount) || 0), 0);
+    const conds = [depBizLabel(biz), fLabel, billYm ? `${billYm} 청구와 금액 맞는 입금` : "", search.trim() ? `검색 「${search.trim()}」` : ""].filter(Boolean);
+    const byDay = [];
+    rows.forEach(x => { const d = x.date || "날짜 없음"; const g = byDay[byDay.length - 1]; if (g && g.d === d) g.list.push(x); else byDay.push({ d, list: [x] }); });
+    const td = "padding:5px 6px;border-bottom:1px solid #E3E5E8;vertical-align:top;";
+    const body = byDay.map(g => {
+      const sum = g.list.reduce((t, x) => t + (Number(x.amount) || 0), 0);
+      return g.list.map((x, i) => {
+        const doneX = x.status === "done";
+        const who = doneX ? (x.client || "") : (x.pickClient ? `${x.pickClient} (지정)` : "");
+        const st = doneX ? "처리완료" : "미처리";
+        return `<tr>
+          <td style="${td}white-space:nowrap;">${i === 0 ? frwEsc(g.d) : ""}</td>
+          <td style="${td}white-space:nowrap;color:#555;">${frwEsc(String(x.time || "").slice(0, 5))}</td>
+          <td style="${td}font-weight:600;">${frwEsc(x.name || "")}</td>
+          <td style="${td}text-align:right;white-space:nowrap;font-weight:700;">${won(x.amount)}</td>
+          <td style="${td}white-space:nowrap;color:${doneX ? "#0B7A66" : "#AB4F1F"};font-weight:600;">${st}</td>
+          <td style="${td}">${frwEsc(who)}</td>
+          <td style="${td}color:#444;">${doneX ? frwEsc(depLinkLabel(x.link, true)) : ""}</td>
+          <td style="${td}color:#444;">${frwEsc(x.memo || "")}</td>
+        </tr>`;
+      }).join("") + (g.list.length > 1 ? `<tr><td colspan="3" style="padding:4px 6px 8px;border-bottom:1.5px solid #C9CDD2;color:#555;font-size:10px;">${frwEsc(g.d)} 소계 ${g.list.length}건</td><td style="padding:4px 6px 8px;border-bottom:1.5px solid #C9CDD2;text-align:right;font-weight:700;font-size:10px;white-space:nowrap;">${won(sum)}</td><td colspan="4" style="border-bottom:1.5px solid #C9CDD2;"></td></tr>` : "");
+    }).join("");
+    const th = "padding:6px;text-align:left;border-bottom:2px solid #222;font-size:10.5px;color:#333;white-space:nowrap;";
+    const html = `<div style="font-size:11px;line-height:1.45;">
+      <div style="display:flex;justify-content:space-between;align-items:flex-end;border-bottom:2.5px solid #222;padding-bottom:8px;margin-bottom:10px;">
+        <div><div style="font-size:19px;font-weight:800;">입금내역</div><div style="color:#555;margin-top:2px;">${frwEsc(conds.join(" · "))}</div></div>
+        <div style="text-align:right;color:#555;"><div>${frwPrintStamp()} 인쇄</div><div style="color:#111;font-size:13px;font-weight:800;margin-top:2px;">${rows.length}건 · ${won(total)}원</div></div>
+      </div>
+      <table><thead><tr>
+        <th style="${th}width:78px;">날짜</th><th style="${th}width:40px;">시각</th><th style="${th}">입금자·적요</th><th style="${th}text-align:right;width:86px;">금액(원)</th>
+        <th style="${th}width:52px;">상태</th><th style="${th}">거래처</th><th style="${th}">연결</th><th style="${th}">메모</th>
+      </tr></thead><tbody>${body}</tbody>
+      <tfoot><tr><td colspan="3" style="padding:8px 6px;border-top:2px solid #222;font-weight:800;">합계 ${rows.length}건</td><td style="padding:8px 6px;border-top:2px solid #222;text-align:right;font-weight:800;white-space:nowrap;">${won(total)}</td><td colspan="4" style="border-top:2px solid #222;"></td></tr></tfoot>
+      </table></div>`;
+    frwPrintSheet(html, { title: `입금내역 ${depBizLabel(biz)} ${fLabel}` });
+  };
   // 합계: 표시 중인 항목 / 체크 선택한 항목
   const shownTotal = shownActive.reduce((s, x) => s + (parseFloat(x.amount) || 0), 0);
   // 선택은 「지금 화면에 보이는 줄」만 센다. 검색·필터를 바꿔 안 보이게 된 줄이 선택에 남아 있으면
@@ -14370,6 +14502,9 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
         <button onClick={() => setFilter("all")} style={chipStyle(filter === "all")}>전체 {items.length}건</button>
         {filter === "nosug" && <span style={{ ...chipStyle(true), cursor: "default", display: "inline-flex", alignItems: "center" }}>추천 없음 {pendingNoSug.length}건</span>}
         <span style={{ marginLeft: "auto", display: "inline-flex" }}><BankSmsCard biz={biz} /></span>
+        <button type="button" onClick={printDeposits} className="lg-btn no-print" data-dep-print
+          title="지금 보고 있는 조건(사업자·미처리/처리완료·검색)의 입금 전부를 표로 인쇄 — 인쇄 창에서 PDF 저장도 됩니다"
+          style={{ height: 40, display: "inline-flex", alignItems: "center", gap: 6 }}><Icon name="printer" size={14}/>인쇄</button>
         <span style={{ position: "relative", display: "inline-flex", alignItems: "center" }}>
           <span style={{ position: "absolute", left: 10, display: "inline-flex", color: "var(--text3)", pointerEvents: "none" }}><Icon name="search" size={13}/></span>
           <DebouncedSearchInput value={search} onCommit={setSearch} placeholder="거래처명·입금자 검색"
@@ -15309,8 +15444,8 @@ function LedgerTab({ ledgers, setLedgers, clientAR = {}, setClientAR, yearlyReve
     XLSX.writeFile(wb, `장부_${yr}년${String(mo).padStart(2,"0")}월.xlsx`);
   };
 
-  const exportLedgerPDF = async (ym, clients) => {
-    if (!clients || clients.length === 0) { showToast("내보낼 데이터가 없습니다."); return; }
+  // 월별 장부 종이 모양 — PDF로 받기(그림으로 찍어 PDF)와 인쇄(바로 종이로)가 같은 표를 쓴다
+  const ledgerSheetHtml = (ym, clients, forPrint) => {
     const [yr, mo] = ym.split("-").map(Number);
     const totalSupply = clients.reduce((s,c)=>s+(parseFloat(c.supply)||0),0);
     const totalTax = clients.reduce((s,c)=>s+(parseFloat(c.tax)||0),0);
@@ -15320,7 +15455,7 @@ function LedgerTab({ ledgers, setLedgers, clientAR = {}, setClientAR, yearlyReve
     const fmt = n => Math.round(n||0).toLocaleString();
 
     const html = `
-      <div id="frw-ledger-pdf" style="font-family:'Pretendard Variable','Pretendard','Apple SD Gothic Neo',-apple-system,BlinkMacSystemFont,sans-serif; padding:32px; background:#fff; color:#0F0F1A; width:1080px;">
+      <div id="frw-ledger-pdf" style="font-family:'Pretendard Variable','Pretendard','Apple SD Gothic Neo',-apple-system,BlinkMacSystemFont,sans-serif; padding:${forPrint ? "0" : "32px"}; background:#fff; color:#0F0F1A; width:${forPrint ? "auto" : "1080px"};">
         <div style="display:flex;justify-content:space-between;align-items:flex-end;border-bottom:3px solid #1E293B;padding-bottom:16px;margin-bottom:24px;">
           <div>
             <div style="font-size:13px;color:#6B7684;font-weight:600;letter-spacing:0.5px;">MONTHLY SALES LEDGER</div>
@@ -15389,6 +15524,16 @@ function LedgerTab({ ledgers, setLedgers, clientAR = {}, setClientAR, yearlyReve
         </table>
       </div>
     `;
+    return html;
+  };
+  const printLedger = (ym, clients) => {
+    if (!clients || clients.length === 0) { showToast("인쇄할 장부가 없습니다."); return; }
+    const [yr, mo] = ym.split("-").map(Number);
+    frwPrintSheet(ledgerSheetHtml(ym, clients, true), { title: `${yr}년 ${mo}월 매출 장부` });
+  };
+  const exportLedgerPDF = async (ym, clients) => {
+    if (!clients || clients.length === 0) { showToast("내보낼 데이터가 없습니다."); return; }
+    const html = ledgerSheetHtml(ym, clients, false);
 
     const container = document.createElement("div");
     container.style.cssText = "position:fixed;left:-10000px;top:0;";
@@ -15853,6 +15998,8 @@ function LedgerTab({ ledgers, setLedgers, clientAR = {}, setClientAR, yearlyReve
       title="현재 월 장부 엑셀 다운로드" className="lg-btn" style={lgNarrow?{flex:"1 1 0"}:undefined}>엑셀로 받기</button>
     <button onClick={() => exportLedgerPDF(selectedYM, sortedMonth)} disabled={monthClients.length===0}
       title="현재 월 장부 PDF 다운로드" className="lg-btn" style={lgNarrow?{flex:"1 1 0"}:undefined}>PDF로 받기</button>
+    <button onClick={() => printLedger(selectedYM, sortedMonth)} disabled={monthClients.length===0} data-lg-print
+      title="현재 월 장부를 바로 인쇄 (인쇄 창에서 PDF 저장도 됩니다)" className="lg-btn" style={lgNarrow?{flex:"1 1 0"}:undefined}>인쇄</button>
   </>);
   return (
     <div className="lg-root" ref={lgBoxRef}>
@@ -32197,6 +32344,18 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
                 </button>
               )}
               <SyncBadge />
+              {/* 인쇄 — 지금 보고 있는 화면을 종이로 (메뉴·단추 줄은 빼고 본문만, 다크·유리도 흰 바탕으로) */}
+              <button type="button" className="no-print hdr-print" onClick={() => frwPrintScreen((TABS.find(t => t[0] === tab) || [])[1] || "")}
+                title="이 화면 인쇄 — 메뉴는 빼고 본문만 종이로 (PDF 저장도 인쇄 창에서)" aria-label="이 화면 인쇄"
+                style={{
+                  width: 36, height: 36, borderRadius: "50%", border: "none", cursor: "pointer",
+                  background: "var(--surface2)", color: "var(--text1)",
+                  display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0,
+                  transition: "background 0.2s, transform 0.15s",
+                }}
+                onMouseEnter={e => e.currentTarget.style.transform = "scale(1.1)"}
+                onMouseLeave={e => e.currentTarget.style.transform = "scale(1)"}
+              ><Icon name="printer" size={16}/></button>
               <button onClick={handleUndo} title="실행 취소 (Ctrl+Z / ⌘Z)"
                 style={{
                   width: 36, height: 36, borderRadius: "50%", border: "none", cursor: "pointer",
