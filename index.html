@@ -11958,7 +11958,7 @@ function frwPrintSheet(html, opts = {}) {
   const box = document.createElement("div");
   box.id = "frw-print-sheet";
   box.innerHTML = html;
-  const o = frwPrintOrient();   // 가로·세로를 골라 두었으면 그대로, 자동이면 표마다 정한 방향
+  const o = opts.orient || frwPrintOrient();   // 가로·세로를 골라 두었으면 그대로, 자동이면 표마다 정한 방향
   frwPrintBegin("frw-print-sheet-on", { ...opts, landscape: o === "landscape" ? true : o === "portrait" ? false : !!opts.landscape, nodes: [box] });
 }
 // picks: 고른 칸(요소)들 — 주면 그 칸만 찍는다. 고른 칸의 조상은 「길」로 남기고(테두리·여백 없이), 길 옆의 형제들은 숨긴다.
@@ -12012,7 +12012,69 @@ function frwMeasureForPrint(main, W, pick) {
   return bottom - top;
 }
 const frwPrintFitOn = () => { try { return localStorage.getItem("frw_print_fit") !== "0"; } catch { return true; } };
+// 한 장에 맞추기 — 고른 칸(없으면 본문 전체)을 「지금 화면 모습 그대로」 그림으로 찍어, 종이 칸에 꽉 차게(비율 유지) 넣는다.
+//   인쇄될 모양을 짐작해 줄이는 방식은 크롬 인쇄 창의 자동 축소·폭 차이로 너무 작게 나올 수 있었다(2026-12-21 세로 인쇄가 종이 1/3 크기).
+//   그림은 종이 칸에 맞춰 늘이고 줄이므로 크기가 틀릴 일이 없다. 찍기에 실패하면 예전 방식(frwPrintScreenDom)으로.
+const FRW_CAPTURE_CSS = `
+  body.frw-print-capture .no-print, body.frw-print-capture [style*="position: fixed"] { display: none !important; }
+  body.frw-print-capture [style*="overflow: auto"], body.frw-print-capture [style*="overflow-x: auto"], body.frw-print-capture [style*="overflow-y: auto"],
+  body.frw-print-capture [style*="overflow: scroll"], body.frw-print-capture [style*="overflow-x: scroll"], body.frw-print-capture [style*="overflow-y: scroll"] { overflow: visible !important; max-height: none !important; }
+  body.frw-print-capture [style*="position: sticky"] { position: static !important; }
+  body.frw-print-capture *, body.frw-print-capture *::before, body.frw-print-capture *::after { animation: none !important; transition: none !important; -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
+  /* 화면 찍기 도구가 color-mix 를 못 읽어 멈추는 곳 — 비슷한 색으로 */
+  body.frw-print-capture .hm-spark-bars > i, body.frw-print-capture .arx-bar > i { background: var(--accent-tonal) !important; }
+  body.frw-print-capture .hm-bar-btn { background: transparent !important; }
+  body.frw-print-capture .p2-card.cal, body.frw-print-capture .p2-ico.cal { background: transparent !important; box-shadow: none !important; }
+  body.frw-print-capture .sb-sub-dot { box-shadow: none !important; }
+`;
+async function frwPrintFitImage(label, targets, orient) {
+  if (typeof window.html2canvas !== "function") throw new Error("화면 찍기 도구가 아직 안 불러와짐");
+  const shots = [];
+  for (const el of targets) {
+    // 아주 긴 화면은 그림이 브라우저 한도(한 변 약 16,000점·넓이)를 넘지 않게 배율을 줄인다
+    const r = el.getBoundingClientRect(), ew = Math.max(1, el.scrollWidth, r.width), eh = Math.max(1, el.scrollHeight, r.height);
+    const scale = Math.max(0.5, Math.min(2, 12000 / eh, 12000 / ew, Math.sqrt(48e6 / (ew * eh))));
+    shots.push(await window.html2canvas(el, { scale, backgroundColor: "#ffffff", useCORS: true, logging: false,
+      onclone: (doc) => {
+        const b = doc.body;
+        ["dark", "glass", "glass-nav"].forEach(c => b.classList.remove(c));   // 다크·유리도 종이에는 흰 바탕
+        b.classList.add("frw-print-capture");
+        const st = doc.createElement("style"); st.textContent = FRW_CAPTURE_CSS; doc.head.appendChild(st);
+      } }));
+  }
+  // 여러 칸이면 위에서 아래로 이어 붙인다
+  const gap = 48, w = Math.max(...shots.map(c => c.width)), h = shots.reduce((t, c) => t + c.height, 0) + gap * (shots.length - 1);
+  if (!(w > 0 && h > 0)) throw new Error("찍은 그림이 비었음");
+  if (h > 16000 || w * h > 64e6) throw new Error("그림이 너무 큼");
+  const cv = document.createElement("canvas"); cv.width = w; cv.height = h;
+  const g = cv.getContext("2d"); g.fillStyle = "#fff"; g.fillRect(0, 0, w, h);
+  let y = 0; shots.forEach(c => { g.drawImage(c, Math.round((w - c.width) / 2), y); y += c.height + gap; });
+  const url = cv.toDataURL("image/png");
+  try { const im = new Image(); im.src = url; await im.decode(); } catch {}
+  // 종이 칸(여백 10mm, 머리글 한 줄 뺀 곳): 가로 277×176mm · 세로 190×262mm — 자동이면 그림이 더 크게 들어가는 쪽
+  const L = { w: 277, h: 176 }, P = { w: 190, h: 262 };
+  const sL = Math.min(L.w / w, L.h / h), sP = Math.min(P.w / w, P.h / h);
+  const landscape = orient === "landscape" ? true : orient === "portrait" ? false : sL >= sP;
+  const box = landscape ? L : P;
+  const html = `<div style="display:flex;justify-content:space-between;align-items:baseline;border-bottom:1.5px solid #222;padding:0 2px 5px;margin-bottom:8px;font-size:12px;color:#333;">`
+    + `<b style="font-size:14px;color:#111;">NJ SAFETY${label ? ` · ${frwEsc(label)}` : ""}</b><span>${frwPrintStamp()} 인쇄</span></div>`
+    + `<div data-frw-fit-box style="width:${box.w}mm;height:${box.h}mm;"><img data-frw-fit-img src="${url}" alt="" style="display:block;width:100%;height:100%;object-fit:contain;object-position:top center;"></div>`;
+  frwPrintSheet(html, { title: label ? `NJ SAFETY ${label}` : "", landscape, orient });
+}
 function frwPrintScreen(label = "", picks = null, fit = frwPrintFitOn(), orient = frwPrintOrient()) {
+  const ps = (picks || []).filter(e => e && e.isConnected).sort(frwDocOrder);
+  const main = document.querySelector(".main-content");
+  if (fit && typeof window.html2canvas === "function" && (ps.length || main)) {
+    showToast("인쇄할 모양을 만드는 중…");
+    frwPrintFitImage(label, ps.length ? ps : [main], orient).catch((e) => {
+      console.warn("한 장 맞추기 그림 실패 — 예전 방식으로", e);
+      frwPrintScreenDom(label, ps, true, orient);
+    });
+    return;
+  }
+  frwPrintScreenDom(label, ps, fit, orient);
+}
+function frwPrintScreenDom(label = "", picks = null, fit = frwPrintFitOn(), orient = frwPrintOrient()) {
   const head = document.createElement("div");
   head.id = "frw-print-head";
   head.innerHTML = `<b>NJ SAFETY${label ? ` · ${frwEsc(label)}` : ""}</b><span>${frwPrintStamp()} 인쇄</span>`;
