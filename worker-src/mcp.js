@@ -855,7 +855,7 @@ async function toolGetSection(args, env) {
   // 배포 확인용 마커 — 어떤 커밋이 라이브인지 원격에서 검증 (Claude가 배포 상태 점검에 사용)
   if (section === "_version") {
     // 배포 확인용 — 앱(index.html)만 바뀐 커밋은 자동 배포가 안 걸리는 경우가 있어, 앱을 고칠 때 이 값을 같이 올려 배포를 확실히 한다
-    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-18-pickclient1", note: "입금 처리 칸에 「거래처만 저장(미처리로 둠)」 — 문자 누락 입금 등" }) }] };
+    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-21-print1", note: "입금내역·월별 장부 인쇄 + 모든 화면 공통 인쇄 단추" }) }] };
   }
   // 뉴스 탭 진단 — "_news:피드" (캐시 사용) · "_news:피드:fresh" (출처를 새로 시도). 어느 출처로 받았는지·실패 이유·첫 기사 제목 몇 개
   if (section.startsWith("_news:")) {
