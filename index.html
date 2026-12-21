@@ -1800,6 +1800,16 @@
 
     /* ─── 인쇄 단추(frwPrintSheet · frwPrintScreen) ─── */
     #frw-print-sheet, #frw-print-head { display: none; }
+    /* 한 장에 맞추기 — 인쇄 직전에 「인쇄 때와 같은 모양」으로 잠깐 바꿔 높이를 잰다(같은 순간에 되돌려 화면엔 안 보임) */
+    body.frw-print-measure .main-content { padding: 0 !important; overflow: visible !important; }
+    body.frw-print-measure .main-content .no-print, body.frw-print-measure .main-content [style*="position: fixed"] { display: none !important; }
+    body.frw-print-measure .main-content [style*="overflow: auto"], body.frw-print-measure .main-content [style*="overflow-x: auto"],
+    body.frw-print-measure .main-content [style*="overflow-y: auto"], body.frw-print-measure .main-content [style*="overflow: scroll"],
+    body.frw-print-measure .main-content [style*="overflow-x: scroll"], body.frw-print-measure .main-content [style*="overflow-y: scroll"] { overflow: visible !important; max-height: none !important; }
+    body.frw-print-measure [data-frw-ph] { display: none !important; }
+    body.frw-print-measure [data-frw-pp] { display: block !important; position: static !important; margin: 0 !important; padding: 0 !important; border: 0 !important;
+      width: auto !important; max-width: none !important; min-width: 0 !important; height: auto !important; min-height: 0 !important; max-height: none !important; overflow: visible !important; transform: none !important; }
+    body.frw-print-measure [data-frw-ps] { margin: 0 0 12px !important; width: auto !important; max-width: none !important; position: static !important; transform: none !important; }
     /* 인쇄 창이 뜨는 순간 다크·유리 → 흰 바탕으로 바뀌는데, 색이 천천히 바뀌는 효과가 있으면 종이에 중간색이 찍힌다 */
     body.frw-print-screen, body.frw-print-screen *, body.frw-print-screen *::before, body.frw-print-screen *::after { transition: none !important; animation: none !important; }
     @media print {
@@ -11913,12 +11923,12 @@ function DepositProcessPanel({ dep, initialClient, initialLink, clientNames, unp
 const frwEsc = (v) => String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 let frwPrintCleanup = null;
 const frwPrintStamp = () => { const d = new Date(), p = n => String(n).padStart(2, "0"); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; };
-const frwPrintBegin = (bodyClass, { title = "", landscape = false, nodes = [], onClean = null } = {}) => {
+const frwPrintBegin = (bodyClass, { title = "", landscape = false, nodes = [], onClean = null, pageCss = "" } = {}) => {
   const classes = [].concat(bodyClass);
   if (frwPrintCleanup) frwPrintCleanup();
   const st = document.createElement("style");
   st.id = "frw-print-page";
-  st.textContent = `@page { size: A4 ${landscape ? "landscape" : "portrait"}; margin: 10mm; }`;
+  st.textContent = `@page { size: A4 ${landscape ? "landscape" : "portrait"}; margin: 10mm; }${pageCss}`;
   document.head.appendChild(st);
   nodes.forEach(n => document.body.prepend(n));
   // 다크·유리는 종이에 그대로 찍히면 까맣게 나온다 — 인쇄하는 동안만 떼었다가 되돌린다
@@ -11951,7 +11961,55 @@ function frwPrintSheet(html, opts = {}) {
   frwPrintBegin("frw-print-sheet-on", { ...opts, nodes: [box] });
 }
 // picks: 고른 칸(요소)들 — 주면 그 칸만 찍는다. 고른 칸의 조상은 「길」로 남기고(테두리·여백 없이), 길 옆의 형제들은 숨긴다.
-function frwPrintScreen(label = "", picks = null) {
+// 한 장에 맞추기 — 화면에서 내용 크기(폭 W·높이 H)를 재서, 인쇄할 때 내용 폭을 W로 고정하고 zoom 으로 줄인다.
+//   폭을 화면과 같게 두니 줄바꿈·배치가 화면 그대로라 높이 예측이 맞는다. 가로·세로 중 덜 줄어드는 쪽 용지를 고른다.
+//   A4 에서 여백 10mm 를 뺀 인쇄 칸: 가로 277×190mm = 1047×718px, 세로 190×277mm = 718×1047px (96dpi)
+const FRW_PRINT_HEAD_PX = 40;
+function frwFitPlan(W, H) {
+  if (!(W > 0 && H > 0)) return null;
+  const zl = Math.min(1, 1047 / W, (718 - FRW_PRINT_HEAD_PX) / H);
+  const zp = Math.min(1, 718 / W, (1047 - FRW_PRINT_HEAD_PX) / H);
+  const landscape = zl >= zp;
+  return { landscape, zoom: Math.floor(Math.max(zl, zp) * 0.96 * 1000) / 1000 };
+}
+// 인쇄 때 화면 폭·높이 조건 규칙(@media (max-width…) 등)을 「지금 화면에서 켜져 있는지」대로 고정한다.
+//   종이는 화면보다 좁게 잡혀 좁은 화면용 배치(칸 세로 쌓기)가 켜지면 높이 예측이 틀린다. 되돌리는 함수를 돌려준다.
+function frwFreezeMedia() {
+  const changed = [];
+  const walk = (rules) => {
+    for (const r of rules) {
+      if (typeof CSSMediaRule !== "undefined" && r instanceof CSSMediaRule) {
+        const t = r.media.mediaText;
+        if (/(width|height|orientation|aspect-ratio)/.test(t) && !/print|screen/.test(t)) {
+          const on = window.matchMedia(t).matches;
+          try { r.media.mediaText = on ? "all" : "not all"; changed.push([r, t]); } catch {}
+        }
+      }
+      if (r.cssRules) walk(r.cssRules);
+    }
+  };
+  for (const sh of document.styleSheets) { let rs; try { rs = sh.cssRules; } catch { continue; } if (rs) walk(rs); }
+  return () => changed.forEach(([r, t]) => { try { r.media.mediaText = t; } catch {} });
+}
+// 인쇄 때 모양(숨는 단추 빼기·스크롤 칸 펼치기·고른 칸만)으로 폭 W 에서 본문 높이를 잰다
+function frwMeasureForPrint(main, W, pick) {
+  const b = document.body.classList;
+  const had = pick && b.contains("frw-print-pick");
+  b.add("frw-print-measure"); if (pick) b.add("frw-print-pick");
+  const oldW = main.style.getPropertyValue("width"), oldPri = main.style.getPropertyPriority("width");
+  main.style.setProperty("width", `${Math.ceil(W)}px`, "important");
+  const top = main.getBoundingClientRect().top;
+  let bottom = top;
+  for (const c of main.children) {
+    const r = c.getBoundingClientRect();
+    if (r.width || r.height) bottom = Math.max(bottom, r.bottom + (parseFloat(getComputedStyle(c).marginBottom) || 0));
+  }
+  main.style.removeProperty("width"); if (oldW) main.style.setProperty("width", oldW, oldPri);
+  b.remove("frw-print-measure"); if (pick && !had) b.remove("frw-print-pick");
+  return bottom - top;
+}
+const frwPrintFitOn = () => { try { return localStorage.getItem("frw_print_fit") !== "0"; } catch { return true; } };
+function frwPrintScreen(label = "", picks = null, fit = frwPrintFitOn()) {
   const head = document.createElement("div");
   head.id = "frw-print-head";
   head.innerHTML = `<b>NJ SAFETY${label ? ` · ${frwEsc(label)}` : ""}</b><span>${frwPrintStamp()} 인쇄</span>`;
@@ -11966,9 +12024,22 @@ function frwPrintScreen(label = "", picks = null) {
     path.forEach(e => mark(e, "data-frw-pp"));
     [root, ...path].forEach(e => { for (const c of e.children) if (!keep.has(c)) mark(c, "data-frw-ph"); });
   }
+  let landscape = true, pageCss = "", fitRestore = null;
+  const main = document.querySelector(".main-content");
+  if (fit && main) {
+    // 폭: 고른 칸이면 그중 가장 넓은 칸, 화면 전체면 본문 칸에서 좌우 여백(8px씩)을 뺀 폭
+    const W = ps.length ? Math.max(...ps.map(e => e.getBoundingClientRect().width)) : main.clientWidth - 16;
+    const H = frwMeasureForPrint(main, W, ps.length > 0);
+    const plan = frwFitPlan(W, H);
+    if (plan) {
+      fitRestore = frwFreezeMedia();
+      landscape = plan.landscape;
+      pageCss = `\n@media print { html body.frw-print-screen .main-content.main-content { width: ${Math.ceil(W)}px !important; max-width: none !important; zoom: ${plan.zoom} !important; } }`;
+    }
+  }
   frwPrintBegin(ps.length ? ["frw-print-screen", "frw-print-pick"] : "frw-print-screen", {
-    title: label ? `NJ SAFETY ${label}` : "", landscape: true, nodes: [head],
-    onClean: () => marks.forEach(([e, a]) => e.removeAttribute(a)),
+    title: label ? `NJ SAFETY ${label}` : "", landscape, nodes: [head], pageCss,
+    onClean: () => { marks.forEach(([e, a]) => e.removeAttribute(a)); if (fitRestore) fitRestore(); },
   });
 }
 // 골라서 인쇄 — 누른 곳에서 위로 올라가며 「카드처럼 보이는 칸」(카드·표·테두리나 바탕이 있는 덩어리)을 찾는다
@@ -12043,7 +12114,9 @@ function PrintPicker({ label, tab, onClose }) {
     const c = frwPickTarget(last.parentElement, m);
     if (c && c !== last) setPicks(ps => frwPickToggle(ps.filter(x => x !== last), c));
   };
-  const go = (all) => { const ps = all ? null : live; onClose(); frwPrintScreen(label, ps); };
+  const [fit, setFit] = React.useState(frwPrintFitOn);
+  const toggleFit = () => setFit(v => { try { localStorage.setItem("frw_print_fit", v ? "0" : "1"); } catch {} return !v; });
+  const go = (all) => { const ps = all ? null : live; onClose(); frwPrintScreen(label, ps, fit); };
   const box = (r, on, n) => (
     <div key={n ?? "h"} style={{ position: "fixed", left: r.left - 3, top: r.top - 3, width: r.width + 6, height: r.height + 6, pointerEvents: "none", zIndex: 2147482000, borderRadius: 12,
       border: on ? "3px solid #DB6B2E" : "2px dashed #DB6B2E", background: on ? "rgba(219,107,46,0.10)" : "rgba(219,107,46,0.05)", boxSizing: "border-box" }}>
@@ -12063,6 +12136,10 @@ function PrintPicker({ label, tab, onClose }) {
           <b style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><Icon name="printer" size={15}/>{live.length ? `${live.length}곳 골랐어요` : "인쇄할 부분을 눌러 고르세요"}</b>
           <span style={{ display: "block", color: "rgba(255,255,255,0.66)", fontSize: 12 }}>{live.length ? "더 누르면 추가 · 다시 누르면 빼기 · 바깥 칸까지 넣으려면 「한 단계 넓게」" : "카드·표를 누르면 주황 테두리로 표시됩니다. 여러 곳 고를 수 있어요."}</span>
         </span>
+        <label data-frw-pick-fit title="켜면 내용이 한 장에 다 들어가게 줄여서 인쇄합니다 (끄면 원래 크기로 여러 장)"
+          style={{ display: "inline-flex", alignItems: "center", gap: 6, height: 38, padding: "0 10px", borderRadius: 10, cursor: "pointer", fontWeight: 700, background: fit ? "rgba(219,107,46,0.22)" : "transparent", border: "1px solid rgba(255,255,255,0.28)", whiteSpace: "nowrap" }}>
+          <input type="checkbox" checked={fit} onChange={toggleFit} style={{ width: 16, height: 16, accentColor: "#DB6B2E", margin: 0 }}/>한 장에 맞추기
+        </label>
         <button type="button" data-frw-pick-widen onClick={widen} disabled={!picks.length} style={btn(false, !picks.length)}>한 단계 넓게</button>
         <button type="button" data-frw-pick-all onClick={() => go(true)} style={btn(false, false)}>화면 전체</button>
         <button type="button" data-frw-pick-go onClick={() => live.length && go(false)} disabled={!live.length} style={btn(true, !live.length)}>{live.length ? `고른 ${live.length}곳 인쇄` : "고른 곳 인쇄"}</button>
