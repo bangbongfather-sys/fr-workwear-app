@@ -11958,19 +11958,22 @@ function frwPrintSheet(html, opts = {}) {
   const box = document.createElement("div");
   box.id = "frw-print-sheet";
   box.innerHTML = html;
-  frwPrintBegin("frw-print-sheet-on", { ...opts, nodes: [box] });
+  const o = frwPrintOrient();   // 가로·세로를 골라 두었으면 그대로, 자동이면 표마다 정한 방향
+  frwPrintBegin("frw-print-sheet-on", { ...opts, landscape: o === "landscape" ? true : o === "portrait" ? false : !!opts.landscape, nodes: [box] });
 }
 // picks: 고른 칸(요소)들 — 주면 그 칸만 찍는다. 고른 칸의 조상은 「길」로 남기고(테두리·여백 없이), 길 옆의 형제들은 숨긴다.
 // 한 장에 맞추기 — 화면에서 내용 크기(폭 W·높이 H)를 재서, 인쇄할 때 내용 폭을 W로 고정하고 zoom 으로 줄인다.
 //   폭을 화면과 같게 두니 줄바꿈·배치가 화면 그대로라 높이 예측이 맞는다. 가로·세로 중 덜 줄어드는 쪽 용지를 고른다.
 //   A4 에서 여백 10mm 를 뺀 인쇄 칸: 가로 277×190mm = 1047×718px, 세로 190×277mm = 718×1047px (96dpi)
 const FRW_PRINT_HEAD_PX = 40;
-function frwFitPlan(W, H) {
+// 용지 방향 — "auto"(자동) | "landscape"(가로) | "portrait"(세로). 앱이 @page 로 방향을 정하면 브라우저 인쇄 창에 방향 칸이 사라지므로 여기서 고른다
+const frwPrintOrient = () => { try { const v = localStorage.getItem("frw_print_orient"); return v === "landscape" || v === "portrait" ? v : "auto"; } catch { return "auto"; } };
+function frwFitPlan(W, H, orient = "auto") {
   if (!(W > 0 && H > 0)) return null;
   const zl = Math.min(1, 1047 / W, (718 - FRW_PRINT_HEAD_PX) / H);
   const zp = Math.min(1, 718 / W, (1047 - FRW_PRINT_HEAD_PX) / H);
-  const landscape = zl >= zp;
-  return { landscape, zoom: Math.floor(Math.max(zl, zp) * 0.96 * 1000) / 1000 };
+  const landscape = orient === "landscape" ? true : orient === "portrait" ? false : zl >= zp;
+  return { landscape, zoom: Math.floor((landscape ? zl : zp) * 0.96 * 1000) / 1000 };
 }
 // 인쇄 때 화면 폭·높이 조건 규칙(@media (max-width…) 등)을 「지금 화면에서 켜져 있는지」대로 고정한다.
 //   종이는 화면보다 좁게 잡혀 좁은 화면용 배치(칸 세로 쌓기)가 켜지면 높이 예측이 틀린다. 되돌리는 함수를 돌려준다.
@@ -12009,7 +12012,7 @@ function frwMeasureForPrint(main, W, pick) {
   return bottom - top;
 }
 const frwPrintFitOn = () => { try { return localStorage.getItem("frw_print_fit") !== "0"; } catch { return true; } };
-function frwPrintScreen(label = "", picks = null, fit = frwPrintFitOn()) {
+function frwPrintScreen(label = "", picks = null, fit = frwPrintFitOn(), orient = frwPrintOrient()) {
   const head = document.createElement("div");
   head.id = "frw-print-head";
   head.innerHTML = `<b>NJ SAFETY${label ? ` · ${frwEsc(label)}` : ""}</b><span>${frwPrintStamp()} 인쇄</span>`;
@@ -12024,13 +12027,13 @@ function frwPrintScreen(label = "", picks = null, fit = frwPrintFitOn()) {
     path.forEach(e => mark(e, "data-frw-pp"));
     [root, ...path].forEach(e => { for (const c of e.children) if (!keep.has(c)) mark(c, "data-frw-ph"); });
   }
-  let landscape = true, pageCss = "", fitRestore = null;
+  let landscape = orient !== "portrait", pageCss = "", fitRestore = null;
   const main = document.querySelector(".main-content");
   if (fit && main) {
     // 폭: 고른 칸이면 그중 가장 넓은 칸, 화면 전체면 본문 칸에서 좌우 여백(8px씩)을 뺀 폭
     const W = ps.length ? Math.max(...ps.map(e => e.getBoundingClientRect().width)) : main.clientWidth - 16;
     const H = frwMeasureForPrint(main, W, ps.length > 0);
-    const plan = frwFitPlan(W, H);
+    const plan = frwFitPlan(W, H, orient);
     if (plan) {
       fitRestore = frwFreezeMedia();
       landscape = plan.landscape;
@@ -12116,7 +12119,9 @@ function PrintPicker({ label, tab, onClose }) {
   };
   const [fit, setFit] = React.useState(frwPrintFitOn);
   const toggleFit = () => setFit(v => { try { localStorage.setItem("frw_print_fit", v ? "0" : "1"); } catch {} return !v; });
-  const go = (all) => { const ps = all ? null : live; onClose(); frwPrintScreen(label, ps, fit); };
+  const [orient, setOrient] = React.useState(frwPrintOrient);
+  const pickOrient = (v) => { setOrient(v); try { localStorage.setItem("frw_print_orient", v); } catch {} };
+  const go = (all) => { const ps = all ? null : live; onClose(); frwPrintScreen(label, ps, fit, orient); };
   const box = (r, on, n) => (
     <div key={n ?? "h"} style={{ position: "fixed", left: r.left - 3, top: r.top - 3, width: r.width + 6, height: r.height + 6, pointerEvents: "none", zIndex: 2147482000, borderRadius: 12,
       border: on ? "3px solid #DB6B2E" : "2px dashed #DB6B2E", background: on ? "rgba(219,107,46,0.10)" : "rgba(219,107,46,0.05)", boxSizing: "border-box" }}>
@@ -12135,6 +12140,15 @@ function PrintPicker({ label, tab, onClose }) {
         <span style={{ flex: "1 1 220px", lineHeight: 1.45 }}>
           <b style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><Icon name="printer" size={15}/>{live.length ? `${live.length}곳 골랐어요` : "인쇄할 부분을 눌러 고르세요"}</b>
           <span style={{ display: "block", color: "rgba(255,255,255,0.66)", fontSize: 12 }}>{live.length ? "더 누르면 추가 · 다시 누르면 빼기 · 바깥 칸까지 넣으려면 「한 단계 넓게」" : "카드·표를 누르면 주황 테두리로 표시됩니다. 여러 곳 고를 수 있어요."}</span>
+        </span>
+        <span role="group" aria-label="용지 방향" data-frw-pick-orient style={{ display: "inline-flex", alignItems: "center", gap: 2, padding: 3, borderRadius: 10, border: "1px solid rgba(255,255,255,0.28)", whiteSpace: "nowrap" }}>
+          <span style={{ fontSize: 12, fontWeight: 700, opacity: 0.7, padding: "0 6px 0 4px" }}>용지</span>
+          {[["auto", "자동"], ["landscape", "가로"], ["portrait", "세로"]].map(([k, t]) => (
+            <button key={k} type="button" onClick={() => pickOrient(k)} aria-pressed={orient === k} data-orient={k}
+              title={k === "auto" ? "내용에 맞춰 가로·세로를 알아서" : `A4 ${t}로 인쇄`}
+              style={{ height: 30, padding: "0 10px", borderRadius: 8, border: "none", cursor: "pointer", fontFamily: "inherit", fontSize: 12.5, fontWeight: 700,
+                background: orient === k ? "#DB6B2E" : "transparent", color: "#fff" }}>{t}</button>
+          ))}
         </span>
         <label data-frw-pick-fit title="켜면 내용이 한 장에 다 들어가게 줄여서 인쇄합니다 (끄면 원래 크기로 여러 장)"
           style={{ display: "inline-flex", alignItems: "center", gap: 6, height: 38, padding: "0 10px", borderRadius: 10, cursor: "pointer", fontWeight: 700, background: fit ? "rgba(219,107,46,0.22)" : "transparent", border: "1px solid rgba(255,255,255,0.28)", whiteSpace: "nowrap" }}>
