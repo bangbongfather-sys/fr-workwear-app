@@ -19,7 +19,7 @@ import { salesImport, salesEnteredSave } from "./sales.js";
 import { salesItemsImport } from "./salesitems.js";
 
 const FB_HOST = "njsafety-2ee24-default-rtdb.asia-southeast1.firebasedatabase.app";
-const REQ = "/frw_websales_req", LOG = "/frw_websales_log", SHOTS = "/frw_websales_shots", SEEN = "/frw_websales_seen";
+const REQ = "/frw_websales_req", LOG = "/frw_websales_log", SHOTS = "/frw_websales_shots", SEEN = "/frw_websales_seen", DUMP = "/frw_websales_dump";
 const HIST = "/frw_websales_hist";
 const CHECK = "/frw_websales_check";   // 매일 아침 로그인 점검(authcheck — 인증 창·문자 칸까지만, 문자는 안 보냄) 마지막 결과   // 최근 실행 30번의 짧은 기록 (어디서 실패하는지 한눈에)
 const GH_REPO = "bangbongfather-sys/fr-workwear-app", GH_WORKFLOW = "ecount-sales.yml", GH_ISS = "https://token.actions.githubusercontent.com", GH_AUD = "nj-websales";
@@ -88,11 +88,11 @@ async function ghWake(env) {
 export async function websalesRequest(env, { mode = "probe", from = "", to = "", by = "app", only = "" } = {}) {
   if (!["probe", "import", "authcheck", "stock", "itemprobe", "items"].includes(mode)) return { ok: false, error: "mode 는 probe · import · stock(재고현황) · authcheck(로그인 단계 점검, 문자 안 보냄) 입니다" };
   if ((mode === "import" || mode === "items") && (!DAY.test(from) || !DAY.test(to) || from > to)) return { ok: false, error: "가져올 기간(from·to, YYYY-MM-DD)이 필요합니다" };
-  const cur = await fbGet(env, REQ).catch(() => null);
-  // 아직 안 가져간 정찰(itemprobe)은 사람이 건 요청에 자리를 내준다
-  if (!(cur && cur.mode === "itemprobe" && mode !== "itemprobe" && !cur.claim) && cur && cur.atMs && Date.now() - cur.atMs < REQ_TTL) {
-    // 아직 아무도 안 가져갔고, GitHub 를 못 깨웠거나 깨운 지 10분이 넘었으면 한 번 더 깨운다
-    const taken = cur.claim && Date.now() - Number(cur.claim.ts) < CLAIM_TTL;
+  const { etag, value: cur } = await fbGetTagged(env, REQ).catch(() => ({ etag: null, value: null }));
+  const taken = !!(cur && cur.claim && Date.now() - Number(cur.claim.ts) < CLAIM_TTL);
+  // 아직 안 가져간(또는 가져갔다가 끊긴) 정찰(itemprobe)은 사람이 건 요청에 자리를 내준다
+  const yields = !!(cur && cur.mode === "itemprobe" && mode !== "itemprobe" && !taken);
+  if (!yields && cur && cur.atMs && Date.now() - cur.atMs < REQ_TTL) {
     // 재고와 판매는 한 번 로그인(문자 인증 한 번)으로 같이 한다 —
     //  · 판매 반영이 걸려 있는데 재고를 누르면: 판매 반영 끝에 재고도 읽게 표시(로봇이 도는 중이어도 끝에서 확인한다)
     //  · 재고가 걸려 있는데(아직 안 가져감) 판매 반영을 누르면: 판매 반영으로 바꾸고 재고도 같이
@@ -105,12 +105,17 @@ export async function websalesRequest(env, { mode = "probe", from = "", to = "",
       await fbPut(env, REQ, next).catch(() => {});
       return { ok: true, already: true, joined: true, message: "걸려 있던 재고 요청에 판매 반영을 합쳤어요 — 한 번 인증으로 둘 다 가져와요", req: { mode: "import", from, to, at: cur.at, atMs: cur.atMs } };
     }
+    // 품목 읽기는 다른 일과 합칠 수 없다 — 받아들인 척하지 않고 못 걸었다고 알린다
+    const busyName = { items: "전표별 품목", import: "판매 내역", stock: "재고", itemprobe: "품목 정찰" };
+    if (cur.mode !== mode && (cur.mode === "items" || mode === "items" || cur.mode === "itemprobe")) return { ok: false, busy: true, error: `로봇이 ${busyName[cur.mode] || "다른 자료"} 가져오기를 ${taken ? "하는 중" : "기다리는 중"}이에요. 끝난 뒤(또는 그 요청을 취소하고) 다시 눌러 주세요` };
+    // 아직 아무도 안 가져갔고, GitHub 를 못 깨웠거나 깨운 지 10분이 넘었으면 한 번 더 깨운다
     if (!taken && cur.only !== "mac" && (!cur.gh || !cur.gh.ok || Date.now() - Number(cur.gh.ts) > 10 * 60e3)) { const gh = await ghWake(env); if (gh) await fbPut(env, REQ, { ...cur, gh }).catch(() => {}); }
     return { ok: true, already: true, message: "이미 걸린 요청이 있어요 — 맥이 처리 중이거나 곧 가져갑니다", req: { mode: cur.mode, from: cur.from, to: cur.to, at: cur.at, atMs: cur.atMs } };
   }
   const req = { mode, from: DAY.test(from) ? from : "", to: DAY.test(to) ? to : "", at: kstAt(), atMs: Date.now(), by: clip(by, 30) };
   if (only === "github" || only === "mac") req.only = only;   // 점검용 — 한쪽 로봇만 가져가게
-  await fbPut(env, REQ, req);
+  if (yields) { if (!(await fbPutIfMatch(env, REQ, req, etag).catch(() => false))) return { ok: false, busy: true, error: "로봇이 방금 다른 일을 시작했어요. 2~3분 뒤 다시 눌러 주세요" }; }   // 그 사이 정찰을 가져갔으면 덮어쓰지 않는다
+  else await fbPut(env, REQ, req);
   const seen = Number(await fbGet(env, SEEN).catch(() => 0)) || 0;
   const alive = seen && Date.now() - seen < 5 * 60e3;
   // 맥이 방금까지 묻고 있었으면 맥에 먼저 맡긴다(인증 문자 없이 됨). 아니면 GitHub 로봇을 바로 깨운다.
@@ -160,11 +165,16 @@ export async function websalesPush(env, b = {}, dev = "", hooks = {}) {
     result = await salesImport(env, { fileName: clip(b.fileName || `맥 로봇 판매조회 ${at}`, 100), from: b.from, to: b.to, rows: b.rows }).catch((e) => ({ ok: false, error: e.message }));
     if (result && result.ok) { const e = await salesEnteredSave(env, { entered: b.entered, rows: b.rows }).catch((er) => ({ ok: false, error: er.message })); result.entered = { ...e, src: b.entered && b.entered.ok ? "작성일" : "수정일", why: clip(b.entered && b.entered.why, 200) }; }
   }
+  // 원본 자료 — 품목을 다 못 읽었을 때만 온다(왜 못 읽었는지 맞춰 보려고). "_websales:dump:N" 으로 본다
+  if (Array.isArray(b.dump) && b.dump.length) await fbPut(env, DUMP, b.dump.slice(0, 14).map((x) => ({ url: clip(x.url, 600), method: clip(x.method, 8), phase: Number(x.phase) || 0, ct: clip(x.ct, 80), headers: clip(x.headers, 1500), reqBody: clip(x.reqBody, 20000), body: clip(x.body, 600000) }))).catch(() => {});
+  else if (b.mode === "items" && b.ok) await fbPut(env, DUMP, null).catch(() => {});
   // 전표별 품목 줄 — 「품목 가져오기」(mode items)이거나 판매 반영에 딸려 온 것. 전표 합계와 견준 뒤 따로 저장한다(판매 합계는 건드리지 않는다)
   let items = null;
   if (b.items && Array.isArray(b.items.rows)) items = await salesItemsImport(env, b.items).catch((e) => ({ ok: false, error: clip(e && e.message, 200) }));
   else if (b.itemsErr || b.mode === "items") items = { ok: false, error: clip(b.itemsErr || b.error || "로봇이 품목을 읽지 않았어요", 300) };
-  const cur = await fbGet(env, REQ).catch(() => null);   // 어느 요청의 결과인지 남긴다 (앱이 「내가 건 요청이 끝났나」를 안다)
+  let cur = await fbGet(env, REQ).catch(() => null);
+  if (cur && b.mode === "itemprobe" && cur.mode !== "itemprobe") cur = null;   // 정찰 결과를 사람이 건 요청의 결과로 적지 않는다
+  // cur = 어느 요청의 결과인지 남긴다 (앱이 「내가 건 요청이 끝났나」를 안다)
   // 재고 — mode stock 이거나 판매 반영에 「재고도 같이」가 붙은 경우. 반영(검사 포함)은 hooks.onStock 이 한다.
   let stock = null;
   const wantStock = b.mode === "stock" || !!(cur && cur.alsoStock && b.mode === "import");
@@ -185,7 +195,7 @@ export async function websalesPush(env, b = {}, dev = "", hooks = {}) {
       ...(stock ? { stock: stock.ok ? `반영 ${stock.items}개 · 바뀐 ${stock.changed ?? "?"}개` : `실패 — ${clip(stock.error, 120)}` } : {}) }).slice(-30);
     await fbPut(env, HIST, list);
   } catch {}
-  const shots = (Array.isArray(b.shots) ? b.shots : []).slice(0, 10).filter((x) => x && typeof x.data === "string" && x.data.length < 900000).map((x) => ({ name: clip(x.name, 60), data: x.data }));
+  const shots = (Array.isArray(b.shots) ? b.shots : []).slice(0, 14).filter((x) => x && typeof x.data === "string" && x.data.length < 900000).map((x) => ({ name: clip(x.name, 60), data: x.data }));
   await fbPut(env, SHOTS, shots.length ? shots : null).catch(() => {});
   // 이 결과의 요청만 치운다 — 이 로봇(dev)이 가져간 그 요청일 때만. 결과를 보내는 사이 앱이 새 요청을 걸었거나 다른 로봇이 가져갔으면 그대로 둔다
   if (cur && cur.atMs) await clearReqIf(env, (r) => Number(r.atMs) === Number(cur.atMs) && !!r.claim && String(r.claim.dev || "") === clip(dev, 20)).catch(() => {});
@@ -193,6 +203,7 @@ export async function websalesPush(env, b = {}, dev = "", hooks = {}) {
 }
 
 // 상태 읽기 (앱·커넥터) — 사진은 빼고
+export async function websalesDump(env, i) { const a = await fbGet(env, DUMP); return i === "" ? (a || []).map((x, k) => ({ i: k, url: x.url, method: x.method, phase: x.phase, 요청: x.reqBody.length, 응답: x.body.length })) : (a && a[Number(i)]) || null; }
 export async function websalesStatus(env) {
   const [req, log, seen, shots] = await Promise.all([fbGet(env, REQ).catch(() => null), fbGet(env, LOG).catch(() => null), fbGet(env, SEEN).catch(() => null), fbGet(env, SHOTS).catch(() => null)]);
   const s = Number(seen) || 0;

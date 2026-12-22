@@ -13,6 +13,7 @@ const n = (v) => { const x = Number(String(v ?? "").replace(/[,\s원]/g, "")); r
 const str = (v, max = 80) => String(v ?? "").trim().slice(0, max);
 const addDay = (d, k) => { const t = new Date(d + "T00:00:00Z"); t.setUTCDate(t.getUTCDate() + k); return t.toISOString().slice(0, 10); };
 const kstNow = () => new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 16).replace("T", " ");
+const noOf = (v) => str(v, 10).replace(/^0+(?=\d)/, "");
 const listOf = (v) => (Array.isArray(v) ? v : Object.values(v || {})).filter(Boolean);
 async function get(env, path, q) { const r = await fetch(url(path, env.FIREBASE_DB_SECRET, q)); if (!r.ok) throw new Error(`Firebase ${r.status}`); return r.json(); }
 
@@ -20,7 +21,7 @@ async function get(env, path, q) { const r = await fetch(url(path, env.FIREBASE_
 export function groupItemRows(rows, from, to) {
   const m = new Map();
   for (const r of rows || []) {
-    const d = String(r && r.d || ""), no = str(r && r.no, 10).replace(/^0+(?=\d)/, "");
+    const d = String(r && r.d || ""), no = noOf(r && r.no);
     if (!DAY.test(d) || d < from || d > to || !/^\d+$/.test(no)) continue;
     const l = { code: str(r.code, 40), name: str(r.name, 120), spec: str(r.spec, 40), qty: n(r.qty), price: n(r.price), supply: n(r.supply), vat: n(r.vat), total: n(r.total) };
     if (!l.name && !l.code) continue;
@@ -33,38 +34,46 @@ export function groupItemRows(rows, from, to) {
   return m;
 }
 
-// 전표 합계(/frw_sales)와 품목 줄 합계를 견준다 — 1원까지. 품목이 없는 전표·합계가 다른 전표를 센다.
-export function checkItems(slipsByDay, items) {
-  const bad = []; let ok = 0, slips = 0;
-  for (const [d, list] of Object.entries(slipsByDay || {})) for (const r of listOf(list)) {
-    if (!r.slip || !r.no) continue;
-    slips++;
-    const s = items.get(`${d}|${String(r.no).replace(/^0+(?=\d)/, "")}`), diff = s ? Math.round(s.t - (r.total || 0)) : null;
-    if (s && diff === 0) ok++; else bad.push({ d, no: String(r.no), c: r.c || "", total: r.total || 0, items: s ? Math.round(s.t) : null });
+// 전표 합계와 품목 줄 합계를 견준다 — 1원까지. slips: [ { d, no, c, total } ]
+export function checkItems(slips, items) {
+  const bad = []; let ok = 0;
+  for (const r of slips || []) {
+    const s = items.get(`${r.d}|${noOf(r.no)}`);
+    if (s && Math.round(s.t - (n(r.total))) === 0) ok++; else bad.push({ d: r.d, no: noOf(r.no), c: str(r.c), total: n(r.total), items: s ? Math.round(s.t) : null });
   }
-  return { slips, ok, bad };
+  return { slips: (slips || []).length, ok, bad };
 }
 
-export async function salesItemsImport(env, { from, to, rows } = {}) {
+// slips = 로봇이 같은 때 이카운트에서 읽은 그 기간 전표 목록(전부). 합계가 1원까지 맞는 전표만 저장한다.
+//  · 안 맞은 전표 — 전에 저장해 둔 품목이 지금 전표 금액과 같으면 그대로 두고, 아니면 「품목 없음」으로 둔다
+//  · 이카운트에서 지워진 전표의 품목은 지운다
+export async function salesItemsImport(env, { from, to, rows, slips } = {}) {
   if (!DAY.test(from || "") || !DAY.test(to || "") || from > to) return { ok: false, error: "품목 기간이 잘못됐습니다" };
-  if (!Array.isArray(rows) || !rows.length) return { ok: false, error: "품목 줄이 없습니다" };
+  if ((Date.parse(to) - Date.parse(from)) / 864e5 > 400) return { ok: false, error: "품목은 한 번에 1년까지만 받을 수 있습니다 — 기간을 나눠 주세요" };
+  if (!Array.isArray(rows) || !Array.isArray(slips)) return { ok: false, error: "품목 줄이나 전표 목록이 없습니다" };
   if (rows.length > 60000) return { ok: false, error: "품목 줄이 너무 많습니다 (6만 줄까지) — 기간을 나눠 주세요" };
-  const m = groupItemRows(rows, from, to);
-  if (!m.size) return { ok: false, error: "품목 줄에서 전표 날짜·번호를 읽지 못했습니다" };
-  const chk = checkItems(await get(env, SALES, range(from, to)), m);
-  // 전표의 절반도 안 맞으면 자료 모양을 잘못 읽은 것이다 — 있던 품목을 덮지 않는다
-  if (chk.slips >= 5 && chk.ok < chk.slips / 2) return { ok: false, error: `전표 ${chk.slips}건 중 ${chk.ok}건만 합계가 맞아 저장하지 않았습니다`, slips: chk.slips, matched: chk.ok, bad: chk.bad.slice(0, 5) };
-  const by = {};
-  for (const s of m.values()) { const o = (by[s.d] = by[s.d] || {}); o[`n${s.no}`] = { no: s.no, c: s.c, t: Math.round(s.t), l: s.l }; }
+  const list = slips.filter((s) => s && DAY.test(s.d || "") && s.d >= from && s.d <= to && /^\d+$/.test(noOf(s.no)));
+  const m = groupItemRows(rows, from, to), chk = checkItems(list, m);
+  // 전표 목록이 비면 지울 것과 「못 읽은 것」을 가릴 수 없다 — 저장해 둔 품목을 지우지 않게 거절한다
+  if (!list.length) return { ok: false, error: "그 기간의 전표 목록이 비어 있어 품목을 그대로 두었습니다", slips: 0, bad: 0 };
+  if (!chk.ok) return { ok: false, error: `전표 ${chk.slips}건 중 합계가 맞는 것이 없어 저장하지 않았습니다`, slips: 0, bad: chk.bad.length };
+  const old = (await get(env, ITEMS, range(from, to))) || {}, by = {}; let count = 0, lines = 0, total = 0, kept = 0;
+  const badKeys = new Set(chk.bad.map((b) => `${b.d}|${b.no}`));
+  for (const s of list) {
+    const no = noOf(s.no), key = `${s.d}|${no}`; let v = null;
+    if (!badKeys.has(key)) { const g = m.get(key); v = { no, c: str(s.c) || g.c, t: Math.round(g.t), l: g.l }; }
+    else { const o = old[s.d] && old[s.d][`n${no}`]; if (o && Math.round(o.t) === Math.round(n(s.total))) { v = o; kept++; } }
+    if (!v) continue;
+    (by[s.d] = by[s.d] || {})[`n${no}`] = v; count++; lines += listOf(v.l).length; total += v.t;
+  }
   let patch = {}, k = 0;
   const flush = async () => { if (!Object.keys(patch).length) return; const r = await fetch(url(ITEMS, env.FIREBASE_DB_SECRET, "print=silent"), { method: "PATCH", body: JSON.stringify(patch) }); if (!r.ok) throw new Error(`품목 저장 실패 (Firebase ${r.status})`); patch = {}; };
-  for (let d = from; d <= to; d = addDay(d, 1)) { patch[d] = by[d] || null; if (++k % 92 === 0) await flush(); }   // 석 달씩 나눠 쓴다
+  for (let d = from; d <= to; d = addDay(d, 1)) { if (!by[d] && !old[d]) continue; patch[d] = by[d] || null; if (++k % 62 === 0) await flush(); }
   await flush();
-  const lines = [...m.values()].reduce((t, s) => t + s.l.length, 0), total = Math.round([...m.values()].reduce((t, s) => t + s.t, 0));
-  const entry = { at: kstNow(), from, to, slips: m.size, lines, total, bad: chk.bad.length };
+  const entry = { at: kstNow(), from, to, slips: count, lines, total, bad: chk.bad.length - kept };
   const meta = await get(env, IMETA).catch(() => null);
   await fetch(url(IMETA, env.FIREBASE_DB_SECRET), { method: "PUT", body: JSON.stringify({ imports: listOf(meta && meta.imports).concat(entry).slice(-60) }) });
-  return { ok: true, ...entry, matched: chk.ok, badList: chk.bad.slice(0, 20) };
+  return { ok: true, ...entry, of: list.length, badList: chk.bad.slice(0, 20) };
 }
 
 // 전표 상세 — 하루치(그날 전표들의 품목 줄)
@@ -87,10 +96,9 @@ export async function salesProductsMonthly(env, from, to) {
   const [items, slips, meta] = await Promise.all([get(env, ITEMS, range(from, to)), get(env, SALES, range(from, to)), get(env, IMETA).catch(() => null)]);
   const P = new Map(), months = {};
   const mo = (d) => { const k = d.slice(0, 7); return (months[k] = months[k] || { s: 0, i: 0, n: 0, k: 0 }); };
-  for (const [d, list] of Object.entries(slips || {})) for (const r of listOf(list)) { const x = mo(d); x.s += r.total || r.supply || 0; if (r.slip) x.n++; }
   const add = (o, k, q, a) => { const c = (o[k] = o[k] || [0, 0]); c[0] += q; c[1] += a; };
-  for (const [d, day] of Object.entries(items || {})) for (const s of listOf(day)) {
-    const x = mo(d), ym = d.slice(0, 7), y = d.slice(0, 4); x.k++; x.i += s.t || 0;
+  const put = (d, s) => {
+    const x = mo(d), ym = d.slice(0, 7), y = d.slice(0, 4); x.i += s.t || 0;
     for (const l of listOf(s.l)) {
       const [base, size] = splitItem(l.name, l.spec); const key = base || l.code || "(이름 없음)";
       const p = P.get(key) || { name: key, code: l.code || "", m: {}, z: {}, c: {} };
@@ -99,6 +107,18 @@ export async function salesProductsMonthly(env, from, to) {
       add((p.c[s.c || "(거래처 없음)"] = p.c[s.c || "(거래처 없음)"] || {}), y, l.qty || 0, l.total || 0);
       P.set(key, p);
     }
+  };
+  // 판매 자료(전표 합계)와 1원까지 맞는 품목만 더한다 — 품목을 받은 뒤 전표가 고쳐졌거나 지워졌으면 빼고 「덜 들어온 달」로 센다
+  const sold = new Set(Object.keys(slips || {}).map((d) => d.slice(0, 7)));   // 판매 자료가 있는 달
+  for (const d of new Set([...Object.keys(slips || {}), ...Object.keys(items || {})])) {
+    const rows = listOf(slips && slips[d]), its = listOf(items && items[d]), bySlip = new Map(), lines = []; let sum = 0;
+    for (const r of rows) { const x = mo(d), t = r.total || r.supply || 0; x.s += t; if (r.slip) { x.n++; bySlip.set(noOf(r.no), Math.round(t)); } else { lines.push([r, t]); sum += t; } }
+    if (bySlip.size || !rows.length) {
+      if (!rows.length && sold.has(d.slice(0, 7))) continue;   // 그 달 판매 자료는 있는데 그날 전표가 없음 = 지워진 전표
+      for (const s of its) if (!rows.length || bySlip.get(noOf(s.no)) === Math.round(s.t || 0)) { mo(d).k++; put(d, s); }
+    } else if (its.length && Math.round(its.reduce((a, s) => a + (s.t || 0), 0) - sum) === 0) for (const s of its) put(d, s);
+    // 예전에 품목이 한 줄씩 든 엑셀로 올린 날 — 로봇 품목이 그날 합계와 똑같지 않으면 엑셀 줄을 쓴다(둘 다 쓰면 두 번 더해진다)
+    else for (const [r, t] of lines) put(d, { c: r.c, t, l: [{ code: r.code, name: r.name, spec: r.spec, qty: r.qty, total: t }] });
   }
   const imports = listOf(meta && meta.imports);
   return { ok: true, from, to, products: [...P.values()], months, last: imports.length ? imports[imports.length - 1] : null };
