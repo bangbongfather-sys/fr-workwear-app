@@ -23,7 +23,7 @@ import { fileURLToPath } from "node:url";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 
-const VERSION = "2026-12-22-items5";
+const VERSION = "2026-12-22-items6";
 // 기다리는 시간(시험 때만 줄인다): 인증번호 기다림 횟수(1.5초마다), 첫 화면 「판매조회」 기다림(ms)
 const AUTH_POLLS = Number(process.env.NJ_AUTH_POLLS) || 176, HOME_WAIT = Number(process.env.NJ_HOME_WAIT) || 40000;
 const GH = !!process.env.GITHUB_ACTIONS;   // GitHub Actions 에서 도는 중
@@ -695,8 +695,13 @@ try {
         if (b) {
           phase = 21; const n0 = cap.length; await tap(b);
           let hit = null, dom = [];
-          await until(async () => { hit = cap.slice(n0).map((x) => ({ x, L: itemLists(x.body).sort((p, q) => q.length - p.length)[0] })).filter((y) => y.L && y.L.some((r) => r.d && r.no)).sort((p, q) => q.L.length - p.L.length)[0]; if (hit) return true; dom = await domItems(); return dom.length > 0; }, T(45000), 1000);
-          await sleep(1500); if (!hit) dom = await domItems();
+          const findHit = () => cap.slice(n0).map((x) => ({ x, L: itemLists(x.body).sort((p, q) => q.length - p.length)[0] })).filter((y) => y.L && y.L.some((r) => r.d && r.no)).sort((p, q) => q.L.length - p.L.length)[0] || null;
+          await until(async () => { hit = findHit(); if (hit) return true; dom = await domItems(); return dom.length > 0; }, T(45000), 1000);
+          // 화면 표가 먼저 보여도 응답을 더 기다린다 — 큰 응답은 표가 그려진 뒤에야 붙잡히기도 하고, 응답이 있어야 지난 달도 받을 수 있다
+          if (!hit) hit = await until(findHit, T(15000), 300);
+          await sleep(500); dom = hit ? [] : await domItems();
+          // 화면 표의 수량은 반올림된 값이다(1.5 → 2) — 수량 × 단가가 공급가액과 다른 줄이 있는 전표는 쓰지 않는다
+          const off = new Set(dom.filter((r) => r.qty && r.price && Math.abs(r.qty * r.price - r.supply) >= 1).map((r) => `${r.d}|${r.no}`)); dom = dom.filter((r) => !off.has(`${r.d}|${r.no}`));
           await snap("I2 판매현황 조회 뒤", hit ? `응답에서 ${hit.L.length}줄` : `화면 표에서 ${dom.length}줄`);
           capNote("I2 판매현황", n0);
           if (dom.length) take(dom, "판매현황 화면 표");
