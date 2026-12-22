@@ -3170,7 +3170,7 @@ const MERGE_SECTIONS = ["bankDeposits", "clientAR", "planner"];
 // 이 셋 중 일부만 서버에 올라가면 장부와 입금내역이 어긋난다(2026-10-31: 장부만 저장되고 입금내역 처리는 버려짐).
 // 그래서 이 셋은 「함께 올리거나 함께 보류」한다.
 const MONEY_SECTIONS = ["ledgers", "bankDeposits", "clientAR"];
-function mergeById3(base, mine, theirs, keyOf = (x) => x && x.id) {
+function mergeById3(base, mine, theirs, keyOf = (x) => x && x.id, both = null) {
   const bm = new Map(), mm = new Map();
   (base || []).forEach(x => { const k = keyOf(x); if (k != null) bm.set(String(k), x); });
   (mine || []).forEach(x => { const k = keyOf(x); if (k != null) mm.set(String(k), x); });
@@ -3178,16 +3178,25 @@ function mergeById3(base, mine, theirs, keyOf = (x) => x && x.id) {
   (theirs || []).forEach(x => { const k = keyOf(x); if (k != null) out.set(String(k), x); });
   for (const [k, x] of mm) {
     if (!bm.has(k)) out.set(k, x);                                              // 이 기기에서 새로 생김
-    else if (JSON.stringify(x) !== JSON.stringify(bm.get(k))) out.set(k, x);    // 이 기기에서 고침 → 이 기기 것
+    else if (JSON.stringify(x) !== JSON.stringify(bm.get(k))) out.set(k, both && out.has(k) ? both(bm.get(k), x, out.get(k)) : x);    // 이 기기에서 고침 → 이 기기 것
   }
   for (const k of bm.keys()) if (!mm.has(k)) out.delete(k);                    // 이 기기에서 지움
   return [...out.values()];
+}
+// 입금 한 줄을 양쪽이 다 고쳤을 때 — 처리 상태(처리완료·거래처·연결 …)는 한 덩어리로 본다. 이 기기가 그 덩어리를 안 바꿨으면 서버 것을 쓴다.
+// (예전엔 줄 전체를 이 기기 것으로 써서, 처리완료 줄의 사업자만 옮겨도 다른 기기의 「되돌리기」가 입금 쪽에서만 덮여 장부와 어긋났다)
+const DEP_STATE_KEYS = ["status", "client", "link", "doneAt", "campusToken"];
+function mergeDepRow3(b, m, t) {
+  const out = { ...t }, put = (k, v) => { if (v === undefined) delete out[k]; else out[k] = v; };
+  for (const k of new Set([...Object.keys(b), ...Object.keys(m)])) if (!DEP_STATE_KEYS.includes(k) && !syncEq(m[k], b[k])) put(k, m[k]);
+  if (DEP_STATE_KEYS.some(k => !syncEq(m[k], b[k]))) DEP_STATE_KEYS.forEach(k => put(k, m[k]));
+  return out;
 }
 function mergeBankDeposits3(base, mine, theirs) {
   const B = base || {}, M = mine || {}, T = theirs || {};
   const gone = [...new Set([...(T.gone || []), ...(M.gone || [])])];
   const goneSet = new Set(gone);
-  let items = mergeById3(B.items, M.items, T.items).filter(x => !(x && x.ext && goneSet.has(x.ext)));
+  let items = mergeById3(B.items, M.items, T.items, undefined, mergeDepRow3).filter(x => !(x && x.ext && goneSet.has(x.ext)));
   // 두 기기가 같은 은행 문자를 각자 합치면 번호만 다른 같은 입금이 생긴다 → ext 가 같으면 하나만(처리완료 > 서버 것)
   const theirIds = new Set((T.items || []).map(x => String(x && x.id)));
   const best = new Map();
@@ -13287,6 +13296,22 @@ function reopenLedgerRow({ ym, row }, bankDeposits, { setLedgers, setClientAR, s
     setBankDeposits(prev => ({ ...(prev || {}), items: (((prev || {}).items) || []).map(x => ids.has(x.id) ? { ...x, status: "pending", client: "", link: null } : x), nameMap: ((prev || {}).nameMap) || {} })); }
   return { blocked: false, direct: t.direct.length, settle: !!row.settle };
 }
+// 입금은 이미 이 청구로 처리완료인데 장부만 「미입금」인 줄 — 다른 입금을 또 붙이지 않고 장부만 맞춘다.
+// 붙은 입금 합계가 청구액과 1원까지 같을 때만 바꾸고, 다르면 바꾸지 않고 알린다. 붙은 입금이 없으면 false (평소 처리로)
+function fixStrayBill(ym, c, bankDeposits, setLedgers) {
+  const linked = c && c.status === "미입금" ? ledgerRowLinks(bankDeposits, ym, c.id) : [];
+  if (!linked.length) return false;
+  const W = (n) => Math.round(n || 0).toLocaleString(), total = ledgerRowTotal(c), sum = linked.reduce((a, x) => a + Math.round(Number(x.amount) || 0), 0);
+  const head = `[${ym}] "${(c.name || "").trim()}" 청구 ${W(total)}원\n\n입금내역에는 이 청구로 받은 입금이 이미 있습니다.\n${linked.map(x => `· ${x.date} ${x.name} ${W(x.amount)}원`).join("\n")}`;
+  if (c.settle || sum !== total || linked.some(x => depLinkMonths(x.link).length > 1 || x.link.entryId != null)) {
+    window.alert(`${head}\n\n${sum !== total ? `입금 합계(${W(sum)}원)가 청구액과 달라` : "여러 달 묶음이나 부분 입금으로 처리한 것이라"} 장부만 바꿀 수 없습니다.\n입금내역에서 그 입금을 「되돌리기」 한 뒤 다시 처리해 주세요.`);
+    return true;
+  }
+  if (!window.confirm(`${head}\n\n금액이 1원까지 맞습니다. 장부도 「입금완료」로 맞출까요?`)) return true;
+  setLedgers(prev => { const m = (prev || {})[ym]; if (!m) return prev; return { ...prev, [ym]: { ...m, clients: (m.clients || []).map(x => String(x.id) === String(c.id) && x.status === "미입금" ? { ...x, status: "입금완료" } : x) } }; });
+  showToast(`${ym} "${(c.name || "").trim()}" 장부를 입금완료로 맞췄습니다`, "success");
+  return true;
+}
 // 장부 입금현황 단추(월별 장부 · 거래처별 미수금 공용). request(ym, 청구줄) 을 부르면 방향에 맞게 처리하고, modal 을 화면에 그려 두면 된다.
 function useLedgerPayToggle({ ledgers, setLedgers, clientAR, setClientAR, bankDeposits, setBankDeposits }) {
   const [pm, setPm] = useState(null);   // { ym, id } — 입금 맞추기 창을 띄운 청구
@@ -13318,6 +13343,7 @@ function useLedgerPayToggle({ ledgers, setLedgers, clientAR, setClientAR, bankDe
       return;
     }
     if (c.status !== "미입금") return;
+    if (fixStrayBill(ym, c, bankDeposits, setLedgers)) return;
     // 입금완료로 — 맞춰 볼 입금이 있으면 창을 띄운다
     const cands = bankDeposits && setBankDeposits && setClientAR ? ledgerPayCandidates(name, total, bankDeposits, clientAR) : [];
     if (total > 0 && cands.some(x => x.kind === "ar" || x.matched || x.exact)) { setPm({ ym, id: c.id }); return; }
@@ -13453,6 +13479,10 @@ function LedgerPayMatchModal({ ym, row, linkOnly = false, ledgers, bankDeposits,
 function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedgers, clientAR = {}, setClientAR, clients = [], darkMode, focusClient = null, clearFocus, onBackToLedger, onOpenAR }) {
   const allItems = (bankDeposits && bankDeposits.items) || [];
   const nameMap = (bankDeposits && bankDeposits.nameMap) || {};
+  // 처리완료 입금이 붙은 청구가 장부에서 정말 입금완료인지 — 아니면 그 줄에 바로 드러낸다
+  const billRows = React.useMemo(() => { const m = new Map(); Object.keys(ledgers || {}).forEach(ym => ((((ledgers || {})[ym]) || {}).clients || []).forEach(c => m.set(`${ym}|${c.id}`, c))); return m; }, [ledgers]);
+  const strayOf = (dep) => { if (!dep || dep.status !== "done") return null; for (const m of depLinkMonths(dep.link)) { const row = billRows.get(`${m.ym}|${m.clientId}`); if (!row || row.status !== "입금완료") return { ym: m.ym, row: row || null }; } return null; };
+  const strayText = (st) => st.row ? `${st.ym} 장부는 ${st.row.status || "미입금"}` : `${st.ym} 장부에 이 청구가 없음`;
   // 사업자 하위탭 — 아래 계산은 전부 "지금 보고 있는 사업자의 입금"만 다룬다
   const [biz, setBiz] = useState(() => load("frw_bank_dep_biz", DEP_BIZ_DEFAULT));
   useEffect(() => { save("frw_bank_dep_biz", biz); }, [biz]);
@@ -14084,7 +14114,7 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
           <td style="${td}text-align:right;white-space:nowrap;font-weight:700;">${won(x.amount)}</td>
           <td style="${td}white-space:nowrap;color:${doneX ? "#0B7A66" : "#AB4F1F"};font-weight:600;">${st}</td>
           <td style="${td}">${frwEsc(who)}</td>
-          <td style="${td}color:#444;">${doneX ? frwEsc(depLinkLabel(x.link, true)) : ""}</td>
+          <td style="${td}color:#444;">${doneX ? frwEsc(strayOf(x) ? strayText(strayOf(x)) : depLinkLabel(x.link, true)) : ""}</td>
           <td style="${td}color:#444;">${frwEsc(x.memo || "")}</td>
         </tr>`;
       }).join("") + (g.list.length > 1 ? `<tr><td colspan="3" style="padding:4px 6px 8px;border-bottom:1.5px solid #C9CDD2;color:#555;font-size:10px;">${frwEsc(g.d)} 소계 ${g.list.length}건</td><td style="padding:4px 6px 8px;border-bottom:1.5px solid #C9CDD2;text-align:right;font-weight:700;font-size:10px;white-space:nowrap;">${won(sum)}</td><td colspan="4" style="border-bottom:1.5px solid #C9CDD2;"></td></tr>` : "");
@@ -15110,9 +15140,10 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
                                       방금 처리
                                     </span>
                                   )}
-                                  <span style={{ fontSize: 11, color: "var(--positive-text)", fontWeight: 500 }}>
+                                  {strayOf(dep) ? <span data-stray-dep style={{ fontSize: 12, color: "var(--negative-text)", fontWeight: 700 }}>→ {dep.client} · {strayText(strayOf(dep))}</span>
+                                  : <span style={{ fontSize: 11, color: "var(--positive-text)", fontWeight: 500 }}>
                                     → {dep.client} · {depLinkLabel(dep.link, true)}
-                                  </span>
+                                  </span>}
                                 </div>
                               )}
                             </td>
@@ -15123,14 +15154,15 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
                                 {depNarrow ? (
                                   <td className="allow-wrap" style={{ padding: "10px 12px", color: "var(--text3)", fontSize: 12 }}>
                                     <div style={{ fontWeight: 500, color: "var(--text2)" }}>{dep.client}</div>
-                                    <div style={{ fontSize: 11, marginTop: 2 }}>{depLinkLabel(dep.link)}</div>
+                                    <div style={{ fontSize: 11, marginTop: 2, color: strayOf(dep) ? "var(--negative-text)" : undefined }}>{strayOf(dep) ? strayText(strayOf(dep)) : depLinkLabel(dep.link)}</div>
                                   </td>
                                 ) : <>
                                 <td style={{ padding: "10px 12px", color: "var(--text3)", fontSize: 12 }}>{dep.client}</td>
                                 <td style={{ padding: "10px 12px", color: "var(--text3)", fontSize: 12 }}>
-                                  {depLinkLabel(dep.link)}
+                                  {strayOf(dep) ? <span style={{ color: "var(--negative-text)", fontWeight: 600 }}>{strayText(strayOf(dep))}</span> : depLinkLabel(dep.link)}
                                 </td></>}
                                 <td style={{ padding: "8px 12px", textAlign: "center", whiteSpace: "nowrap" }}>
+                                  {(() => { const st = strayOf(dep); return st && st.row && st.row.status === "미입금" ? <button type="button" data-stray-fix onClick={() => fixStrayBill(st.ym, st.row, bankDeposits, setLedgers)} className="lg-btn lg-sm" style={{ marginRight: 6, fontWeight: 700, color: "var(--negative-text)" }}>장부 맞추기</button> : null; })()}
                                   <button onClick={() => undoDeposit(dep)} title="처리 되돌리기"
                                     className="lg-btn lg-sm" style={{ fontWeight: fresh ? 700 : 500 }}>되돌리기</button>
                                 </td>
@@ -16102,8 +16134,11 @@ function LedgerTab({ ledgers, setLedgers, clientAR = {}, setClientAR, yearlyReve
   };
   const lgDay = (d) => /^\d{4}-\d{2}-\d{2}/.test(d) ? `${d.slice(5, 7)}.${d.slice(8, 10)}` : d;
   // 거래처 이름 아래 작은 글 — 미수금·먼저 받은 돈·판매 현황과의 차이
+  const lgStrayDate = (c) => (c && c.status === "미입금" && lgPaidDates[String(c.id)]) || "";   // 입금내역은 이 청구로 처리완료인데 장부만 미입금
   const lgSubNotes = (c, clientBal) => {
     const out = [];
+    const sd0 = lgStrayDate(c);
+    if (sd0) out.push(<span key="stray" data-stray-bill title="입금내역은 이 청구로 처리완료인데 장부만 미입금입니다 — 「미입금」을 누르면 맞출 수 있어요" style={{ color: "var(--negative-text)", fontWeight: 700 }}>{lgDay(sd0)} 입금 있음 · 눌러서 맞추기</span>);
     if (clientBal > 0 && !(c.status === "미입금" && Math.round(clientBal) === ledgerRowTotal(c))) out.push(<span key="bal">미수금 {lgWon(clientBal)}원</span>);
     if (clientBal < 0) out.push(<span key="pre">{lgWon(Math.abs(clientBal))}원 먼저 받음</span>);
     if (salesHas && c.status !== "법인 거래") {
@@ -16127,6 +16162,10 @@ function LedgerTab({ ledgers, setLedgers, clientAR = {}, setClientAR, yearlyReve
     const expBalance = arBalance(c.name);
     return (
       <div className="lg-detail">
+        {lgStrayDate(c) && <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap",padding:"10px 12px",marginBottom:12,borderRadius:10,background:"var(--negative-bg, rgba(255,59,48,0.10))"}}>
+          <span style={{flex:"1 1 200px",fontSize:13,fontWeight:600,color:"var(--negative-text)",lineHeight:1.5}}>입금내역에는 {lgDay(lgStrayDate(c))} 입금완료로 돼 있는데 장부만 미입금입니다</span>
+          <button type="button" className="lg-btn lg-sm" onClick={() => payToggle.request(selectedYM, c)}>장부 맞추기</button>
+        </div>}
         {/* 1. 자동 미수금 (장부 미입금 상태에서 자동 집계) */}
         <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
           <div style={{minWidth:0,flex:"1 1 220px"}}>
@@ -16778,7 +16817,7 @@ function LedgerTab({ ledgers, setLedgers, clientAR = {}, setClientAR, yearlyReve
                   <div className="lg-item-main">
                     <button type="button" className="lg-item-left" onClick={()=>setExpandedClientId(isExpanded?null:c.id)} aria-expanded={isExpanded} title={isExpanded?"눌러서 접기":"눌러서 월별 매출·미수금 내역 펼치기"}>
                       <div style={{fontSize:14,fontWeight:500,wordBreak:"keep-all",overflowWrap:"anywhere"}}>{c.name}{isSelected && <span style={{fontSize:12,fontWeight:600,color:"var(--accent-strong)",marginLeft:6}}>선택됨</span>}</div>
-                      <div className="lg-sub lg-num"><span>{isCorp ? "법인 거래" : isRet ? "반품이 더 많음 · 받을 돈 아님" : isPaid ? (paidOn ? `${lgDay(paidOn)} 입금` : "입금 확인됨") : "아직 입금 없음"}</span>{notes}</div>
+                      <div className="lg-sub lg-num"><span>{isCorp ? "법인 거래" : isRet ? "반품이 더 많음 · 받을 돈 아님" : isPaid ? (paidOn ? `${lgDay(paidOn)} 입금` : "입금 확인됨") : lgStrayDate(c) ? "장부만 미입금" : "아직 입금 없음"}</span>{notes}</div>
                     </button>
                     <button type="button" className="lg-item-right" onClick={()=>togglePaid(c.id)} disabled={isCorp || isRet} title={isCorp ? undefined : isRet ? "반품(마이너스) 줄은 입금 처리하지 않아요" : isPaid ? "미입금으로 되돌리기" : "입금완료로 바꾸기"}>
                       <div className={"lg-num" + (!isCorp && ledgerRowTotal(c) < 0 ? " lg-neg" : "")} style={{fontSize:14,fontWeight:700}}>{isCorp ? "—" : lgWon(c.total)+"원"}</div>
@@ -30952,7 +30991,9 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
   const runSave = useCallback(async (attempt) => {
     if (savingRef.current) { resaveRef.current = true; return; }  // 진행 중 → 끝나고 다시
     // 합치지 못해 멈춘 섹션은 빼고 올린다 (그 섹션을 다시 고치면 다시 시도한다)
-    const sections = activeDirty();
+    // 돈 묶음 중 하나라도 멈춰 있으면 나머지 돈 묶음도 이번엔 올리지 않는다
+    const moneyFrozen = MONEY_SECTIONS.some(k => conflictSecs.current.has(k) && dirtySections.current.has(k));
+    const sections = moneyFrozen ? activeDirty().filter(k => !MONEY_SECTIONS.includes(k)) : activeDirty();
     // 바뀐 섹션이 없으면 그냥 정상. (예전엔 이 경우까지 "충돌"로 처리해 사용자를 놀라게 했다)
     if (sections.length === 0) { if (dirtySections.current.size === 0) clearDirtyPersist(); setSyncStatus(idleStatus()); return; }
     const cur = latestSnapshot.current || {};
@@ -31213,7 +31254,9 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
       for (const k of CLOUD_SECTIONS) if (cur[k] !== prevSnapshot.current[k]) {
         if (!dirtySections.current.has(k)) setSyncBase(k, prevSnapshot.current[k]);   // 처음 고치는 순간의 직전 값 = 합치기 기준
         dirtySections.current.add(k);
-        conflictSecs.current.delete(k);   // 멈춘 섹션을 다시 고쳤다 → 한 번 더 저장해 본다
+        // 멈춘 섹션을 다시 고쳤다 → 한 번 더 저장해 본다. 돈 묶음은 셋을 함께 푼다 (새 은행 문자로 입금내역만 풀려 혼자 올라가면 장부와 어긋난다)
+        if (MONEY_SECTIONS.includes(k)) { if (MONEY_SECTIONS.some(x => conflictSecs.current.delete(x))) moneyHold.current = { n: 0, at: 0, told: true }; }
+        else conflictSecs.current.delete(k);
       }
     }
     prevSnapshot.current = cur;
