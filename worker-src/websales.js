@@ -19,7 +19,7 @@ import { salesImport, salesEnteredSave } from "./sales.js";
 import { salesItemsImport } from "./salesitems.js";
 
 const FB_HOST = "njsafety-2ee24-default-rtdb.asia-southeast1.firebasedatabase.app";
-const REQ = "/frw_websales_req", LOG = "/frw_websales_log", SHOTS = "/frw_websales_shots", SEEN = "/frw_websales_seen";
+const REQ = "/frw_websales_req", LOG = "/frw_websales_log", SHOTS = "/frw_websales_shots", SEEN = "/frw_websales_seen", DUMP = "/frw_websales_dump";
 const HIST = "/frw_websales_hist";
 const CHECK = "/frw_websales_check";   // 매일 아침 로그인 점검(authcheck — 인증 창·문자 칸까지만, 문자는 안 보냄) 마지막 결과   // 최근 실행 30번의 짧은 기록 (어디서 실패하는지 한눈에)
 const GH_REPO = "bangbongfather-sys/fr-workwear-app", GH_WORKFLOW = "ecount-sales.yml", GH_ISS = "https://token.actions.githubusercontent.com", GH_AUD = "nj-websales";
@@ -160,6 +160,9 @@ export async function websalesPush(env, b = {}, dev = "", hooks = {}) {
     result = await salesImport(env, { fileName: clip(b.fileName || `맥 로봇 판매조회 ${at}`, 100), from: b.from, to: b.to, rows: b.rows }).catch((e) => ({ ok: false, error: e.message }));
     if (result && result.ok) { const e = await salesEnteredSave(env, { entered: b.entered, rows: b.rows }).catch((er) => ({ ok: false, error: er.message })); result.entered = { ...e, src: b.entered && b.entered.ok ? "작성일" : "수정일", why: clip(b.entered && b.entered.why, 200) }; }
   }
+  // 원본 자료 — 품목을 다 못 읽었을 때만 온다(왜 못 읽었는지 맞춰 보려고). "_websales:dump:N" 으로 본다
+  if (Array.isArray(b.dump) && b.dump.length) await fbPut(env, DUMP, b.dump.slice(0, 14).map((x) => ({ url: clip(x.url, 600), method: clip(x.method, 8), phase: Number(x.phase) || 0, ct: clip(x.ct, 80), headers: clip(x.headers, 1500), reqBody: clip(x.reqBody, 20000), body: clip(x.body, 600000) }))).catch(() => {});
+  else if (b.mode === "items" && b.ok) await fbPut(env, DUMP, null).catch(() => {});
   // 전표별 품목 줄 — 「품목 가져오기」(mode items)이거나 판매 반영에 딸려 온 것. 전표 합계와 견준 뒤 따로 저장한다(판매 합계는 건드리지 않는다)
   let items = null;
   if (b.items && Array.isArray(b.items.rows)) items = await salesItemsImport(env, b.items).catch((e) => ({ ok: false, error: clip(e && e.message, 200) }));
@@ -193,6 +196,7 @@ export async function websalesPush(env, b = {}, dev = "", hooks = {}) {
 }
 
 // 상태 읽기 (앱·커넥터) — 사진은 빼고
+export async function websalesDump(env, i) { const a = await fbGet(env, DUMP); return i === "" ? (a || []).map((x, k) => ({ i: k, url: x.url, method: x.method, phase: x.phase, 요청: x.reqBody.length, 응답: x.body.length })) : (a && a[Number(i)]) || null; }
 export async function websalesStatus(env) {
   const [req, log, seen, shots] = await Promise.all([fbGet(env, REQ).catch(() => null), fbGet(env, LOG).catch(() => null), fbGet(env, SEEN).catch(() => null), fbGet(env, SHOTS).catch(() => null)]);
   const s = Number(seen) || 0;

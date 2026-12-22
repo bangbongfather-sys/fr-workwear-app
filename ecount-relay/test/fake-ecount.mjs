@@ -9,7 +9,7 @@
 import http from "node:http";
 
 export function startFake(opt = {}) {
-  const o = { port: 8791, twofa: true, smsDelay: 3000, noSms: false, homeDelay: 2000, homeBlankOnce: false, noWriteFilter: false, codes: ["111111", "654321"], noCode: false, noStockLink: false, stockDup: false, alsoStock: false, stockCovered: false, widgetDecoy: false, searchEnterOnly: false, menuTreeOnly: false, noMenuData: false, enterWrong: false, slowLoginJs: false, pwNotice: false, ...opt };
+  const o = { port: 8791, twofa: true, smsDelay: 3000, noSms: false, homeDelay: 2000, homeBlankOnce: false, noWriteFilter: false, codes: ["111111", "654321"], noCode: false, noStockLink: false, stockDup: false, alsoStock: false, stockCovered: false, widgetDecoy: false, searchEnterOnly: false, menuTreeOnly: false, noMenuData: false, enterWrong: false, slowLoginJs: false, pwNotice: false, items: "", ...opt };
   const st = { push: null, ev: [], needs: 0, polls: 0, homeLoads: 0 };
   const TODAY = new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10);
   const addD = (d, k) => new Date(Date.parse(d) + k * 864e5).toISOString().slice(0, 10);
@@ -20,9 +20,13 @@ export function startFake(opt = {}) {
     for (let k = 1; k <= 2; k++) {
       let cd = `${addD(d, -1)} 10:0${k}`; if (dd % 3 === 0 && d > TODAY && d < addD(TODAY, 20)) cd = `${TODAY} 14:0${k}`;
       let wd = cd, v = 1; if (dd % 5 === 0 && k === 1 && d < TODAY) { wd = `${TODAY} 09:3${k}`; v = 2; }
-      ALL.push({ "SELL.IO_DATE_NO": `${d.replace(/-/g, "/")}-${k}`, "SELL.CUST_DES": k === 1 ? "가나상공(주)" : "대림전설(주)", "SELL.PROD_DES": "방염 동계 솜바지(2026) [32] 외 1건", "SELL.TOT_AMT": k === 1 ? 110000 : -11000, WDATE: `${wd}:12.345`, VERSION_NO: v, _cd: cd.slice(0, 10) });
+      ALL.push({ "SELL.IO_DATE_NO": `${d.replace(/-/g, "/")}-${k}`, "SELL.CUST_DES": k === 1 ? "가짜상사 가" : "가짜상사 나", "SELL.PROD_DES": "방염 동계 솜바지(2026) [32] 외 1건", "SELL.TOT_AMT": k === 1 ? 110000 : -11000, WDATE: `${wd}:12.345`, VERSION_NO: v, HID: `H${(Date.parse(d) / 864e5).toString(36)}Z${k}`, _cd: cd.slice(0, 10) });
     }
   }
+  // 품목 줄 — 전표마다 두세 줄, 합계는 전표 금액과 같다. items: "report"(판매현황 응답에 줄) · "dom"(화면 표에만) · "slip"(판매현황엔 없고 전표를 열어야) · "wrong"(합계가 틀림)
+  const itemsOf = (x) => { const m = x["SELL.IO_DATE_NO"].match(/(\d{4})\/(\d{2})\/(\d{2})\s*-\s*(\d+)/), tot = x["SELL.TOT_AMT"], a = Math.floor(tot / 2.2), b = Math.round(tot / 1.1) - a, vat = tot - a - b, va = Math.floor(vat / 2);
+    const L = [[`NW/95`, "방염 솜점퍼(2026)", "95", 2, a, va], [`NW/100`, "방염 솜바지(2026)", "100", 1, b, vat - va], ["00022", "로젠택배(", "", 0, 0, 0]];
+    return L.map(([cd, nm, sp, qty, sup, v], i) => ({ dt: m[1] + m[2] + m[3], no: Number(m[4]), c: x["SELL.CUST_DES"] || "가짜", cd, nm, sp, qty, sup: o.items === "wrong" && !i ? sup + 10 : sup, vat: v })); };
   // 가짜 재고: 130품목, 7의 배수 번째는 재고 0
   const STOCK = Array.from({ length: 130 }, (_, i) => ({ code: `NF${String(i).padStart(3, "0")}/${90 + (i % 6) * 5}`, name: `방염 품목 ${i}`, qty: i % 7 === 0 ? 0 : (i * 37) % 1500 + 1 }));
   const login = `<!doctype html><meta charset=utf-8><title>이카운트 로그인</title><body><div id=root></div><div id=pop></div>
@@ -42,7 +46,7 @@ function sms(){fetch('/ecount/sms-sent');document.getElementById('pop').innerHTM
 function chk(){var c=[].map.call(document.querySelectorAll('#boxes input'),function(e){return e.value}).join(''); fetch('/ecount/code-tried?c='+c); if(c==='654321'){enter();}else{document.getElementById('msg').textContent='인증번호가 일치하지 않습니다.';}}
 </script>`;
   const erp = (show) => `<!doctype html><meta charset=utf-8><title>ECOUNT ERP</title><body><div id=home></div>
-<script>${show ? `setTimeout(function(){document.getElementById('home').innerHTML='<input placeholder="메뉴검색" id=inputFavMSearch oninput="ms(this.value)" onkeydown="if(event.key===\\'Enter\\'&&!${o.menuTreeOnly})${o.enterWrong ? "salesList()" : "stock()"}"><ul id=ml></ul><div id=topm><button onclick="topMenu()">재고 I</button> <button>회계 I</button></div><div id=leftm></div>${o.widgetDecoy ? `<div class="wrapper-widget-list"><div>My위젯선택</div><div class="widget-list-body"><ul><li ep-type="14">재고</li><li ep-type="14" prg-id="E040701" onclick="0">재고현황</li><li ep-type="14">판매현황</li></ul></div></div>` : ""}<div>이카운트 시작하기</div><a href="#" onclick="event.preventDefault(); show()">판매조회</a>${o.noStockLink ? "" : ` <a href="#" onclick="event.preventDefault(); stock()">재고현황</a>`}${o.stockCovered ? `<div style="position:fixed;inset:0;z-index:9"></div>` : ""}';}, ${o.homeDelay});` : ""}
+<script>${show ? `setTimeout(function(){document.getElementById('home').innerHTML='<input placeholder="메뉴검색" id=inputFavMSearch oninput="ms(this.value)" onkeydown="if(event.key===\\'Enter\\'&&!${o.menuTreeOnly})${o.enterWrong ? "salesList()" : "stock()"}"><ul id=ml></ul><div id=topm><button onclick="topMenu()">재고 I</button> <button>회계 I</button></div><div id=leftm></div>${o.widgetDecoy ? `<div class="wrapper-widget-list"><div>My위젯선택</div><div class="widget-list-body"><ul><li ep-type="14">재고</li><li ep-type="14" prg-id="E040701" onclick="0">재고현황</li><li ep-type="14">판매현황</li></ul></div></div>` : ""}<div>이카운트 시작하기</div><a href="#" onclick="event.preventDefault(); show()">판매조회</a>${o.items ? ` <a href="#" onclick="event.preventDefault(); rep()">판매현황</a>` : ""}${o.noStockLink ? "" : ` <a href="#" onclick="event.preventDefault(); stock()">재고현황</a>`}${o.stockCovered ? `<div style="position:fixed;inset:0;z-index:9"></div>` : ""}';}, ${o.homeDelay});` : ""}
 var menuLoaded=false;
 function salesList(){document.body.insertAdjacentHTML('beforeend','<h2>판매현황</h2>');}
 function topMenu(){document.getElementById('leftm').innerHTML='<div>영업관리</div><ul><li>판매조회</li><li>판매현황</li></ul><div onclick="grp()">출력물</div><ul id=out style="display:none"><li onclick="stock()">재고현황</li><li>창고별재고현황</li></ul>';}
@@ -51,7 +55,11 @@ function ms(v){if(!menuLoaded){menuLoaded=true;fetch('/ecount/ec5/api/app.setup/
 if(${o.searchEnterOnly}||${o.menuTreeOnly})return;setTimeout(function(){document.getElementById('ml').innerHTML=v.indexOf('재고현황')>=0?'<li><ul class="ui-autocomplete ui-front ui-menu ui-widget ui-widget-content"><li class="ui-menu-item"><a id="ui-id-103MENUTREE_000212" class="ui-corner-all" onclick="stock()">재고현황</a></li><li class="ui-menu-item"><a class="ui-corner-all">창고별재고현황</a></li></ul></li>':'';},1500);}
 function stock(){document.body.insertAdjacentHTML('beforeend','<h2>재고현황</h2><div id=sg></div>'); fetch('/ecount/ECAPI/SVC/ESZ/Inventory/GetListInventoryBalanceStatus',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({Request:{Data:{BASE_DATE:'${TODAY.replace(/-/g, "")}',PROD_CD:'',WH_CD:'',ZERO_FLAG:'N',PAGE_SIZE:50,PAGE_CURRENT:1}}})}).then(r=>r.text()).then(function(t){document.getElementById('sg').textContent=t.length+'자';});}
 function show(){document.body.insertAdjacentHTML('beforeend','<h2>판매조회</h2><div>2026/10/18 ~ 2026/12/17</div><button id=b onclick=go()>검색(F8)</button><div id=g></div>'); go();}
-function go(){fetch('/ecount/ECAPI/SVC/Common/SlipTransfer/GetListXFormSlipCommon?ec_req_sid=X',{method:'POST',headers:{'Content-Type':'application/json','X-Ec':'1'},body:JSON.stringify({Request:{Data:{BASE_DATE_FROM:'20261018',BASE_DATE_TO:'20261217',PAGE_SIZE:26,PAGE_CURRENT:1,FORM_TYPE:'SR030',WRITE_DATE_SELECT:'N',WRITE_DATE_DATECHK:0,WRITE_DATE_FROM:'',WRITE_DATE_TO:''}}})}).then(r=>r.json()).then(j=>{document.getElementById('g').textContent=j.Data.TotalCount+'건'})}
+function rep(){document.body.insertAdjacentHTML('beforeend','<h2>판매현황</h2><div id=rp></div>');setTimeout(function(){document.getElementById('rp').innerHTML='<button>라인별</button><button onclick="repgo()">검색(F8)</button><div id=rt></div>';},7000);}
+function repgo(){fetch('/ecount/ec56/api/v56app/action/page_report',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({q:{from:'${TODAY.slice(0, 7).replace("-", "")}01',to:'${TODAY.replace(/-/g, "")}'}})}).then(r=>r.json()).then(j=>{if(j.table)document.getElementById('rt').innerHTML=j.table;});}
+function openSlip(d,n,h){fetch('/ecount/ec56/api/v56app/action/page',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({p:{trx_dt:d,trx_no:n,sid:h},param:JSON.stringify({k:d+'-'+n})})}).then(r=>r.text()).then(t=>{document.body.insertAdjacentHTML('beforeend','<div style="position:fixed;inset:0;background:#fff">판매입력(수정)<input autofocus><button onclick="fetch(\\'/ecount/slip-save\\',{method:\\'POST\\'})">저장(F8)</button></div>');});}
+function links(){fetch('/ecount/fake-links').then(r=>r.text()).then(t=>{document.getElementById('g').innerHTML=t;});}
+function go(){${o.items ? "setTimeout(links,1500);" : ""}fetch('/ecount/ECAPI/SVC/Common/SlipTransfer/GetListXFormSlipCommon?ec_req_sid=X',{method:'POST',headers:{'Content-Type':'application/json','X-Ec':'1'},body:JSON.stringify({Request:{Data:{BASE_DATE_FROM:'20261018',BASE_DATE_TO:'20261217',PAGE_SIZE:26,PAGE_CURRENT:1,FORM_TYPE:'SR030',WRITE_DATE_SELECT:'N',WRITE_DATE_DATECHK:0,WRITE_DATE_FROM:'',WRITE_DATE_TO:''}}})}).then(r=>r.json()).then(j=>{document.getElementById('g').textContent=j.Data.TotalCount+'건'})}
 </script>`;
   const body = (q) => new Promise((res) => { let b = ""; q.on("data", (c) => (b += c)); q.on("end", () => res(b)); });
   const json = (s, v) => { s.setHeader("content-type", "application/json"); s.end(JSON.stringify(v)); };
@@ -80,6 +88,23 @@ function go(){fetch('/ecount/ECAPI/SVC/Common/SlipTransfer/GetListXFormSlipCommo
       const dict = { "00": "menu_info", "01": "sid", "02": "label", "03": "parent_sid", "04": "is_menu", "05": "prg_id", "06": "url", "0A": "MENUTREE_000004", "0B": "MENUTREE_000035", "0C": "MENUTREE_000222", "0D": "MENUTREE_000030" };
       const body = { "00": { "0A": { "01": "0A", "02": "재고 I" }, "0D": { "01": "0D", "02": "영업관리", "03": "0A" }, "0B": { "01": "0B", "02": "출력물", "03": "0A" }, "0C": { "01": "0C", "02": "재고현황", "03": "0B", "04": true, "05": "E040701", "06": "/ECERP/SVC/ESZ/ESZ001R" } } };
       s.setHeader("content-type", "application/keypack"); return s.end(JSON.stringify({ Status: 200, Data: ["__$KeyPack", dict, body] }));
+    }
+    const near = () => ALL.filter((x) => x["SELL.IO_DATE_NO"].slice(0, 10).replace(/\//g, "-") <= TODAY).slice(-12).reverse();
+    if (u === "/ecount/fake-links") return s.end(near().map((x) => { const y = itemsOf(x)[0]; return `<a href="#" onclick="event.preventDefault();openSlip('${y.dt}',${y.no},'${x.HID}')">${x["SELL.IO_DATE_NO"]}</a><br>`; }).join(""));
+    if (u.startsWith("/ecount/slip-save")) { st.ev.push("SAVE"); return s.end("ok"); }
+    if (u.startsWith("/ecount/ec56/api/v56app/action/page_report")) {
+      const { q: r } = JSON.parse(await body(q)); st.ev.push(`report ${r.from}~${r.to}`);
+      const L = ALL.flatMap(itemsOf).filter((y) => y.dt >= r.from && y.dt <= r.to);
+      if (o.items === "slip") return json(s, { Status: 200, Data: { msg: "없음" } });
+      if (o.items === "dom") return json(s, { table: `<table><tr><th>일자-No.</th><th>품목명(규격)</th><th>수량</th><th>단가</th><th>공급가액</th><th>부가세</th><th>합계</th><th>거래처명</th></tr>${L.map((y) => `<tr><td>${y.dt.slice(0, 4)}/${y.dt.slice(4, 6)}/${y.dt.slice(6)} -${y.no}</td><td>${y.nm} [${y.sp}]</td><td>${y.qty}</td><td></td><td>${y.sup.toLocaleString()}</td><td>${y.vat.toLocaleString()}</td><td></td><td>${y.c}</td></tr>`).join("")}<tr><td colspan=8>총합계</td></tr></table>` });
+      const dict = { "95": "inv_s$data_dt_no", "01": "inv_m$prod_nm", "02": "inv_m$prod_cd", "03": "inv_m$spec_nm_qty", "04": "inv_m$qty", "05": "inv_m$supply_amt", "06": "inv_m$vat_amt", "07": "inv_s$cust_nm", "08": "rows" };
+      s.setHeader("content-type", "application/keypack");
+      return s.end(JSON.stringify({ Status: 200, Data: ["__$KeyPack", dict, { "08": L.map((y) => ({ "95": `${y.dt.slice(0, 4)}/${y.dt.slice(4, 6)}/${y.dt.slice(6)} -${y.no}`, "01": y.nm, "02": y.cd, "03": y.sp, "04": `${y.qty}.0000`, "05": y.sup, "06": y.vat, "07": y.c })) }] }));
+    }
+    if (u.startsWith("/ecount/ec56/api/v56app/action/page")) {
+      const r = JSON.parse(await body(q)); const x = ALL.find((y) => y.HID === r.p.sid); const y = itemsOf(x);
+      if (y[0].dt !== r.p.trx_dt || y[0].no !== r.p.trx_no || JSON.parse(r.param).k !== `${r.p.trx_dt}-${r.p.trx_no}`) return json(s, { Status: 500 });
+      st.ev.push("slip"); return json(s, { Data: { details: y.map((z) => ({ inv_m$prod: { sid: "x", code: z.cd, name: z.nm }, inv_m$prod_nm: z.nm, inv_m$spec_nm_qty: z.sp, inv_m$qty: z.qty, inv_m$apply_price_amt: 0, inv_m$supply_amt: z.sup, inv_m$vat_amt: z.vat, inv_m$amt: z.sup + z.vat })) } });
     }
     if (u.startsWith("/ecount/sms-") || u.startsWith("/ecount/code-tried") || u.startsWith("/ecount/pw-")) { st.ev.push(u.slice(8)); return s.end("ok"); }
     if (u === "/api/ecount/websales/auth") {
