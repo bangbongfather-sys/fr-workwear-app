@@ -100,6 +100,7 @@ export async function salesProductsMonthly(env, from, to) {
   const put = (d, s) => {
     const x = mo(d), ym = d.slice(0, 7), y = d.slice(0, 4); x.i += s.t || 0;
     for (const l of listOf(s.l)) {
+      if (!l.qty && !l.total) continue;   // 송장번호·메모 줄은 전표에서만 보인다
       const [base, size] = splitItem(l.name, l.spec); const key = base || l.code || "(이름 없음)";
       const p = P.get(key) || { name: key, code: l.code || "", m: {}, z: {}, c: {} };
       add(p.m, ym, l.qty || 0, l.total || 0);
