@@ -23,7 +23,7 @@ import { fileURLToPath } from "node:url";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 
-const VERSION = "2026-12-22-items6";
+const VERSION = "2026-12-22-items7";
 // 기다리는 시간(시험 때만 줄인다): 인증번호 기다림 횟수(1.5초마다), 첫 화면 「판매조회」 기다림(ms)
 const AUTH_POLLS = Number(process.env.NJ_AUTH_POLLS) || 176, HOME_WAIT = Number(process.env.NJ_HOME_WAIT) || 40000;
 const GH = !!process.env.GITHUB_ACTIONS;   // GitHub Actions 에서 도는 중
@@ -665,7 +665,7 @@ try {
       if (!Array.isArray(o)) { const r = toItem(o); if (r.d && r.no) S.add(`${r.d}|${r.no}`); } for (const v of Object.values(o)) if (v && (typeof v === "object" || typeof v === "string")) walk(v, d + 1); };
     walk(unpackDeep(j), 0); return S; };
   // from~to 의 전표(slips)에 나간 품목 줄. sampleSlips() = 판매조회 화면이 기본으로 보여 주는 기간의 전표 목록(요청 기간이 지난달이어도 화면에는 최근 전표가 보인다)
-  const readItems = async (from, to, slips, deadline, sampleSlips) => {
+  const readItems = async (from, to, slips, deadline, sampleSlips = null) => {   // sampleSlips 가 없으면 ②(전표 열기)는 하지 않는다
     const T1 = Date.now(), how = [], got = new Map(), key = (d, no) => `${d}|${Number(no) || no}`;
     const want = new Map(slips.map((s) => [key(s.d, s.no), s]));
     // 전표마다 합이 맞는 것만 채택
@@ -750,7 +750,7 @@ try {
         }
       } catch (e) { steps.push({ name: "I2 오류", note: e.message }); }
       // ② 전표 두 장을 열어 본 요청으로 나머지 전표 받기
-      if (got.size < slips.length / 2 && T(1e9) > 60000) try {   // 대부분 읽혔으면 전표 수정 화면은 열지 않는다
+      if (sampleSlips && got.size < slips.length / 2 && T(1e9) > 60000) try {   // 대부분 읽혔으면 전표 수정 화면은 열지 않는다
         phase = 22;
         // 눌러 볼 전표 — 요청 기간 밖이어도 화면에 보이는 전표면 된다(저장은 요청 기간 전표만)
         const pool = new Map((await within(sampleSlips(), T(30000), "기본 기간 목록이 늦음").catch((e) => { how.push(`기본 기간 목록: ${e.message}`); return []; })).map((s) => [key(s.d, s.no), s]));
@@ -813,7 +813,7 @@ try {
     const miss = left();
     steps.push({ name: "I5 품목 결과", note: miss.length ? `못 읽은 전표 ${miss.length}장` : "", text: `${Math.round((Date.now() - T1) / 1000)}초 · 전표 ${slips.length}장 중 ${got.size}장 · 품목 ${rows.length}줄\n못 읽은 전표: ${miss.slice(0, 40).map((s) => `${s.d}-${s.no}(${s.total})`).join(", ")}\n${how.join("\n")}${blocked.length ? `\n막은 요청: ${[...new Set(blocked)].slice(0, 8).join(", ")}` : ""}` });
     if (got.size < slips.length / 2) out.dump = cap.filter((x) => x.phase >= 21 && x.phase < 29 && !/fetch_entity|\.(js|css|png|gif|svg|woff2?)(\?|$)/i.test(x.url)).sort((a, b) => b.body.length - a.body.length).slice(0, 14).map((x) => ({ url: x.url, method: x.method, phase: x.phase, ct: x.ct, headers: JSON.stringify(x.headers), reqBody: x.reqBody.slice(0, 20000), body: x.body.slice(0, 600000) }));
-    return got.size ? { rows, slips: slips.map((s) => ({ d: s.d, no: String(s.no), c: s.c, total: s.total })) } : { error: "전표의 품목 줄을 읽지 못했습니다 (주고받은 자료 기록을 보고 맞춰야 함)" };
+    return got.size ? { rows, slips: slips.map((s) => ({ d: s.d, no: String(s.no), c: s.c, total: s.total, v: s.v || 0 })) } : { error: "전표의 품목 줄을 읽지 못했습니다 (주고받은 자료 기록을 보고 맞춰야 함)" };
   };
   if (job.mode === "itemprobe") {
     await until(labelAt("판매조회"), HOME_WAIT, 400);
@@ -909,7 +909,7 @@ try {
     if (res.outside) await fail(`요청 기간 밖 날짜가 ${res.outside}줄 섞여 왔습니다 — 반영하지 않았습니다`);
     out.from = want.from; out.to = want.to;
     if (!res.rows.length) await fail(`${want.from} ~ ${want.to} 에 이카운트 전표가 없습니다 — 품목은 그대로 두었습니다`);
-    const asSlips = (q) => q.rows.map((x, i) => ({ d: x.d, no: x.no, c: x.c, total: x.total, raw: q.raws[i] }));
+    const asSlips = (q) => q.rows.map((x, i) => ({ d: x.d, no: x.no, c: x.c, total: x.total, v: x.v, raw: q.raws[i] }));
     // GitHub 로봇은 준비 시간까지 12분이면 끊긴다 — 시작 뒤 8분 30초에는 결과를 보내기 시작한다
     const until1 = GH ? Math.min(Date.now() + 390e3, t0 + 510e3) : Date.now() + 6 * 60e3;
     if (until1 - Date.now() < 60e3) await fail("로그인·인증에 시간이 오래 걸려 품목을 읽을 시간이 모자랐습니다 — 다시 눌러 주세요");
@@ -975,6 +975,18 @@ try {
     let also = !!job.alsoStock;
     if (!also && CAN_AUTH) { const q = await api("/api/ecount/websales/auth").catch(() => null); also = !!(q && q.alsoStock); }
     if (also) { try { const r = await readStock(false); if (r.error) out.stockErr = r.error; else out.stock = r.stock; } catch (e) { out.stockErr = `재고 읽기 오류: ${e.message}`; } }
+    // 새로 생겼거나 고쳐진 전표의 품목도 같은 로그인으로 읽는다 — 안 읽으면 전표 합계만 새것이고 품목은 옛것으로 남는다(2026-12-22). 못 읽어도 판매 반영은 그대로.
+    if (CAN_AUTH && res.rows.length) try {
+      const mine = res.rows.map((x) => ({ d: x.d, no: x.no, c: x.c, total: x.total, v: x.v || 0 }));
+      const q = await api("/api/ecount/websales/push", { mode: "itemspart", items: { ask: true, from: want.from, to: want.to, rows: [], slips: mine.map(({ d, no, total, v }) => ({ d, no, total, v })) } }).catch((e) => ({ error: e.message }));
+      const known = !!(q && q.need != null), a = known ? q.from : want.from, z = known ? q.to : want.to;   // 답을 못 받으면 이번에 받은 기간 전부
+      if (!known || q.need) {
+        const until2 = Math.min(Date.now() + 150e3, t0 + (GH ? 510e3 : 600e3)), part = mine.filter((x) => x.d >= a && x.d <= z);
+        const r = until2 - Date.now() < 80e3 ? { error: "로그인·인증에 시간이 오래 걸려 품목은 읽지 못했습니다" } : await readItems(a, z, part, until2);
+        if (r.error) out.itemsErr = r.error; else out.items = { from: a, to: z, rows: r.rows, slips: r.slips };
+      }
+      steps.push({ name: "9 바뀐 전표 품목", note: out.itemsErr || "", text: known ? (q.need ? `품목을 읽을 전표 ${q.need}장 · ${a} ~ ${z}` : "품목이 모두 맞아 읽지 않음") : `서버 답 없음(${(q && q.error) || "-"}) — ${a} ~ ${z} 전부` });
+    } catch (e) { out.itemsErr = `품목 읽기 오류: ${e.message}`; }
   }
   out.ok = true;
   await finish();

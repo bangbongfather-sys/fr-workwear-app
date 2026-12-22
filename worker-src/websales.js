@@ -16,7 +16,7 @@
 //   /frw_websales_shots = [ { name, data(base64 jpeg) } ]                — 마지막 실행 화면 사진
 //   /frw_websales_seen  = 맥이 마지막으로 요청을 확인한 시각(ms)
 import { salesImport, salesEnteredSave } from "./sales.js";
-import { salesItemsImport } from "./salesitems.js";
+import { salesItemsImport, salesItemsNeed } from "./salesitems.js";
 
 const FB_HOST = "njsafety-2ee24-default-rtdb.asia-southeast1.firebasedatabase.app";
 const REQ = "/frw_websales_req", LOG = "/frw_websales_log", SHOTS = "/frw_websales_shots", SEEN = "/frw_websales_seen", DUMP = "/frw_websales_dump";
@@ -147,6 +147,7 @@ export async function websalesPending(env, dev = "") {
 export async function websalesPush(env, b = {}, dev = "", hooks = {}) {
   const at = kstAt();
   // 품목을 석 달씩 나눠 보내는 중간 묶음 — 저장만 하고 요청·기록은 마지막 결과가 정리한다
+  if (b.mode === "itemspart" && b.items && b.items.ask) return salesItemsNeed(env, b.items.slips).catch((e) => ({ ok: false, error: clip(e && e.message, 200) }));   // 묻기만 — 저장하지 않는다
   if (b.mode === "itemspart") return { ok: true, items: await salesItemsImport(env, b.items || {}).catch((e) => ({ ok: false, error: clip(e && e.message, 200) })) };
   if (b.mode === "authcheck") {
     // 점검은 사람이 건 요청·마지막 실행 기록을 건드리지 않는다 (점검용으로 건 요청이었으면 그것만 치운다)
