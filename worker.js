@@ -30,7 +30,7 @@ import { upcomingPays, payLines } from "./worker-src/hr.js";
 import { handleVoicePublic, handleVoiceApp } from "./worker-src/voice.js";
 import { handleMeetingApi, handleMeetingCards, handleMeetingTranscribe } from "./worker-src/meeting.js";
 import { finRead } from "./worker-src/finance.js";
-import { salesItemsDay, salesProductsMonthly } from "./worker-src/salesitems.js";
+import { salesItemsDay, salesProductsMonthly, prodGroupsSet } from "./worker-src/salesitems.js";
 import { websalesPending, websalesPush, websalesRequest, websalesCancel, websalesBrief, websalesGhAuth, websalesAuthNeed, websalesAuthTake, websalesAuthGive, websalesAuthState } from "./worker-src/websales.js";
 import { handleFxApi } from "./worker-src/fx.js";
 import { newsFeed } from "./worker-src/news.js";
@@ -328,6 +328,12 @@ const app = {
       if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return new Response(JSON.stringify({ error: "day 날짜가 필요합니다" }), { status: 400, headers: corsHeaders });
       try { return new Response(JSON.stringify(await salesEntered(env, day)), { headers: corsHeaders }); }
       catch (e) { return new Response(JSON.stringify({ error: e?.message ?? String(e) }), { status: 500, headers: corsHeaders }); }
+    }
+    // 「같은 제품 묶기」에서 묶고 떼어 낸 것 저장 — POST { set: { 이름: 묶음 | "=" | "" | null } } (로그인 필요)
+    if (url.pathname === "/api/sales/products/groups" && request.method === "POST") {
+      let b = {}; try { b = await request.json(); } catch {}
+      try { const r = await prodGroupsSet(env, b && b.set); return new Response(JSON.stringify(r), { status: r.ok ? 200 : 400, headers: corsHeaders }); }
+      catch (e) { return new Response(JSON.stringify({ ok: false, error: e?.message ?? String(e) }), { status: 500, headers: corsHeaders }); }
     }
     // 전표별 품목 줄 — ?day=YYYY-MM-DD (그날 전표들) / 품목별 월 매출 — ?from&to (3년까지)
     if (url.pathname === "/api/sales/items" || url.pathname === "/api/sales/products") {
