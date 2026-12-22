@@ -16,6 +16,7 @@
 //   /frw_websales_shots = [ { name, data(base64 jpeg) } ]                — 마지막 실행 화면 사진
 //   /frw_websales_seen  = 맥이 마지막으로 요청을 확인한 시각(ms)
 import { salesImport, salesEnteredSave } from "./sales.js";
+import { salesItemsImport } from "./salesitems.js";
 
 const FB_HOST = "njsafety-2ee24-default-rtdb.asia-southeast1.firebasedatabase.app";
 const REQ = "/frw_websales_req", LOG = "/frw_websales_log", SHOTS = "/frw_websales_shots", SEEN = "/frw_websales_seen";
@@ -85,10 +86,11 @@ async function ghWake(env) {
 
 // 요청 걸기 — mode "probe" | "import", from·to (import 일 때 필수)
 export async function websalesRequest(env, { mode = "probe", from = "", to = "", by = "app", only = "" } = {}) {
-  if (!["probe", "import", "authcheck", "stock", "itemprobe"].includes(mode)) return { ok: false, error: "mode 는 probe · import · stock(재고현황) · authcheck(로그인 단계 점검, 문자 안 보냄) 입니다" };
-  if (mode === "import" && (!DAY.test(from) || !DAY.test(to) || from > to)) return { ok: false, error: "가져올 기간(from·to, YYYY-MM-DD)이 필요합니다" };
+  if (!["probe", "import", "authcheck", "stock", "itemprobe", "items"].includes(mode)) return { ok: false, error: "mode 는 probe · import · stock(재고현황) · authcheck(로그인 단계 점검, 문자 안 보냄) 입니다" };
+  if ((mode === "import" || mode === "items") && (!DAY.test(from) || !DAY.test(to) || from > to)) return { ok: false, error: "가져올 기간(from·to, YYYY-MM-DD)이 필요합니다" };
   const cur = await fbGet(env, REQ).catch(() => null);
-  if (cur && cur.atMs && Date.now() - cur.atMs < REQ_TTL) {
+  // 아직 안 가져간 정찰(itemprobe)은 사람이 건 요청에 자리를 내준다
+  if (!(cur && cur.mode === "itemprobe" && mode !== "itemprobe" && !cur.claim) && cur && cur.atMs && Date.now() - cur.atMs < REQ_TTL) {
     // 아직 아무도 안 가져갔고, GitHub 를 못 깨웠거나 깨운 지 10분이 넘었으면 한 번 더 깨운다
     const taken = cur.claim && Date.now() - Number(cur.claim.ts) < CLAIM_TTL;
     // 재고와 판매는 한 번 로그인(문자 인증 한 번)으로 같이 한다 —
@@ -158,6 +160,10 @@ export async function websalesPush(env, b = {}, dev = "", hooks = {}) {
     result = await salesImport(env, { fileName: clip(b.fileName || `맥 로봇 판매조회 ${at}`, 100), from: b.from, to: b.to, rows: b.rows }).catch((e) => ({ ok: false, error: e.message }));
     if (result && result.ok) { const e = await salesEnteredSave(env, { entered: b.entered, rows: b.rows }).catch((er) => ({ ok: false, error: er.message })); result.entered = { ...e, src: b.entered && b.entered.ok ? "작성일" : "수정일", why: clip(b.entered && b.entered.why, 200) }; }
   }
+  // 전표별 품목 줄 — 「품목 가져오기」(mode items)이거나 판매 반영에 딸려 온 것. 전표 합계와 견준 뒤 따로 저장한다(판매 합계는 건드리지 않는다)
+  let items = null;
+  if (b.items && Array.isArray(b.items.rows)) items = await salesItemsImport(env, b.items).catch((e) => ({ ok: false, error: clip(e && e.message, 200) }));
+  else if (b.itemsErr || b.mode === "items") items = { ok: false, error: clip(b.itemsErr || b.error || "로봇이 품목을 읽지 않았어요", 300) };
   const cur = await fbGet(env, REQ).catch(() => null);   // 어느 요청의 결과인지 남긴다 (앱이 「내가 건 요청이 끝났나」를 안다)
   // 재고 — mode stock 이거나 판매 반영에 「재고도 같이」가 붙은 경우. 반영(검사 포함)은 hooks.onStock 이 한다.
   let stock = null;
@@ -166,7 +172,7 @@ export async function websalesPush(env, b = {}, dev = "", hooks = {}) {
     const r = await hooks.onStock(b.stock).catch((e) => ({ ok: false, error: `재고 반영 실패: ${e && e.message}` }));
     stock = { ok: !!(r && r.ok), error: clip(r && (r.error || r.message), 300), items: Number(r && r["품목수"]) || 0, changed: r && r["바뀐품목"] != null ? Number(r["바뀐품목"]) : null, rows: b.stock.inv.length };
   } else if (wantStock) stock = { ok: false, error: clip(b.stockErr || (b.mode === "stock" ? b.error : "") || (b.ok ? "로봇이 재고를 읽지 않았어요" : "판매 반영이 끝나지 못해 재고도 못 가져왔어요"), 300), items: 0, changed: null, rows: 0 };
-  const log = { at, atMs: Date.now(), reqAtMs: Number(cur && cur.atMs) || 0, dev: clip(dev, 20), mode: clip(b.mode, 10), from: clip(b.from, 10), to: clip(b.to, 10), ok: !!b.ok && (!result || result.ok !== false) && (b.mode !== "stock" || !!(stock && stock.ok)), stock,
+  const log = { at, atMs: Date.now(), reqAtMs: Number(cur && cur.atMs) || 0, dev: clip(dev, 20), mode: clip(b.mode, 10), from: clip(b.from, 10), to: clip(b.to, 10), ok: !!b.ok && (!result || result.ok !== false) && (b.mode !== "stock" || !!(stock && stock.ok)) && (b.mode !== "items" || !!(items && items.ok)), stock, items,
     error: clip(b.error, 600), dialogs: (Array.isArray(b.dialogs) ? b.dialogs : []).slice(0, 10).map((x) => clip(x, 300)), steps, net,
     rows: Array.isArray(b.rows) ? b.rows.length : 0, result, version: clip(b.version, 30), took: Number(b.took) || 0 };
   await fbPut(env, LOG, log);
@@ -175,6 +181,7 @@ export async function websalesPush(env, b = {}, dev = "", hooks = {}) {
     const list = (Array.isArray(h) ? h : []).concat({ at, dev: log.dev, mode: log.mode, ok: log.ok, error: clip(log.error || (result && result.ok === false && result.error) || "", 200), took: log.took, version: log.version, rows: log.rows,
       last: steps.length ? steps[steps.length - 1].name : "", entered: result && result.entered ? `${result.entered.src}${result.entered.why ? ` (${clip(result.entered.why, 60)})` : ""}` : "",
       ...(!log.ok && log.dialogs.length ? { dlg: clip(log.dialogs[0], 120) } : {}),   // 실패 때 뜬 확인창 문구 (다음에 원인 보려고)
+      ...(items ? { items: items.ok ? `전표 ${items.slips} · 줄 ${items.lines} · 합계 안 맞음 ${items.bad}` : `실패 — ${clip(items.error, 120)}` } : {}),
       ...(stock ? { stock: stock.ok ? `반영 ${stock.items}개 · 바뀐 ${stock.changed ?? "?"}개` : `실패 — ${clip(stock.error, 120)}` } : {}) }).slice(-30);
     await fbPut(env, HIST, list);
   } catch {}
@@ -182,7 +189,7 @@ export async function websalesPush(env, b = {}, dev = "", hooks = {}) {
   await fbPut(env, SHOTS, shots.length ? shots : null).catch(() => {});
   // 이 결과의 요청만 치운다 — 이 로봇(dev)이 가져간 그 요청일 때만. 결과를 보내는 사이 앱이 새 요청을 걸었거나 다른 로봇이 가져갔으면 그대로 둔다
   if (cur && cur.atMs) await clearReqIf(env, (r) => Number(r.atMs) === Number(cur.atMs) && !!r.claim && String(r.claim.dev || "") === clip(dev, 20)).catch(() => {});
-  return { ok: true, saved: true, result, stock };
+  return { ok: true, saved: true, result, stock, items };
 }
 
 // 상태 읽기 (앱·커넥터) — 사진은 빼고
@@ -264,7 +271,7 @@ export async function websalesBrief(env) {
       gh: live.gh ? { ok: !!live.gh.ok, error: live.gh.error || "" } : null,
       auth: au ? { state: au.state, hint: au.hint || "", at: Number(au.at) || 0, error: au.error || "" } : null } : null,
     last: log ? { at: log.at, atMs: Number(log.atMs) || 0, reqAtMs: Number(log.reqAtMs) || 0, mode: log.mode, from: log.from, to: log.to, ok: !!log.ok, error: clip(log.error || (r && r.ok === false && r.error) || "", 300),
-      rows: Number(log.rows) || 0, count: r && r.count != null ? r.count : null, total: r && r.total != null ? r.total : null, stock: log.stock || null } : null };
+      rows: Number(log.rows) || 0, count: r && r.count != null ? r.count : null, total: r && r.total != null ? r.total : null, stock: log.stock || null, items: log.items ? { ok: !!log.items.ok, error: clip(log.items.error, 200), slips: log.items.slips || 0, lines: log.items.lines || 0, bad: typeof log.items.bad === "number" ? log.items.bad : 0 } : null } : null };
 }
 export async function websalesShot(env, i) {
   const shots = await fbGet(env, SHOTS).catch(() => null);
