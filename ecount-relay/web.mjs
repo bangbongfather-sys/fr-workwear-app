@@ -23,7 +23,7 @@ import { fileURLToPath } from "node:url";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 
-const VERSION = "2026-12-22-items4";
+const VERSION = "2026-12-22-items5";
 // 기다리는 시간(시험 때만 줄인다): 인증번호 기다림 횟수(1.5초마다), 첫 화면 「판매조회」 기다림(ms)
 const AUTH_POLLS = Number(process.env.NJ_AUTH_POLLS) || 176, HOME_WAIT = Number(process.env.NJ_HOME_WAIT) || 40000;
 const GH = !!process.env.GITHUB_ACTIONS;   // GitHub Actions 에서 도는 중
@@ -593,6 +593,9 @@ try {
   // 길 ① 「판매현황 › 라인별」 한 번 조회로 기간 전체의 품목 줄 (빠름)
   // 길 ② ①로 안 맞은 전표는 — 전표 두 장을 열어 본 요청에서 「어디가 전표마다 바뀌는지」를 찾아, 나머지 전표도 같은 조회 요청으로 받는다
   // 품목 줄 합계가 판매조회의 전표 금액과 1원까지 같은 전표만 쓴다 — 자료를 잘못 읽으면 저장되지 않는다.
+  const nextDay = (d) => new Date(Date.parse(d) + 864e5).toISOString().slice(0, 10), midDay = (a, z) => new Date(Date.parse(a) + Math.floor((Date.parse(z) - Date.parse(a)) / 864e5 / 2) * 864e5).toISOString().slice(0, 10);
+  // from~to 를 n달씩 — 끝은 늘 달의 마지막 날
+  const spans = (from, to, n) => { const P = []; for (let a = from; a <= to;) { const e = new Date(Date.UTC(Number(a.slice(0, 4)), Number(a.slice(5, 7)) - 1 + n, 0)).toISOString().slice(0, 10), z = e < to ? e : to; P.push([a, z]); a = nextDay(z); } return P; };
   const itemKey = (k) => String(k).split(/[$.]/).pop().toLowerCase();
   // 「__$KeyPack」 풀기 — 짧은 열 이름만 되돌린다. 값은 그대로 둔다(규격 「95」 같은 값이 열 이름으로 바뀌면 안 된다)
   const unpackDeep = (o, d = 0) => {
@@ -698,7 +701,7 @@ try {
           capNote("I2 판매현황", n0);
           if (dom.length) take(dom, "판매현황 화면 표");
           if (hit) {
-            take(hit.L, "판매현황 첫 조회");
+            if (hit.L.length < 4900) take(hit.L, "판매현황 첫 조회");   // 5,000줄에 걸린 응답은 끝 전표가 잘렸을 수 있다
             // 같은 조회를 원하는 기간으로 — 요청 본문에 든 날짜가 딱 둘(시작·끝)일 때만, 한 달씩
             const DT = /(?<!\d)20\d{2}([-\/]?)\d{2}\1\d{2}(?!\d)/g, norm = (x) => x.replace(/\D/g, ""), uniq = [...new Set((hit.x.reqBody.match(DT) || []).map(norm))].sort();
             // 날짜가 세 가지 이상이거나 시작=끝이면 칸 이름(from/to · start/end)으로 가른다. 이름으로도 모르면 바꾸지 않는다
@@ -709,14 +712,34 @@ try {
               : named.includes(true) && named.includes(false) ? (a, z) => hit.x.reqBody.replace(NAMED, (_, h, w, x) => h + put(isTo(w) ? z : a, x)) : null;
             if (left().length && moved) {
               phase = 29;
-              for (let a = from; a <= to && T(1) > 0;) {
-                const me = new Date(Date.UTC(Number(a.slice(0, 4)), Number(a.slice(5, 7)), 0)).toISOString().slice(0, 10), z = me < to ? me : to;
-                if (left().some((s) => s.d >= a && s.d <= z)) {
-                  try { const t = await inPage(hit.x, moved(a, z), T(45000)), L = itemLists(t).sort((p, q) => q.length - p.length)[0] || [], all = Number((t.match(/"total_count":(\d+)/) || [])[1]);
-                    take(L, `판매현황 ${a}~${z}${all > L.length ? ` (전체 ${all}줄 중 일부)` : ""}`); if (!L.length) how.push(`  응답 ${t.length}자: ${t.slice(0, 250)}`); } catch (e) { how.push(`판매현황 ${a}~${z} 오류 ${e.message.slice(0, 80)}`); }
-                }
-                a = new Date(Date.parse(z) + 864e5).toISOString().slice(0, 10);
-              }
+              // 받는 길 둘 — ㉠ 잡아 둔 요청을 기간만 바꿔 다시 보내기  ㉡ ㉠이 거절되면 화면의 「검색(F8)」을 다시 누르고, 나가는 요청의 기간만 바꾸기
+              const where = new URL(hit.x.url).pathname, same = (u) => { try { return new URL(u).pathname === where; } catch { return false; } };
+              const byReplay = (a, z) => inPage(hit.x, moved(a, z), T(45000));
+              const byButton = async (a, z) => {
+                const turn = (route) => (route.request().method() === "POST" ? route.fallback({ postData: moved(a, z) }) : route.fallback());
+                await page.route((u) => same(u.href), turn);
+                try {
+                  let b2 = await find8();
+                  if (!b2) { const f3 = await findVisible(["button:has-text('Search(F3)')", "a:has-text('Search(F3)')", "[role=button]:has-text('Search(F3)')"]); if (f3) await tap(f3); b2 = await until(find8, T(8000), 300); }
+                  if (!b2) throw new Error("검색(F8) 단추가 다시 안 보임");
+                  const [r] = await Promise.all([page.waitForResponse((x) => same(x.url()) && x.request().method() === "POST", { timeout: Math.max(1, T(45000)) }), tap(b2)]);
+                  return unb64(await r.text());
+                } finally { await page.unroute((u) => same(u.href), turn).catch(() => {}); await page.unrouteAll({ behavior: "ignoreErrors" }).catch(() => {}); }
+              };
+              const month = async (via, a, z, depth = 0) => {
+                const t = await via(a, z), L = itemLists(t).sort((p, q) => q.length - p.length)[0] || [], all = Number((t.match(/"total_count"\s*:\s*(\d+)/) || [])[1]);
+                if (over) return;
+                if (!L.length && all !== 0) throw new Error(`응답 ${t.length}자: ${t.slice(0, 250)}`);
+                if (a < z && depth < 4 && (all >= 4900 || L.length >= 4900 || all > L.length + 20)) { const m = midDay(a, z); await month(via, a, m, depth + 1); await month(via, nextDay(m), z, depth + 1); return; }
+                if (L.some((r) => r.d && (r.d < a || r.d > z))) throw new Error("기간이 바뀌지 않은 응답");
+                take(L, `판매현황 ${a}~${z}${all > L.length ? ` (전체 ${all}줄)` : ""}`);
+              };
+              const todo = () => spans(from, to, 1).filter(([a, z]) => left().some((s) => s.d >= a && s.d <= z));
+              const run = async (via, name, list, wide) => { const q = [...list], bad = []; await Promise.all(Array.from({ length: wide }, async () => { while (q.length && T(1) > 0) { const [a, z] = q.shift(); try { await month(via, a, z); } catch (e) { bad.push([a, z]); if (!over) how.push(`${name} ${a}~${z} 오류 ${e.message.slice(0, 300)}`); } } })); return bad; };
+              // 첫 달 하나로 ㉠이 통하는지 보고, 통하면 나머지는 세 달씩 한꺼번에. 실패한 달은 ㉡으로
+              const first = todo().slice(0, 1); let bad = await run(byReplay, "다시 보내기", first, 1);
+              if (!bad.length) bad = await run(byReplay, "다시 보내기", todo().filter(([a]) => a !== first[0][0]), 3); else bad = todo();
+              if (bad.length && T(1) > 0) { how.push(`화면 검색으로 받기: ${bad.length}달`); await run(byButton, "화면 검색", bad, 1); }
             } else if (left().length) how.push(`판매현황 요청의 날짜가 ${uniq.length}가지라 기간을 못 바꿈`);
           }
         }
@@ -783,7 +806,7 @@ try {
     over = true; phase = 29;
     const rows = []; for (const [k, L] of got) { const s = want.get(k); for (const r of L) rows.push({ ...r, d: s.d, no: String(s.no), c: s.c }); }
     const miss = left();
-    steps.push({ name: "I5 품목 결과", note: miss.length ? `못 읽은 전표 ${miss.length}장` : "", text: `${Math.round((Date.now() - T1) / 1000)}초 · 전표 ${slips.length}장 중 ${got.size}장 · 품목 ${rows.length}줄\n${how.join("\n")}${blocked.length ? `\n막은 요청: ${[...new Set(blocked)].slice(0, 8).join(", ")}` : ""}\n못 읽은 전표: ${miss.slice(0, 40).map((s) => `${s.d}-${s.no}(${s.total})`).join(", ")}` });
+    steps.push({ name: "I5 품목 결과", note: miss.length ? `못 읽은 전표 ${miss.length}장` : "", text: `${Math.round((Date.now() - T1) / 1000)}초 · 전표 ${slips.length}장 중 ${got.size}장 · 품목 ${rows.length}줄\n못 읽은 전표: ${miss.slice(0, 40).map((s) => `${s.d}-${s.no}(${s.total})`).join(", ")}\n${how.join("\n")}${blocked.length ? `\n막은 요청: ${[...new Set(blocked)].slice(0, 8).join(", ")}` : ""}` });
     if (got.size < slips.length / 2) out.dump = cap.filter((x) => x.phase >= 21 && x.phase < 29 && !/fetch_entity|\.(js|css|png|gif|svg|woff2?)(\?|$)/i.test(x.url)).sort((a, b) => b.body.length - a.body.length).slice(0, 14).map((x) => ({ url: x.url, method: x.method, phase: x.phase, ct: x.ct, headers: JSON.stringify(x.headers), reqBody: x.reqBody.slice(0, 20000), body: x.body.slice(0, 600000) }));
     return got.size ? { rows, slips: slips.map((s) => ({ d: s.d, no: String(s.no), c: s.c, total: s.total })) } : { error: "전표의 품목 줄을 읽지 못했습니다 (주고받은 자료 기록을 보고 맞춰야 함)" };
   };
@@ -864,8 +887,16 @@ try {
   steps.push({ name: "6 목록 요청 내용", url: listReq.url, text: `기본 기간: ${dm ? `${dm[1]}/${dm[2]}/${dm[3]} ~ ${dm[4]}/${dm[5]}/${dm[6]}` : "못 찾음"}\n머리글: ${JSON.stringify(listReq.headers).slice(0, 600)}\n본문:\n${listReq.body.slice(0, 3200)}` });
   const today = new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10);
   const want = { from: /^\d{4}-\d{2}-\d{2}$/.test(job.from) ? job.from : new Date(Date.now() + 9 * 3600e3 - 6 * 864e5).toISOString().slice(0, 10), to: /^\d{4}-\d{2}-\d{2}$/.test(job.to) ? job.to : today };
+  // 이카운트는 한 번에 5,000장까지만 준다(전체 건수도 5001 로만 알려 준다 — 2026-12-22 실제) → 석 달씩 받고, 그래도 걸리면 반으로 나눈다
+  const listSpan = async (a, z) => {
+    const q = await fetchRange(a, z, dm, null, true); if (q.error) return { ...q, error: `${a}~${z}: ${q.error}` };
+    if (a < z && q.total != null && (q.total >= 5000 || q.rows.length + q.outside < q.total)) { const m = midDay(a, z); return joinList([await listSpan(a, m), await listSpan(nextDay(m), z)]); }
+    return q;
+  };
+  const joinList = (L) => L.find((q) => q.error) || { rows: L.flatMap((q) => q.rows), raws: L.flatMap((q) => q.raws), total: L.some((q) => q.total == null) ? null : L.reduce((t, q) => t + q.total, 0), outside: L.reduce((t, q) => t + q.outside, 0), keys: L[0].keys, how: L[0].how };
+  const listAll = async () => { const L = []; for (const [a, z] of spans(want.from, want.to, 3)) { const q = await listSpan(a, z); if (q.error) return q; L.push(q); } return joinList(L); };
   const res = job.mode !== "items" ? await fetchRange(want.from, want.to, dm)
-    : await within(fetchRange(want.from, want.to, dm, null, true), 90e3, "전표 목록 응답이 90초 넘게 오지 않았습니다").catch((e) => ({ error: e.message }));
+    : await within(listAll(), 120e3, "전표 목록 응답이 120초 넘게 오지 않았습니다").catch((e) => ({ error: e.message }));
   steps.push({ name: "7 기간 바꿔 받기", note: res.error || "", text: `요청 기간 ${want.from} ~ ${want.to}\n바꾼 곳: ${res.how || "-"}\n전체 건수(이카운트): ${res.total ?? "?"} · 받은 줄: ${res.rows ? res.rows.length : 0} · 합계: ${res.rows ? res.rows.reduce((t, r) => t + r.total, 0) : 0}\n기간 밖 줄: ${res.outside || 0}\n처음 3줄: ${JSON.stringify((res.rows || []).slice(0, 3))}\n마지막 3줄: ${JSON.stringify((res.rows || []).slice(-3))}\n원본 첫 줄 열 이름: ${res.keys || ""}` });
   if (res.error) await fail(res.error);
   if (job.mode === "items") {
@@ -875,13 +906,13 @@ try {
     if (!res.rows.length) await fail(`${want.from} ~ ${want.to} 에 이카운트 전표가 없습니다 — 품목은 그대로 두었습니다`);
     const asSlips = (q) => q.rows.map((x, i) => ({ d: x.d, no: x.no, c: x.c, total: x.total, raw: q.raws[i] }));
     // GitHub 로봇은 준비 시간까지 12분이면 끊긴다 — 시작 뒤 8분 30초에는 결과를 보내기 시작한다
-    const until1 = GH ? Math.min(Date.now() + 5 * 60e3, t0 + 510e3) : Date.now() + 6 * 60e3;
+    const until1 = GH ? Math.min(Date.now() + 390e3, t0 + 510e3) : Date.now() + 6 * 60e3;
     if (until1 - Date.now() < 60e3) await fail("로그인·인증에 시간이 오래 걸려 품목을 읽을 시간이 모자랐습니다 — 다시 눌러 주세요");
     const base = dm ? [`${dm[1]}-${dm[2]}-${dm[3]}`, `${dm[4]}-${dm[5]}-${dm[6]}`] : null;
     const r = await readItems(want.from, want.to, asSlips(res), until1, async () => { if (!base) return []; const q = await fetchRange(base[0], base[1], dm, null, true); return q.error ? [] : asSlips(q); });
     if (r.error) { out.itemsErr = r.error; await fail(r.error); }
     // 석 달씩 나눠 보낸다 — 2년치를 한 번에 보내면 서버가 버거울 수 있고, 한 묶음이 실패해도 나머지는 저장된다
-    const parts = []; for (let a = want.from; a <= want.to;) { const e = new Date(Date.UTC(Number(a.slice(0, 4)), Number(a.slice(5, 7)) + 2, 0)).toISOString().slice(0, 10), z = e < want.to ? e : want.to; parts.push([a, z]); a = new Date(Date.parse(z) + 864e5).toISOString().slice(0, 10); }
+    const parts = spans(want.from, want.to, 3);
     if (parts.length === 1) out.items = { from: want.from, to: want.to, rows: r.rows, slips: r.slips };
     else {
       const sum = { slips: 0, lines: 0, bad: 0, of: 0 }, errs = [];

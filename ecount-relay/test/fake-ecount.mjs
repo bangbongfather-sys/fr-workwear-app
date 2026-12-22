@@ -9,7 +9,7 @@
 import http from "node:http";
 
 export function startFake(opt = {}) {
-  const o = { port: 8791, twofa: true, smsDelay: 3000, noSms: false, homeDelay: 2000, homeBlankOnce: false, noWriteFilter: false, codes: ["111111", "654321"], noCode: false, noStockLink: false, stockDup: false, alsoStock: false, stockCovered: false, widgetDecoy: false, searchEnterOnly: false, menuTreeOnly: false, noMenuData: false, enterWrong: false, slowLoginJs: false, pwNotice: false, items: "", ...opt };
+  const o = { port: 8791, twofa: true, smsDelay: 3000, noSms: false, homeDelay: 2000, homeBlankOnce: false, noWriteFilter: false, codes: ["111111", "654321"], noCode: false, noStockLink: false, stockDup: false, alsoStock: false, stockCovered: false, widgetDecoy: false, searchEnterOnly: false, menuTreeOnly: false, noMenuData: false, enterWrong: false, slowLoginJs: false, pwNotice: false, items: "", cap: 0, repCap: 0, onceOnly: false, ...opt };
   const st = { push: null, ev: [], needs: 0, polls: 0, homeLoads: 0 };
   const TODAY = new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10);
   const addD = (d, k) => new Date(Date.parse(d) + k * 864e5).toISOString().slice(0, 10);
@@ -56,7 +56,7 @@ if(${o.searchEnterOnly}||${o.menuTreeOnly})return;setTimeout(function(){document
 function stock(){document.body.insertAdjacentHTML('beforeend','<h2>재고현황</h2><div id=sg></div>'); fetch('/ecount/ECAPI/SVC/ESZ/Inventory/GetListInventoryBalanceStatus',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({Request:{Data:{BASE_DATE:'${TODAY.replace(/-/g, "")}',PROD_CD:'',WH_CD:'',ZERO_FLAG:'N',PAGE_SIZE:50,PAGE_CURRENT:1}}})}).then(r=>r.text()).then(function(t){document.getElementById('sg').textContent=t.length+'자';});}
 function show(){document.body.insertAdjacentHTML('beforeend','<h2>판매조회</h2><div>2026/10/18 ~ 2026/12/17</div><button id=b onclick=go()>검색(F8)</button><div id=g></div>'); go();}
 function rep(){document.body.insertAdjacentHTML('beforeend','<h2>판매현황</h2><div id=rp></div>');setTimeout(function(){document.getElementById('rp').innerHTML='<button>라인별</button><button onclick="repgo()">검색(F8)</button><div id=rt></div>';},7000);}
-function repgo(){fetch('/ecount/ec56/api/v56app/action/page_report',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({q:{from:'${TODAY.slice(0, 7).replace("-", "")}01',to:'${TODAY.replace(/-/g, "")}'}})}).then(r=>r.json()).then(j=>{if(j.table)document.getElementById('rt').innerHTML=j.table;});}
+function repgo(){fetch('/ecount/ec56/api/v56app/action/page_report?p='+Math.random(),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({q:{from:'${TODAY.slice(0, 7).replace("-", "")}01',to:'${TODAY.replace(/-/g, "")}'}})}).then(r=>r.json()).then(j=>{if(j.table)document.getElementById('rt').innerHTML=j.table;});}
 function openSlip(d,n,h){fetch('/ecount/ec56/api/v56app/action/page',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({p:{trx_dt:d,trx_no:n,sid:h},param:JSON.stringify({k:d+'-'+n})})}).then(r=>r.text()).then(t=>{document.body.insertAdjacentHTML('beforeend','<div style="position:fixed;inset:0;background:#fff">판매입력(수정)<input autofocus><button onclick="fetch(\\'/ecount/slip-save\\',{method:\\'POST\\'})">저장(F8)</button></div>');});}
 function links(){fetch('/ecount/fake-links').then(r=>r.text()).then(t=>{document.getElementById('g').innerHTML=t;});}
 function go(){${o.items ? "setTimeout(links,1500);" : ""}fetch('/ecount/ECAPI/SVC/Common/SlipTransfer/GetListXFormSlipCommon?ec_req_sid=X',{method:'POST',headers:{'Content-Type':'application/json','X-Ec':'1'},body:JSON.stringify({Request:{Data:{BASE_DATE_FROM:'20261018',BASE_DATE_TO:'20261217',PAGE_SIZE:26,PAGE_CURRENT:1,FORM_TYPE:'SR030',WRITE_DATE_SELECT:'N',WRITE_DATE_DATECHK:0,WRITE_DATE_FROM:'',WRITE_DATE_TO:''}}})}).then(r=>r.json()).then(j=>{document.getElementById('g').textContent=j.Data.TotalCount+'건'})}
@@ -73,7 +73,8 @@ function go(){${o.items ? "setTimeout(links,1500);" : ""}fetch('/ecount/ECAPI/SV
       const ds = (x) => x["SELL.IO_DATE_NO"].slice(0, 10).replace(/\//g, "");
       const hit = ALL.filter((x) => ds(x) >= f && ds(x) <= t && (!wf || x._cd.replace(/-/g, "") === wf)).sort((a, b) => b["SELL.IO_DATE_NO"].localeCompare(a["SELL.IO_DATE_NO"]));
       const size = Math.min(r.PAGE_SIZE, 200), pg = r.PAGE_CURRENT;
-      return json(s, { Data: { TotalCount: hit.length, Data: hit.slice((pg - 1) * size, pg * size).map(({ _cd, ...x }) => x) }, Status: "200" });
+      if (o.cap && hit.length > o.cap) hit.length = o.cap + 1;   // 실제: 5,000장까지만 주고 전체 건수도 5001 로만 알려 준다
+      return json(s, { Data: { TotalCount: hit.length, Data: hit.slice((pg - 1) * size, Math.min(pg * size, o.cap || 1e9)).map(({ _cd, ...x }) => x) }, Status: "200" });
     }
     if (u.startsWith("/ecount/ECAPI/SVC/ESZ/Inventory/GetListInventoryBalanceStatus")) {
       const r = JSON.parse(await body(q)).Request.Data; st.ev.push(`stock-list ${r.PAGE_SIZE}/${r.PAGE_CURRENT}/${r.ZERO_FLAG}`); st.ev.push(`stock-base ${r.BASE_DATE}`);
@@ -94,11 +95,12 @@ function go(){${o.items ? "setTimeout(links,1500);" : ""}fetch('/ecount/ECAPI/SV
     if (u.startsWith("/ecount/slip-save")) { st.ev.push("SAVE"); return s.end("ok"); }
     if (u.startsWith("/ecount/ec56/api/v56app/action/page_report")) {
       const { q: r } = JSON.parse(await body(q)); st.ev.push(`report ${r.from}~${r.to}`);
+      if (o.onceOnly) { st.used = st.used || new Set(); if (st.used.has(u)) return json(s, { Status: 400, Error: "만료된 요청" }); st.used.add(u); }   // 같은 주소로 다시 보내면 거절
       const L = ALL.flatMap(itemsOf).filter((y) => y.dt >= r.from && y.dt <= r.to);
       if (o.items === "slip") return json(s, { Status: 200, Data: { msg: "없음" } });
       if (o.items === "dom") return json(s, { table: `<table><tr><th>일자-No.</th><th>품목명(규격)</th><th>수량</th><th>단가</th><th>공급가액</th><th>부가세</th><th>합계</th><th>거래처명</th></tr>${L.map((y) => `<tr><td>${y.dt.slice(0, 4)}/${y.dt.slice(4, 6)}/${y.dt.slice(6)} -${y.no}</td><td>${y.nm} [${y.sp}]</td><td>${y.qty}</td><td></td><td>${y.sup.toLocaleString()}</td><td>${y.vat.toLocaleString()}</td><td></td><td>${y.c}</td></tr>`).join("")}<tr><td colspan=8>총합계</td></tr></table>` });
       const N = (v) => `∬N:${Number(v).toFixed(10)}∬`;   // 실제 응답 모양(2026-12-22)
-      return json(s, { Status: 200, Data: { total_count: L.length, data: L.map((y) => ({ inv_s$data_dt_first: y.dt, inv_s$data_no_first: y.no, inv_m$prod_spec_nm: y.sp ? `${y.nm} [${y.sp}]` : y.nm, inv_m$qty: N(y.qty), inv_m$supply_amt: N(y.sup), inv_m$vat_amt: N(y.vat), inv_m$amt: N(y.sup + y.vat), inv_s$cust_nm: y.c, inv_m$data_dt: y.dt, inv_m$data_no: y.no, inv_s$data_dt: y.dt, inv_s$data_no: y.no })) } });
+      return json(s, { Status: 200, Data: { total_count: L.length, data: (o.repCap ? L.slice(0, o.repCap) : L).map((y) => ({ inv_s$data_dt_first: y.dt, inv_s$data_no_first: y.no, inv_m$prod_spec_nm: y.sp ? `${y.nm} [${y.sp}]` : y.nm, inv_m$qty: N(y.qty), inv_m$supply_amt: N(y.sup), inv_m$vat_amt: N(y.vat), inv_m$amt: N(y.sup + y.vat), inv_s$cust_nm: y.c, inv_m$data_dt: y.dt, inv_m$data_no: y.no, inv_s$data_dt: y.dt, inv_s$data_no: y.no })) } });
     }
     if (u.startsWith("/ecount/ec56/api/v56app/action/page")) {
       const r = JSON.parse(await body(q)); const x = ALL.find((y) => y.HID === r.p.sid); const y = itemsOf(x);
