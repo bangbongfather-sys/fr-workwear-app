@@ -30,6 +30,7 @@ import { upcomingPays, payLines } from "./worker-src/hr.js";
 import { handleVoicePublic, handleVoiceApp } from "./worker-src/voice.js";
 import { handleMeetingApi, handleMeetingCards, handleMeetingTranscribe } from "./worker-src/meeting.js";
 import { finRead } from "./worker-src/finance.js";
+import { salesItemsDay, salesProductsMonthly } from "./worker-src/salesitems.js";
 import { websalesPending, websalesPush, websalesRequest, websalesCancel, websalesBrief, websalesGhAuth, websalesAuthNeed, websalesAuthTake, websalesAuthGive, websalesAuthState } from "./worker-src/websales.js";
 import { handleFxApi } from "./worker-src/fx.js";
 import { newsFeed } from "./worker-src/news.js";
@@ -284,7 +285,7 @@ const app = {
         if (request.method === "POST") {
           let b = {}; try { b = await request.json(); } catch { return new Response(JSON.stringify({ ok: false, error: "본문을 읽지 못했습니다" }), { status: 400, headers: corsHeaders }); }
           const r = b && b.cancel ? await websalesCancel(env) : b && b.code != null ? await websalesAuthGive(env, b.code)
-            : await websalesRequest(env, { mode: "import", from: String(b.from || ""), to: String(b.to || ""), by: "app", only: b.via === "sms" ? "github" : "" });
+            : await websalesRequest(env, { mode: b.items ? "items" : "import", from: String(b.from || ""), to: String(b.to || ""), by: "app", only: b.via === "sms" ? "github" : "" });
           return new Response(JSON.stringify({ ...r, status: await websalesBrief(env) }), { headers: corsHeaders });
         }
         return new Response(JSON.stringify(await websalesBrief(env)), { headers: corsHeaders });
@@ -327,6 +328,15 @@ const app = {
       if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return new Response(JSON.stringify({ error: "day 날짜가 필요합니다" }), { status: 400, headers: corsHeaders });
       try { return new Response(JSON.stringify(await salesEntered(env, day)), { headers: corsHeaders }); }
       catch (e) { return new Response(JSON.stringify({ error: e?.message ?? String(e) }), { status: 500, headers: corsHeaders }); }
+    }
+    // 전표별 품목 줄 — ?day=YYYY-MM-DD (그날 전표들) / 품목별 월 매출 — ?from&to (3년까지)
+    if (url.pathname === "/api/sales/items" || url.pathname === "/api/sales/products") {
+      const ok = (d) => /^\d{4}-\d{2}-\d{2}$/.test(d || ""), g = (k) => url.searchParams.get(k) || "";
+      const day = url.pathname.endsWith("/items"), bad = (error) => new Response(JSON.stringify({ ok: false, error }), { status: 400, headers: corsHeaders });
+      if (day ? !ok(g("day")) : !ok(g("from")) || !ok(g("to")) || g("from") > g("to")) return bad("날짜가 필요합니다");
+      if (!day && Date.parse(g("to")) - Date.parse(g("from")) > 1100 * 864e5) return bad("한 번에 3년까지만 볼 수 있습니다");
+      try { return new Response(JSON.stringify(day ? await salesItemsDay(env, g("day")) : await salesProductsMonthly(env, g("from"), g("to"))), { headers: corsHeaders }); }
+      catch (e) { return new Response(JSON.stringify({ ok: false, error: e?.message ?? String(e) }), { status: 500, headers: corsHeaders }); }
     }
     if (url.pathname === "/api/sales") {
       const ok = (d) => /^\d{4}-\d{2}-\d{2}$/.test(d || "");
