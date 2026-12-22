@@ -76,6 +76,23 @@ export async function salesItemsImport(env, { from, to, rows, slips } = {}) {
   return { ok: true, ...entry, of: list.length, badList: chk.bad.slice(0, 20) };
 }
 
+// 「같은 제품 묶기」에서 사람이 고른 것 — /frw_sales_prod_groups/<키> = { n, to, at }.  품목 자료는 건드리지 않고 보여 줄 때만 쓴다
+//   n = "품목 이름" → to: "=" 따로 보기 · "묶음 이름" 그 묶음에 넣기 / n = "~묶음 이름" → to: 다른 묶음에 통째로 넣기 · "" 넣지 않기(기본으로 묶이던 것을 풀 때)
+const GROUPS = "/frw_sales_prod_groups";
+const groupKey = (t) => t.replace(/[%.$#\[\]\/\x00-\x1f\x7f]/g, (c) => "%" + c.charCodeAt(0).toString(16).padStart(2, "0"));
+export async function prodGroups(env) { const o = {}; for (const x of listOf(await get(env, GROUPS))) if (x && x.n) o[x.n] = String(x.to ?? ""); return o; }
+export async function prodGroupsSet(env, set) {
+  const E = Object.entries(set && typeof set === "object" && !Array.isArray(set) ? set : {}), patch = {};
+  if (!E.length || E.length > 50) return { ok: false, error: "바꿀 품목이 없거나 너무 많습니다" };
+  for (const [name, to] of E) {
+    if (!name.trim() || name.length > 160 || (to !== null && (typeof to !== "string" || to.length > 160))) return { ok: false, error: "품목 이름이 잘못됐습니다" };
+    patch[groupKey(name)] = to === null ? null : { n: name, to, at: kstNow() };   // null = 사람이 고른 것을 지우고 기본으로
+  }
+  const r = await fetch(url(GROUPS, env.FIREBASE_DB_SECRET, "print=silent"), { method: "PATCH", body: JSON.stringify(patch) });
+  if (!r.ok) throw new Error(`묶음 저장 실패 (Firebase ${r.status})`);
+  return { ok: true, groups: await prodGroups(env) };
+}
+
 // 전표 상세 — 하루치(그날 전표들의 품목 줄)
 export async function salesItemsDay(env, d) {
   const o = await get(env, `${ITEMS}/${d}`);
@@ -93,7 +110,7 @@ export function splitItem(name, spec) {
 //   products: [ { name, code, m: { "YYYY-MM": [수량, 금액] }, z: { 사이즈: { "YYYY": [수량, 금액] } }, c: { 거래처: { "YYYY": [수량, 금액] } } } ]
 //   months:   { "YYYY-MM": { s: 전표 합계, i: 품목으로 풀린 금액, n: 전표 수, k: 품목이 있는 전표 수 } }  — 품목 자료가 다 들어왔는지
 export async function salesProductsMonthly(env, from, to) {
-  const [items, slips, meta] = await Promise.all([get(env, ITEMS, range(from, to)), get(env, SALES, range(from, to)), get(env, IMETA).catch(() => null)]);
+  const [items, slips, groups, meta] = await Promise.all([get(env, ITEMS, range(from, to)), get(env, SALES, range(from, to)), prodGroups(env).catch(() => null), get(env, IMETA).catch(() => null)]);
   const P = new Map(), months = {};
   const mo = (d) => { const k = d.slice(0, 7); return (months[k] = months[k] || { s: 0, i: 0, n: 0, k: 0 }); };
   const add = (o, k, q, a) => { const c = (o[k] = o[k] || [0, 0]); c[0] += q; c[1] += a; };
@@ -122,5 +139,5 @@ export async function salesProductsMonthly(env, from, to) {
     else for (const [r, t] of lines) put(d, { c: r.c, t, l: [{ code: r.code, name: r.name, spec: r.spec, qty: r.qty, total: t }] });
   }
   const imports = listOf(meta && meta.imports);
-  return { ok: true, from, to, products: [...P.values()], months, last: imports.length ? imports[imports.length - 1] : null };
+  return { ok: true, from, to, products: [...P.values()], groups, months, last: imports.length ? imports[imports.length - 1] : null };
 }

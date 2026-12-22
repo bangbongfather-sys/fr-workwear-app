@@ -21371,20 +21371,30 @@ function SlipItems({ day, no, total, stamp, onProduct }) {
   </>);
 }
 // 같은 제품 묶기 — 이름에서 「연도」만 다른 품목을 한 제품으로 본다: 「방염 하계 남방(2026)」 = 「방염 하계 남방」, 「(melange2024)」 = 「(melange)」.
-//   (블루)·(건빵)·(주머니)처럼 연도가 아닌 말은 다른 제품으로 둔다. 송장번호·화물·퀵 줄은 「택배·운송」 하나로 모은다. 저장된 자료는 그대로 — 보여 줄 때만 묶는다
+//   (건빵)·(주머니)처럼 연도가 아닌 말은 다른 제품으로 둔다. 사람이 묶거나 떼어 낸 것(ov)은 서버에 저장돼 모든 기기에서 같다 — 뜻은 worker-src/salesitems.js prodGroups. 송장번호·화물·퀵 줄은 「택배·운송」 하나로 모은다. 저장된 자료는 그대로 — 보여 줄 때만 묶는다
 const PROD_SHIP = "택배·운송";
 const PROD_SHIP_RE = /^(로젠|로\s*\d|(대신|경동|한진|롯데|우체국|CJ|건영|일양)\s*(택배|화물)|대한통운|퀵|택배|화물|용차|[\d-]{10,}$)/i;
 const prodGroupName = (name) => {
   const t = String(name || "").trim(); if (PROD_SHIP_RE.test(t)) return PROD_SHIP;
   return t.replace(/\s*\(\s*20\d{2}\s*(년(형|식)?)?\s*\)/g, "").replace(/([A-Za-z가-힣])[\s_-]*20\d{2}(?=\s*\))/g, "$1").replace(/\s+/g, " ").trim() || t;
 };
-function groupProducts(list) {
+const PROD_SAME = { "방염 동계 솜점퍼(블루)": "방염 동계 솜점퍼" };   // 이름은 다르지만 같은 제품 (대표님 확인 2026-12-22)
+const prodGKey = (t) => String(t).replace(/\s/g, "").toLowerCase();
+// 이름 → { base: 처음 속한 묶음 이름, title: 마지막 묶음 이름 } — 따로 보기로 떼어 낸 품목은 { alone: true }
+function prodGroupOf(name, ov) {
+  const o = ov[name]; if (o === "=") return { alone: true };
+  const base = o || prodGroupName(name); let title = base;
+  for (let i = 0; i < 6; i++) { const t = ov["~" + title] ?? PROD_SAME[title]; if (!t || t === title) break; title = t; }
+  return { base, title };
+}
+function groupProducts(list, ov = {}) {
   const G = new Map();
-  for (const p of list) { const n = prodGroupName(p.name), key = n.replace(/\s/g, "").toLowerCase(); (G.get(key) || G.set(key, { n, parts: [] }).get(key)).parts.push(p); }
+  for (const p of list) { const g = prodGroupOf(p.name, ov), key = g.alone ? "=" + p.name : prodGKey(g.title); (G.get(key) || G.set(key, { n: g.title || p.name, alone: !!g.alone, parts: [] }).get(key)).parts.push({ ...p, base: g.base }); }
   const plus = (o, k, v) => { const c = (o[k] = o[k] || [0, 0]); c[0] += v[0]; c[1] += v[1]; };
-  return [...G.values()].map(({ n, parts }) => {
-    if (parts.length === 1 && n !== PROD_SHIP) return parts[0];
-    const g = { name: n, code: parts.map(p => p.code).filter(Boolean).slice(0, 30).join(" "), m: {}, z: {}, c: {}, parts };
+  const solo = new Set([...G.values()].filter(g => g.parts.length === 1).map(g => g.parts[0].name));
+  return [...G.values()].map(({ n, alone, parts }) => {
+    if (parts.length === 1 && n !== PROD_SHIP) return { ...parts[0], title: n, alone, parts };
+    const g = { name: solo.has(n) ? `${n} (묶음)` : n, title: n, code: parts.map(p => p.code).filter(Boolean).slice(0, 30).join(" "), m: {}, z: {}, c: {}, parts };
     for (const p of parts) {
       for (const [ym, v] of Object.entries(p.m)) plus(g.m, ym, v);
       for (const [k, ys] of Object.entries(p.z)) { const z = n === PROD_SHIP ? "-" : k.replace(/^0+(?=\d)/, ""); for (const [y, v] of Object.entries(ys)) plus((g.z[z] = g.z[z] || {}), y, v); }   // 「095」와 「95」는 같은 사이즈
@@ -21393,6 +21403,17 @@ function groupProducts(list) {
     return g;
   });
 }
+// 두 줄(묶음이든 한 품목이든)을 한 제품으로 — into 쪽 이름을 쓴다. 돌려주는 값을 그대로 저장한다
+function prodMergeSet(into, add) {
+  const set = {}; let title = into.title;
+  if (into.alone && !add.alone) { title = add.title; set[into.parts[0].name] = title; return set; }
+  if (into.alone) { const x = into.parts[0].name; title = prodGKey(x) === prodGKey(prodGroupName(x)) ? `${x} 묶음` : x; set[x] = title; }
+  if (add.alone) set[add.parts[0].name] = title; else set["~" + add.title] = title;
+  return set;
+}
+// 묶음에서 떼기 — 통째로 들어온 다른 묶음이면 그 묶음째, 아니면 그 이름 하나만
+const prodSplitSet = (row, p) => (p.base && p.base !== row.title ? { ["~" + p.base]: "" } : { [p.name]: "=" });
+let _prodOv = null;   // 사람이 고른 묶음 — 어느 해를 보든 같은 것을 쓴다
 // 「품목」 탭 — 연도별로 품목마다 월 매출(금액·수량)을 견주고, 품목을 누르면 달별 추이·사이즈·거래처를 본다
 const _salesProdCache = {};   // "해" → { at, stamp, data }
 function ProductSales({ today, stamp, focus, focusYear, onFocus, onOpenMonth }) {
@@ -21404,6 +21425,10 @@ function ProductSales({ today, stamp, focus, focusYear, onFocus, onOpenMonth }) 
   const [unit, setUnit] = useState(() => { try { return localStorage.getItem("frw_sales_prod_unit") || "amt"; } catch { return "amt"; } });
   const pickUnit = (u) => { setUnit(u); try { localStorage.setItem("frw_sales_prod_unit", u); } catch {} };
   const [grp, setGrp] = useState(() => { try { return localStorage.getItem("frw_sales_prod_group") !== "0"; } catch { return true; } });   // 같은 제품 묶기
+  const [ov, setOv] = useState(() => _prodOv || {});
+  const [ovBusy, setOvBusy] = useState(false);
+  const [addQ, setAddQ] = useState(null);   // 「다른 품목 묶기」 검색어 (null = 닫힘)
+  useEffect(() => { setAddQ(null); }, [focus, year]);
   const [q, setQ] = useState("");
   const [limit, setLimit] = useState(40);
   const [st, setSt] = useState({ load: true });
@@ -21415,7 +21440,7 @@ function ProductSales({ today, stamp, focus, focusYear, onFocus, onOpenMonth }) 
     if (tick === 0 && c && c.stamp === stamp && Date.now() - c.at < 10 * 60e3) { setSt({ data: c.data, year }); return; }
     let dead = false; setSt(p => (p.data && p.year === year ? p : { load: true }));   // 같은 해를 다시 받을 때는 보던 화면을 그대로 두고 뒤에서 바꾼다
     fetch(`/api/sales/products?from=${year - 1}-01-01&to=${year}-12-31`, { cache: "no-store" }).then(r => r.json())
-      .then(j => { if (dead) return; if (!j || !j.ok) { setSt({ err: (j && j.error) || "불러오지 못했어요" }); return; } _salesProdCache[year] = { at: Date.now(), stamp, data: j }; setSt({ data: j, year }); })
+      .then(j => { if (dead) return; if (!j || !j.ok) { setSt({ err: (j && j.error) || "불러오지 못했어요" }); return; } _salesProdCache[year] = { at: Date.now(), stamp, data: j }; if (j.groups) { _prodOv = j.groups; setOv(j.groups); } setSt({ data: j, year }); })
       .catch(() => { if (!dead) setSt({ err: "불러오지 못했어요" }); });
     return () => { dead = true; };
   }, [year, stamp, tick]);
@@ -21431,12 +21456,12 @@ function ProductSales({ today, stamp, focus, focusYear, onFocus, onOpenMonth }) 
   const prevState = !months.some(m => got(`${year - 1}-${m}`)) ? "none" : months.some(m => part(`${year - 1}-${m}`)) ? "part" : "full";
   const rows = React.useMemo(() => {
     if (!D) return [];
-    return (grp ? groupProducts(D.products) : D.products).map(p => {
+    return (grp ? groupProducts(D.products, ov) : D.products).map(p => {
       const cur = months.map(m => (p.m[`${year}-${m}`] || [0, 0])), prv = months.map(m => (p.m[`${year - 1}-${m}`] || [0, 0]));
       const s = (xs, i) => xs.reduce((a, x) => a + x[i], 0);
       return { ...p, cur, prv, q0: s(cur, 0), a0: s(cur, 1), q1: s(prv, 0), a1: s(prv, 1) };
     });
-  }, [D, year, grp]);
+  }, [D, year, grp, ov]);
   const partSum = (p, y) => months.reduce((a, m) => { const x = p.m[`${y}-${m}`] || [0, 0]; return [a[0] + x[0], a[1] + x[1]]; }, [0, 0]);
   const val = (r) => unit === "amt" ? r.a0 : r.q0;
   const qq = q.trim().toLowerCase();
@@ -21449,8 +21474,22 @@ function ProductSales({ today, stamp, focus, focusYear, onFocus, onOpenMonth }) 
   const missPrev = months.map(m => `${year - 1}-${m}`).filter(part);
   const missSlips = missYms.reduce((a, ym) => a + Math.max(0, mon[ym].n - mon[ym].k), 0);
   const cur = focus ? rows.find(r => r.name === focus) || rows.find(r => (r.parts || []).some(p => p.name === focus)) || null : null;
+  // 묶거나 떼어 낸 것을 서버에 저장하고, 저장된 대로 다시 그린다
+  const saveOv = async (set, keep, msg) => {
+    if (ovBusy) return; setOvBusy(true);
+    try {
+      const j = await (await fetch("/api/sales/products/groups", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ set }) })).json();
+      if (!j || !j.ok || !j.groups) throw new Error((j && j.error) || "서버 응답이 이상해요");
+      _prodOv = j.groups; setOv(j.groups); setAddQ(null); if (keep) onFocus(keep); showToast(msg, "success");
+    } catch (e) { showToast(`저장하지 못했어요 — ${e.message}`, "error"); }
+    setOvBusy(false);
+  };
+  const splitPart = (row, p) => {
+    const set = prodSplitSet(row, p), whole = Object.keys(set)[0][0] === "~", out = whole ? row.parts.filter(x => x.base === p.base) : [p], rest = row.parts.find(x => !out.includes(x));
+    saveOv(set, rest ? rest.name : p.name, `「${p.name}」${out.length > 1 ? ` 등 ${out.length}가지` : ""}을 따로 보여요`);
+  };
   // 묶기를 끄면 묶음 이름은 목록에 없다 — 펼쳐 둔 것이 있으면 그 안에서 가장 많이 팔린 이름으로 옮긴다
-  const pickGrp = (on) => { setGrp(on); setLimit(40); try { localStorage.setItem("frw_sales_prod_group", on ? "1" : "0"); } catch {} if (!on && cur && cur.parts) onFocus([...cur.parts].sort((a, b) => partSum(b, year)[1] - partSum(a, year)[1])[0].name); };
+  const pickGrp = (on) => { setGrp(on); setLimit(40); try { localStorage.setItem("frw_sales_prod_group", on ? "1" : "0"); } catch {} setAddQ(null); if (!on && cur && cur.parts) onFocus([...cur.parts].sort((a, b) => partSum(b, year)[1] - partSum(a, year)[1])[0].name); };
   const btn = (on) => ({ height: 32, padding: "0 12px", borderRadius: 8, border: "1px solid var(--border)", background: on ? "var(--accent-tonal)" : "var(--surface)", color: on ? "var(--accent-strong)" : "var(--text2)", fontSize: 12, fontWeight: 700, cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap" });
   const head = (
     <div className="section-header" style={{ flexWrap: "wrap", gap: 8 }}>
@@ -21461,7 +21500,7 @@ function ProductSales({ today, stamp, focus, focusYear, onFocus, onOpenMonth }) 
         <select value={year} onChange={e => { setYear(Number(e.target.value)); setLimit(40); }} aria-label="연도" style={{ height: 32, width: "auto", flex: "0 0 auto", padding: "0 8px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--surface)", color: "var(--text1)", fontSize: 14, fontWeight: 800, fontFamily: "inherit", cursor: "pointer" }}>
           {Array.from({ length: 6 }, (_, i) => thisY - i).map(y => <option key={y} value={y}>{y}년</option>)}
         </select>
-        <button type="button" aria-pressed={grp} data-prod-group onClick={() => pickGrp(!grp)} title="이름에서 연도만 다른 품목을 한 줄로 합쳐 봐요. 송장번호·화물·퀵은 「택배·운송」으로 모아요." style={{ ...btn(grp), display: "inline-flex", alignItems: "center", gap: 5 }}>{grp && <Icon name="check" size={12}/>}같은 제품 묶기</button>
+        <button type="button" aria-pressed={grp} data-prod-group onClick={() => pickGrp(!grp)} title="같은 제품을 한 줄로 합쳐 봐요 — 연도만 다른 이름은 저절로, 다른 이름은 품목을 눌러 직접 묶거나 떼어요. 송장번호·화물·퀵은 「택배·운송」으로 모아요." style={{ ...btn(grp), display: "inline-flex", alignItems: "center", gap: 5 }}>{grp && <Icon name="check" size={12}/>}같은 제품 묶기</button>
         <button type="button" aria-pressed={unit === "amt"} onClick={() => pickUnit("amt")} style={btn(unit === "amt")}>금액</button>
         <button type="button" aria-pressed={unit === "qty"} onClick={() => pickUnit("qty")} style={btn(unit === "qty")}>수량</button>
       </div>
@@ -21520,11 +21559,32 @@ function ProductSales({ today, stamp, focus, focusYear, onFocus, onOpenMonth }) 
         <div className="section-header" style={{ gap: 8 }}><span className="section-header-title" style={{ minWidth: 0, overflowWrap: "anywhere" }}>{cur.name}</span>
           <button type="button" onClick={() => onFocus(null)} aria-label="품목 상세 닫기" style={{ marginLeft: "auto", border: "none", background: "transparent", color: "var(--text3)", cursor: "pointer", padding: 6, display: "inline-flex" }}><Icon name="close" size={16}/></button></div>
         <div style={{ fontSize: 13, color: "var(--text2)", marginBottom: 10 }}>{year}년 <b style={{ color: "var(--text1)" }}>{fmtQty(cur.q0)}개 · {W(cur.a0)}원</b> · {year - 1}년 {prevState === "none" ? "품목 자료 없음" : `${fmtQty(cur.q1)}개 · ${W(cur.a1)}원${prevState === "part" ? "(들어온 달만)" : ""}`}{growth(cur) != null ? <> · 전년 대비 {pctEl(growth(cur))}</> : null}{cur.q0 > 0 ? ` · 개당 평균 ${W(cur.a0 / cur.q0)}원(부가세 포함)` : ""}</div>
-        {cur.parts && cur.parts.length > 1 && (() => {   // 무엇을 묶었는지 그대로 보여 준다
-          const L = cur.parts.map(p => ({ n: p.name, a: partSum(p, year), b: partSum(p, year - 1) })).sort((x, y) => (y.a[1] + y.b[1]) - (x.a[1] + x.b[1]));
-          return <div data-prod-parts style={{ fontSize: 12.5, color: "var(--text2)", background: "var(--surface2)", borderRadius: 10, padding: "8px 12px", marginBottom: 12, lineHeight: 1.6 }}><b style={{ color: "var(--text1)" }}>묶은 이름 {W(L.length)}가지</b>
-            {L.slice(0, 6).map(x => <div key={x.n} style={{ display: "flex", flexWrap: "wrap", gap: "0 10px", justifyContent: "space-between" }}><span style={{ minWidth: 0, overflowWrap: "anywhere" }}>{x.n}</span><span style={{ color: "var(--text3)", fontVariantNumeric: "tabular-nums" }}>{year}년 {U(x.a[k])} · {year - 1}년 {U(x.b[k])}</span></div>)}
-            {L.length > 6 && <div style={{ color: "var(--text3)" }}>외 {W(L.length - 6)}가지</div>}</div>;
+        {grp && cur.parts && (() => {   // 무엇을 묶었는지 그대로 보여 주고, 여기서 떼거나 더 묶는다
+          const ship = cur.title === PROD_SHIP, many = cur.parts.length > 1;
+          const L = cur.parts.map(p => ({ p, n: p.name, a: partSum(p, year), b: partSum(p, year - 1) })).sort((x, y) => (y.a[1] + y.b[1]) - (x.a[1] + x.b[1]));
+          const link = { border: "none", background: "none", padding: "6px 0", color: "var(--accent-strong)", fontWeight: 700, fontSize: 12.5, cursor: ovBusy ? "default" : "pointer", fontFamily: "inherit", whiteSpace: "nowrap", opacity: ovBusy ? 0.5 : 1 };
+          const back = cur.alone ? cur.parts[0].name : ov["~" + cur.title] === "" && PROD_SAME[cur.title] ? "~" + cur.title : "";   // 떼어 낸 것을 원래대로 돌릴 자리
+          const aq = (addQ || "").trim().toLowerCase();
+          const cand = addQ == null ? [] : rows.filter(r => r !== cur && r.title !== PROD_SHIP && (!aq || searchHit(aq, r.name, ...(r.parts || []).map(p => p.name)))).sort((a, b) => (b.a0 + b.a1) - (a.a0 + a.a1)).slice(0, 8);
+          return <div data-prod-parts style={{ fontSize: 12.5, color: "var(--text2)", background: "var(--surface2)", borderRadius: 10, padding: "8px 12px", marginBottom: 12, lineHeight: 1.6 }}>
+            {many && <b style={{ color: "var(--text1)" }}>묶은 이름 {W(L.length)}가지</b>}
+            {many && L.slice(0, ship ? 6 : 40).map(x => <div key={x.n} style={{ display: "grid", gridTemplateColumns: ship ? "minmax(0,1fr)" : "minmax(0,1fr) auto", gap: "0 12px", alignItems: "center" }}>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "0 10px", justifyContent: "space-between", minWidth: 0 }}><span style={{ minWidth: 0, overflowWrap: "anywhere" }}>{x.n}</span><span style={{ color: "var(--text3)", fontVariantNumeric: "tabular-nums" }}>{year}년 {U(x.a[k])} · {year - 1}년 {U(x.b[k])}</span></div>
+              {!ship && <button type="button" data-prod-split disabled={ovBusy} onClick={() => splitPart(cur, x.p)} title="이 묶음에서 떼어 따로 보기" style={link}>분리</button>}
+            </div>)}
+            {ship && L.length > 6 && <div style={{ color: "var(--text3)" }}>외 {W(L.length - 6)}가지</div>}
+            {!ship && <div style={{ display: "flex", gap: 14, flexWrap: "wrap", alignItems: "center" }}>
+              {back && <button type="button" data-prod-rejoin disabled={ovBusy} onClick={() => saveOv({ [back]: null }, cur.parts[0].name, `「${cur.parts[0].name}」을 원래 묶음으로 되돌렸어요`)} style={link}>원래 묶음으로 되돌리기</button>}
+              <button type="button" data-prod-add aria-expanded={addQ != null} disabled={ovBusy} onClick={() => setAddQ(v => (v == null ? "" : null))} style={link}>{addQ != null ? "닫기" : "+ 다른 품목도 같은 제품으로 묶기"}</button>
+            </div>}
+            {addQ != null && <div style={{ paddingBottom: 4 }}>
+              <input type="text" autoFocus value={addQ} onChange={e => setAddQ(e.target.value)} placeholder="묶을 품목 이름 검색" aria-label="묶을 품목 이름 검색" style={{ width: "100%", height: 36, padding: "0 10px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--surface)", color: "var(--text1)", fontSize: 14, fontFamily: "inherit", boxSizing: "border-box" }}/>
+              {cand.map(r => <button key={r.name} type="button" data-prod-cand disabled={ovBusy} onClick={() => saveOv(prodMergeSet(cur, r), cur.parts[0].name, `「${r.name}」을 같은 제품으로 묶었어요 — 「분리」로 되돌릴 수 있어요`)}
+                style={{ width: "100%", display: "flex", flexWrap: "wrap", gap: "0 10px", justifyContent: "space-between", padding: "8px 4px", border: "none", borderBottom: "1px solid var(--divider)", background: "transparent", color: "var(--text1)", fontSize: 13, textAlign: "left", cursor: "pointer", fontFamily: "inherit" }}>
+                <span style={{ minWidth: 0, overflowWrap: "anywhere", fontWeight: 600 }}>{r.name}</span><span style={{ color: "var(--text3)", fontVariantNumeric: "tabular-nums" }}>{year}년 {W(r.a0)}원 · {year - 1}년 {W(r.a1)}원</span></button>)}
+              {cand.length === 0 && <div style={{ padding: "8px 4px", color: "var(--text3)" }}>맞는 품목이 없어요.</div>}
+            </div>}
+          </div>;
         })()}
         <div style={{ display: "grid", gridTemplateColumns: "repeat(12, minmax(0, 1fr))", gap: slim ? 3 : 8, height: 160, alignItems: "end" }}>
           {months.map((mm, i) => { const ym = `${year}-${mm}`; return (
