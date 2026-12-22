@@ -23,7 +23,7 @@ import { fileURLToPath } from "node:url";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 
-const VERSION = "2026-12-22-items";
+const VERSION = "2026-12-22-items2";
 // 기다리는 시간(시험 때만 줄인다): 인증번호 기다림 횟수(1.5초마다), 첫 화면 「판매조회」 기다림(ms)
 const AUTH_POLLS = Number(process.env.NJ_AUTH_POLLS) || 176, HOME_WAIT = Number(process.env.NJ_HOME_WAIT) || 40000;
 const GH = !!process.env.GITHUB_ACTIONS;   // GitHub Actions 에서 도는 중
@@ -213,6 +213,7 @@ async function fetchRange(from, to, dm, tweak = null, keepRaw = false) {
     if (/^[A-Za-z0-9+/=\s]{40,}$/.test(raw.slice(0, 200))) { try { raw = Buffer.from(raw, "base64").toString("utf8"); } catch {} }
     let j; try { j = JSON.parse(raw); } catch { return { error: `목록 응답을 읽지 못했습니다 (${st}): ${raw.slice(0, 200)}`, how: how.join(", ") }; }
     const D = j && j.Data; const list = (D && Array.isArray(D.Data)) ? D.Data : [];
+    if (keepRaw && !(D && Array.isArray(D.Data))) return { error: `목록 응답에 전표 자료가 없습니다 (${st})`, how: how.join(", ") };   // 품목 읽기 — 「전표 0장」과 오류 응답을 헷갈리면 저장해 둔 품목이 지워진다
     if (D && D.TotalCount != null) total = Number(D.TotalCount);
     if (pg === 1 && list[0]) keys = Object.keys(list[0]).join(", ").slice(0, 600);
     for (const x of list) {
@@ -652,32 +653,45 @@ try {
     } catch {} }
     return best;
   };
-  const inPage = (c, b) => page.evaluate(async ({ url, method, headers, b }) => { const r = await fetch(url, { method, headers, body: method === "GET" ? undefined : b, credentials: "include" }); return await r.text(); }, { url: c.url, method: c.method, headers: c.headers, b }).then(unb64);
-  const readItems = async (from, to, slips, deadline) => {
+  const within = (pr, ms, why) => { let t; return Promise.race([pr, new Promise((_, no) => { t = setTimeout(() => no(new Error(why)), Math.max(0, ms)); })]).finally(() => clearTimeout(t)); };
+  const inPage = (c, b, ms = 25000) => within(page.evaluate(async ({ url, method, headers, b, ms }) => { const r = await fetch(url, { method, headers, body: method === "GET" ? undefined : b, credentials: "include", signal: AbortSignal.timeout(ms) }); return await r.text(); }, { url: c.url, method: c.method, headers: c.headers, b, ms }), ms + 3000, "응답이 늦어 건너뜀").then(unb64);
+  // 응답이 「어느 전표의 것」인지 — 같은 묶음에 든 날짜+번호를 모두 모은다 ("2026-12-22|7")
+  const slipIds = (body) => { const S = new Set(); let j; try { j = JSON.parse(body); } catch { return S; }
+    const walk = (o, d) => { if (typeof o === "string" && d < 30 && o.length > 200 && /^[\[{]/.test(o)) { try { o = unpackDeep(JSON.parse(o)); } catch { return; } } if (!o || typeof o !== "object" || d > 30) return;
+      if (!Array.isArray(o)) { const r = toItem(o); if (r.d && r.no) S.add(`${r.d}|${r.no}`); } for (const v of Object.values(o)) if (v && (typeof v === "object" || typeof v === "string")) walk(v, d + 1); };
+    walk(unpackDeep(j), 0); return S; };
+  // from~to 의 전표(slips)에 나간 품목 줄. sampleSlips() = 판매조회 화면이 기본으로 보여 주는 기간의 전표 목록(요청 기간이 지난달이어도 화면에는 최근 전표가 보인다)
+  const readItems = async (from, to, slips, deadline, sampleSlips) => {
     const T1 = Date.now(), how = [], got = new Map(), key = (d, no) => `${d}|${Number(no) || no}`;
     const want = new Map(slips.map((s) => [key(s.d, s.no), s]));
     // 전표마다 합이 맞는 것만 채택
     const take = (rows, via) => {
       const by = new Map(); for (const r of rows) { const k = key(r.d, r.no); if (want.has(k) && !got.has(k)) (by.get(k) || by.set(k, []).get(k)).push(r); }
-      let n = 0; for (const [k, L] of by) { const s = want.get(k); if (Math.round(L.reduce((t, x) => t + x.total, 0) - s.total) === 0) { got.set(k, L); n++; } }
+      // 0원 전표는 금액을 못 읽은 줄도 「합계 0」으로 맞아 보인다 — 같은 자료에서 금액 있는 전표가 하나라도 맞았을 때만 믿는다
+      let n = 0; for (const zero of [false, true]) for (const [k, L] of by) { const s = want.get(k); if (!s.total !== zero || (zero && !n)) continue; if (Math.round(L.reduce((t, x) => t + x.total, 0) - s.total) === 0) { got.set(k, L); n++; } }
       how.push(`${via}: ${rows.length}줄 · 전표 ${by.size}장 중 합계 맞음 ${n}`); return n;
     };
     const left = () => slips.filter((s) => !got.has(key(s.d, s.no)));
     // 저장·삭제로 보이는 요청은 보내지 않는다 — 전표를 여는 화면이 「판매입력(수정)」이라 만일을 막아 둔다
     const blocked = [];
     const guard = (route) => { const q = route.request(); let p = ""; try { p = new URL(q.url()).pathname; } catch {} if (q.method() !== "GET" && /(save|insert|delete|remove|update|modify|create|confirm|copy|send)[^/]*$/i.test(p)) { blocked.push(p); return route.abort(); } return route.continue(); };
-    await page.route("**/*", guard);
-    try {
+    await browser.route("**/*", guard);   // 새 창까지 모두 · 브라우저를 닫을 때까지 풀지 않는다
+    let over = false; const T = (ms) => (over ? 0 : Math.max(0, Math.min(ms, deadline - Date.now())));   // 기다림은 남은 시간까지만
+    const work = async () => {
       // ① 판매현황 라인별
-      try {
-        phase = 20; const m = await openMenu("판매현황");
-        const find8 = () => findVisible(["button:has-text('검색(F8)')", "a:has-text('검색(F8)')", "[role=button]:has-text('검색(F8)')"]);
-        const b = await until(async () => (await labelAt("라인별")()) && (await find8()), 40000, 400);
+      if (T(1e9) > 75000) try {
+        phase = 20;
+        // 앞서 연 판매조회 화면에도 「검색(F8)」이 있다 — 지금 있는 단추에 표시해 두고, 새로 생긴 단추만 누른다
+        const F8 = ["button:has-text('검색(F8)')", "a:has-text('검색(F8)')", "[role=button]:has-text('검색(F8)')"];
+        for (const f of page.frames()) for (const q of F8) try { await f.locator(q).evaluateAll((L) => L.forEach((e) => { e.njOld = true; })); } catch {}
+        const m = await openMenu("판매현황");
+        const find8 = async () => { for (const f of page.frames()) for (const q of F8) try { const l = f.locator(q); for (let i = (await l.count()) - 1; i >= 0; i--) { const el = l.nth(i); if (await el.isVisible() && !(await el.evaluate((e) => !!e.njOld))) return el; } } catch {} return null; };
+        const b = await until(async () => (await labelAt("라인별")()) && (await find8()), T(40000), 400);
         await sleep(800); await snap("I1 판매현황 화면", `${m.route}${b ? "" : " · 검색(F8) 단추가 안 보임"}`);
         if (b) {
           phase = 21; const n0 = cap.length; await tap(b);
           let hit = null, dom = [];
-          await until(async () => { hit = cap.slice(n0).map((x) => ({ x, L: itemLists(x.body).sort((p, q) => q.length - p.length)[0] })).filter((y) => y.L && y.L.some((r) => r.d && r.no)).sort((p, q) => q.L.length - p.L.length)[0]; if (hit) return true; dom = await domItems(); return dom.length > 0; }, 45000, 1000);
+          await until(async () => { hit = cap.slice(n0).map((x) => ({ x, L: itemLists(x.body).sort((p, q) => q.length - p.length)[0] })).filter((y) => y.L && y.L.some((r) => r.d && r.no)).sort((p, q) => q.L.length - p.L.length)[0]; if (hit) return true; dom = await domItems(); return dom.length > 0; }, T(45000), 1000);
           await sleep(1500); if (!hit) dom = await domItems();
           await snap("I2 판매현황 조회 뒤", hit ? `응답에서 ${hit.L.length}줄` : `화면 표에서 ${dom.length}줄`);
           capNote("I2 판매현황", n0);
@@ -685,15 +699,19 @@ try {
           if (hit) {
             take(hit.L, "판매현황 첫 조회");
             // 같은 조회를 원하는 기간으로 — 요청 본문에 든 날짜가 딱 둘(시작·끝)일 때만, 한 달씩
-            const ds = [...new Set(hit.x.reqBody.match(/20\d{2}([-\/]?)\d{2}\1\d{2}(?!\d)/g) || [])], norm = (s) => s.replace(/\D/g, ""), uniq = [...new Set(ds.map(norm))].sort();
-            if (left().length && uniq.length === 2) {
+            const DT = /20\d{2}([-\/]?)\d{2}\1\d{2}(?!\d)/g, norm = (x) => x.replace(/\D/g, ""), uniq = [...new Set((hit.x.reqBody.match(DT) || []).map(norm))].sort();
+            // 날짜가 세 가지 이상이거나 시작=끝이면 칸 이름(from/to · start/end)으로 가른다. 이름으로도 모르면 바꾸지 않는다
+            const NAMED = /(\\?"[\w$.]*?(from|start|begin|bgn|_fr|_st|to|end|_ed)(?:_?(?:dt|date|ymd))?\\?"\s*:\s*\\?")(20\d{2}([-\/]?)\d{2}\4\d{2})(?!\d)/gi;
+            const put = (t, like) => (/\D/.test(like) ? t.replace(/-/g, like[4]) : t.replace(/-/g, ""));
+            const isTo = (w) => /^(to|end|_ed)$/i.test(w), named = [...hit.x.reqBody.matchAll(NAMED)].map((q) => isTo(q[2]));
+            const moved = uniq.length === 2 ? (a, z) => hit.x.reqBody.replace(DT, (x) => put(norm(x) === uniq[0] ? a : z, x))
+              : named.includes(true) && named.includes(false) ? (a, z) => hit.x.reqBody.replace(NAMED, (_, h, w, x) => h + put(isTo(w) ? z : a, x)) : null;
+            if (left().length && moved) {
               phase = 29;
-              for (let a = from; a <= to && Date.now() < deadline;) {
+              for (let a = from; a <= to && T(1) > 0;) {
                 const me = new Date(Date.UTC(Number(a.slice(0, 4)), Number(a.slice(5, 7)), 0)).toISOString().slice(0, 10), z = me < to ? me : to;
                 if (left().some((s) => s.d >= a && s.d <= z)) {
-                  let body = hit.x.reqBody; ds.forEach((s, i) => { body = body.split(s).join(`\u0001${i}\u0001`); });
-                  ds.forEach((s, i) => { const t = norm(s) === uniq[0] ? a : z; body = body.split(`\u0001${i}\u0001`).join(/\D/.test(s) ? t.replace(/-/g, s[4]) : t.replace(/-/g, "")); });
-                  try { const L = itemLists(await inPage(hit.x, body)).sort((p, q) => q.length - p.length)[0] || []; take(L, `판매현황 ${a}~${z}`); } catch (e) { how.push(`판매현황 ${a}~${z} 오류 ${e.message.slice(0, 80)}`); }
+                  try { const L = itemLists(await inPage(hit.x, moved(a, z), T(45000))).sort((p, q) => q.length - p.length)[0] || []; take(L, `판매현황 ${a}~${z}`); } catch (e) { how.push(`판매현황 ${a}~${z} 오류 ${e.message.slice(0, 80)}`); }
                 }
                 a = new Date(Date.parse(z) + 864e5).toISOString().slice(0, 10);
               }
@@ -702,10 +720,14 @@ try {
         }
       } catch (e) { steps.push({ name: "I2 오류", note: e.message }); }
       // ② 전표 두 장을 열어 본 요청으로 나머지 전표 받기
-      if (left().length && Date.now() < deadline - 40000) try {
-        phase = 22; const m = await openMenu("판매조회");
-        const links = async () => { const r = []; for (const f of page.frames()) { try { const l = f.locator("a").filter({ hasText: /^\s*\d{4}\/\d{2}\/\d{2}\s*-\s*\d+\s*$/ }); for (let i = 0, n = Math.min(await l.count(), 60); i < n; i++) { const at = slipAt(await l.nth(i).innerText()); if (at && want.has(key(at.d, at.no))) r.push({ el: l.nth(i), s: want.get(key(at.d, at.no)) }); } } catch {} } return r.length > 1 ? r : null; };
-        const L = (await until(links, 25000, 500)) || [];
+      if (left().length && T(1e9) > 60000) try {
+        phase = 22;
+        // 눌러 볼 전표 — 요청 기간 밖이어도 화면에 보이는 전표면 된다(저장은 요청 기간 전표만)
+        const pool = new Map((await within(sampleSlips(), T(30000), "기본 기간 목록이 늦음").catch((e) => { how.push(`기본 기간 목록: ${e.message}`); return []; })).map((s) => [key(s.d, s.no), s]));
+        for (const [k, s] of want) pool.set(k, s);
+        const m = await openMenu("판매조회"); let seen = [];
+        const links = async () => { const r = []; for (const f of page.frames()) { try { const l = f.locator("a").filter({ hasText: /^\s*\d{4}\/\d{2}\/\d{2}\s*-\s*\d+\s*$/ }); for (let i = 0, n = Math.min(await l.count(), 60); i < n; i++) { const at = slipAt(await l.nth(i).innerText()); const s = at && pool.get(key(at.d, at.no)); if (s && s.total && (await l.nth(i).isVisible())) r.push({ el: l.nth(i), s }); } } catch {} } seen = r; return r.length > 1 ? r : null; };
+        const L = (await until(links, T(20000), 500)) || seen;
         await snap("I3 판매조회 화면", `${m.route} · 누를 수 있는 전표 ${L.length}장`);
         const A = L[0], B = A && (L.find((x) => x.s.d !== A.s.d && Number(x.s.no) !== Number(A.s.no)) || L[1]);
         const opened = [];
@@ -713,15 +735,15 @@ try {
           phase = 23; const n1 = cap.length;
           // 누름 신호만 보낸다 — 앞서 연 전표 창이 덮고 있어도 되고, 글자 입력이 전표로 들어갈 일이 없다 (이 뒤로 자판은 쓰지 않는다)
           await it.el.evaluate((e) => e.click());
-          let hit = null; await until(async () => { hit = cap.slice(n1).map((x) => ({ x, L: itemLists(x.body).find((r) => Math.round(r.reduce((t, y) => t + y.total, 0) - it.s.total) === 0) })).find((y) => y.L); return hit; }, 20000, 500);
-          await sleep(800); await snap(`I4 전표 ${opened.length + 1}번째 연 화면`, hit ? `품목 ${hit.L.length}줄` : "응답에서 합계가 맞는 품목 줄을 못 찾음"); capNote(`I4 전표 ${opened.length + 1}`, n1);
-          if (hit) { take(hit.L.map((r) => ({ ...r, d: it.s.d, no: it.s.no })), "연 전표"); opened.push({ ...hit, s: it.s }); }
+          let hit = null; await until(async () => { hit = cap.slice(n1).map((x) => ({ x, L: itemLists(x.body).find((r) => Math.round(r.reduce((t, y) => t + y.total, 0) - it.s.total) === 0) })).find((y) => y.L); return hit; }, T(20000), 500);
+          await sleep(500); await snap(`I4 전표 ${opened.length + 1}번째 연 화면`, hit ? `품목 ${hit.L.length}줄` : "응답에서 합계가 맞는 품목 줄을 못 찾음"); capNote(`I4 전표 ${opened.length + 1}`, n1);
+          if (hit && !over) { take(hit.L.map((r) => ({ ...r, d: it.s.d, no: it.s.no })), "연 전표"); opened.push({ ...hit, s: it.s }); }
         }
         if (opened.length === 2 && left().length) {
           phase = 29;
           // 전표를 가리키는 값들 — 판매조회 목록의 모든 칸 + 날짜·번호 모양들
-          const cands = (s) => { const o = {}; for (const [k, v] of Object.entries(s.raw || {})) if (v != null && typeof v !== "object" && String(v).length) o[k] = String(v); const p = s.d.replace(/-/g, ""), n = String(Number(s.no)); return { ...o, "@ymd": p, "@y-m-d": s.d, "@y/m/d": s.d.replace(/-/g, "/"), "@no": n, "@ymd-no": `${p}-${n}`, "@ymdno": p + n }; };
-          const c1 = cands(opened[0].s), c2 = cands(opened[1].s), names = Object.keys(c1).filter((k) => c2[k] != null && c1[k] !== c2[k]).sort((a, b) => c1[b].length - c1[a].length);
+          const cands = (s) => { const o = {}; for (const [k, v] of Object.entries(s.raw || {})) if (v != null && typeof v !== "object" && String(v).length) o[k] = String(v); const p = s.d.replace(/-/g, ""), n = String(Number(s.no)); return { "@ymd": p, "@y-m-d": s.d, "@y/m/d": s.d.replace(/-/g, "/"), "@no": n, "@ymd-no": `${p}-${n}`, "@ymdno": p + n, ...o }; };
+          const c1 = cands(opened[0].s), c2 = cands(opened[1].s), names = Object.keys(c1).filter((k) => c2[k] != null && c1[k] !== c2[k]).sort((a, b) => (b[0] === "@") - (a[0] === "@") || c1[b].length - c1[a].length);   // 날짜·번호가 먼저 — 고친 횟수 같은 칸이 번호와 우연히 같을 수 있다
           const swap = (v, ks, x, y) => ks.reduce((t, k) => t.split(x[k]).join(y[k]), v);
           const solve = (a, b) => { for (const k of names) if (c1[k] === a && c2[k] === b) return [k]; for (const k of names) if (swap(a, [k], c1, c2) === b) return [k]; for (const k of names) for (const k2 of names) if (k !== k2 && swap(a, [k, k2], c1, c2) === b) return [k, k2]; return null; };
           const rules = [], unknown = [];
@@ -729,27 +751,39 @@ try {
           let base = null; try { base = JSON.parse(opened[0].x.reqBody); cmp(base, JSON.parse(opened[1].x.reqBody), []); } catch { how.push("전표 요청 본문이 자료(JSON) 모양이 아님"); }
           let u1 = opened[0].x.url, urlKs = null; if (u1 !== opened[1].x.url) urlKs = solve(u1, opened[1].x.url);
           how.push(`전표 요청에서 바뀌는 곳 ${rules.map((r) => `${r.path.join(".")}←${r.ks.join("+")}`).join(", ") || "없음"}${unknown.length ? ` · 모르는 곳 ${unknown.slice(0, 6).join(", ")}` : ""}`);
-          if (base && (rules.length || urlKs)) {
+          // 받은 응답이 정말 그 전표 것인지 가릴 표지 — 합계만 같으면 다른 전표의 품목이 붙을 수 있다
+          //   ㉠ 응답 안의 날짜+번호  ㉡ 전표마다 다른 긴 고유값(목록 칸) 가운데, 연 두 전표의 응답에 제 것만 들어 있던 칸
+          const all = [...pool.values()], has = (t, v) => { for (let i = t.indexOf(v); i >= 0; i = t.indexOf(v, i + 1)) if (!/\w/.test(t[i - 1] || "") && !/\w/.test(t[i + v.length] || "")) return true; return false; };
+          const R1 = opened[0].x.body, R2 = opened[1].x.body, idOf = (s) => `${s.d}|${Number(s.no) || s.no}`;
+          const byId = [[R1, opened[0].s, opened[1].s], [R2, opened[1].s, opened[0].s]].every(([t, me, other]) => { const S = slipIds(t); return S.has(idOf(me)) && !S.has(idOf(other)); });
+          const marks = names.filter((k) => c1[k].length >= 7 && !/^@y/.test(k) && has(R1, c1[k]) && !has(R1, c2[k]) && has(R2, c2[k]) && !has(R2, c1[k]) && new Set(all.map((s) => cands(s)[k])).size === all.length);
+          const sure = (t, s) => { if (byId) { const S = slipIds(t); if (!S.has(idOf(s))) return false; } const c = cands(s); return marks.every((k) => c[k] != null && has(t, c[k])); };
+          how.push(`전표 확인 표지: ${byId ? "날짜+번호 " : ""}${marks.join(", ") || (byId ? "" : "없음 — 다시 받지 않음")}`);
+          if (base && (rules.length || urlKs) && (byId || marks.length)) {
             const one = async (s) => {
               const c = cands(s); if (rules.some((r) => r.ks.some((k) => c[k] == null))) return 0;
               const b = JSON.parse(opened[0].x.reqBody);
               for (const r of rules) { let o = b; for (const k of r.path.slice(0, -1)) o = o[k]; const last = r.path[r.path.length - 1], v = r.ks.length === 1 && String(o[last]) === c1[r.ks[0]] ? c[r.ks[0]] : swap(String(o[last]), r.ks, c1, c); o[last] = r.num ? Number(v) : v; }
-              const L2 = itemLists(await inPage({ ...opened[0].x, url: urlKs ? swap(u1, urlKs, c1, c) : u1 }, JSON.stringify(b))).find((r) => Math.round(r.reduce((t, y) => t + y.total, 0) - s.total) === 0);
+              const t = await inPage({ ...opened[0].x, url: urlKs ? swap(u1, urlKs, c1, c) : u1 }, JSON.stringify(b), T(20000)); if (over || !sure(t, s)) return 0;
+              const L2 = itemLists(t).find((r) => Math.round(r.reduce((t, y) => t + y.total, 0) - s.total) === 0);
               if (L2) got.set(key(s.d, s.no), L2.map((r) => ({ ...r, d: s.d, no: s.no }))); return L2 ? 1 : 0;
             };
             const rest = left(); let ok = 0, bad = 0;
-            for (const s of rest.slice(0, 3)) (await one(s).catch(() => 0)) ? ok++ : bad++;
-            if (ok) { const q = rest.slice(3); await Promise.all([0, 1, 2, 3].map(async () => { while (q.length && Date.now() < deadline) (await one(q.shift()).catch(() => 0)) ? ok++ : bad++; })); }
+            for (const s of rest.slice(0, 3)) if (T(1) > 0) (await one(s).catch(() => 0)) ? ok++ : bad++;
+            if (ok) { const q = rest.slice(3); await Promise.all([0, 1, 2, 3].map(async () => { while (q.length && T(1) > 0) (await one(q.shift()).catch(() => 0)) ? ok++ : bad++; })); }
             how.push(`전표마다 다시 받기: 맞음 ${ok} · 안 맞음 ${bad}`);
           }
         }
       } catch (e) { steps.push({ name: "I4 오류", note: e.message }); }
-    } finally { await page.unroute("**/*", guard).catch(() => {}); phase = 8; }
+    };
+    // 시간이 다 되면 그때까지 맞은 전표만 가지고 끝낸다 — GitHub 로봇은 12분에 끊겨 결과를 하나도 못 보낸다
+    await within(work(), deadline - Date.now(), "시간이 다 됨").catch((e) => { how.push(e.message); });
+    over = true; phase = 29;
     const rows = []; for (const [k, L] of got) { const s = want.get(k); for (const r of L) rows.push({ ...r, d: s.d, no: String(s.no), c: s.c }); }
     const miss = left();
     steps.push({ name: "I5 품목 결과", note: miss.length ? `못 읽은 전표 ${miss.length}장` : "", text: `${Math.round((Date.now() - T1) / 1000)}초 · 전표 ${slips.length}장 중 ${got.size}장 · 품목 ${rows.length}줄\n${how.join("\n")}${blocked.length ? `\n막은 요청: ${[...new Set(blocked)].slice(0, 8).join(", ")}` : ""}\n못 읽은 전표 앞 5장: ${miss.slice(0, 5).map((s) => `${s.d}-${s.no}`).join(", ")}` });
     if (miss.length) out.dump = cap.filter((x) => x.phase >= 21 && x.phase < 29 && !/fetch_entity|\.(js|css|png|gif|svg|woff2?)(\?|$)/i.test(x.url)).sort((a, b) => b.body.length - a.body.length).slice(0, 14).map((x) => ({ url: x.url, method: x.method, phase: x.phase, ct: x.ct, headers: JSON.stringify(x.headers), reqBody: x.reqBody.slice(0, 20000), body: x.body.slice(0, 600000) }));
-    return got.size || !slips.length ? { rows, slips: slips.map((s) => ({ d: s.d, no: String(s.no), c: s.c, total: s.total })) } : { error: "전표의 품목 줄을 읽지 못했습니다 (주고받은 자료 기록을 보고 맞춰야 함)" };
+    return got.size ? { rows, slips: slips.map((s) => ({ d: s.d, no: String(s.no), c: s.c, total: s.total })) } : { error: "전표의 품목 줄을 읽지 못했습니다 (주고받은 자료 기록을 보고 맞춰야 함)" };
   };
   if (job.mode === "itemprobe") {
     await until(labelAt("판매조회"), HOME_WAIT, 400);
@@ -828,14 +862,21 @@ try {
   steps.push({ name: "6 목록 요청 내용", url: listReq.url, text: `기본 기간: ${dm ? `${dm[1]}/${dm[2]}/${dm[3]} ~ ${dm[4]}/${dm[5]}/${dm[6]}` : "못 찾음"}\n머리글: ${JSON.stringify(listReq.headers).slice(0, 600)}\n본문:\n${listReq.body.slice(0, 3200)}` });
   const today = new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10);
   const want = { from: /^\d{4}-\d{2}-\d{2}$/.test(job.from) ? job.from : new Date(Date.now() + 9 * 3600e3 - 6 * 864e5).toISOString().slice(0, 10), to: /^\d{4}-\d{2}-\d{2}$/.test(job.to) ? job.to : today };
-  const res = await fetchRange(want.from, want.to, dm, null, job.mode === "items");
+  const res = job.mode !== "items" ? await fetchRange(want.from, want.to, dm)
+    : await within(fetchRange(want.from, want.to, dm, null, true), 90e3, "전표 목록 응답이 90초 넘게 오지 않았습니다").catch((e) => ({ error: e.message }));
   steps.push({ name: "7 기간 바꿔 받기", note: res.error || "", text: `요청 기간 ${want.from} ~ ${want.to}\n바꾼 곳: ${res.how || "-"}\n전체 건수(이카운트): ${res.total ?? "?"} · 받은 줄: ${res.rows ? res.rows.length : 0} · 합계: ${res.rows ? res.rows.reduce((t, r) => t + r.total, 0) : 0}\n기간 밖 줄: ${res.outside || 0}\n처음 3줄: ${JSON.stringify((res.rows || []).slice(0, 3))}\n마지막 3줄: ${JSON.stringify((res.rows || []).slice(-3))}\n원본 첫 줄 열 이름: ${res.keys || ""}` });
   if (res.error) await fail(res.error);
   if (job.mode === "items") {
     if (res.total != null && res.rows.length < res.total) await fail(`이카운트는 ${res.total}건이라는데 ${res.rows.length}건만 받았습니다 — 반영하지 않았습니다`);
     if (res.outside) await fail(`요청 기간 밖 날짜가 ${res.outside}줄 섞여 왔습니다 — 반영하지 않았습니다`);
     out.from = want.from; out.to = want.to;
-    const r = await readItems(want.from, want.to, res.rows.map((x, i) => ({ d: x.d, no: x.no, c: x.c, total: x.total, raw: res.raws[i] })), GH ? Math.min(Date.now() + 5 * 60e3, t0 + 10 * 60e3) : Date.now() + 6 * 60e3)   // GitHub 로봇은 12분이면 끊긴다;
+    if (!res.rows.length) await fail(`${want.from} ~ ${want.to} 에 이카운트 전표가 없습니다 — 품목은 그대로 두었습니다`);
+    const asSlips = (q) => q.rows.map((x, i) => ({ d: x.d, no: x.no, c: x.c, total: x.total, raw: q.raws[i] }));
+    // GitHub 로봇은 준비 시간까지 12분이면 끊긴다 — 시작 뒤 8분 30초에는 결과를 보내기 시작한다
+    const until1 = GH ? Math.min(Date.now() + 5 * 60e3, t0 + 510e3) : Date.now() + 6 * 60e3;
+    if (until1 - Date.now() < 60e3) await fail("로그인·인증에 시간이 오래 걸려 품목을 읽을 시간이 모자랐습니다 — 다시 눌러 주세요");
+    const base = dm ? [`${dm[1]}-${dm[2]}-${dm[3]}`, `${dm[4]}-${dm[5]}-${dm[6]}`] : null;
+    const r = await readItems(want.from, want.to, asSlips(res), until1, async () => { if (!base) return []; const q = await fetchRange(base[0], base[1], dm, null, true); return q.error ? [] : asSlips(q); });
     if (r.error) { out.itemsErr = r.error; await fail(r.error); }
     out.items = { from: want.from, to: want.to, rows: r.rows, slips: r.slips };
     out.ok = true; await finish();

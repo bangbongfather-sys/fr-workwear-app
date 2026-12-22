@@ -54,7 +54,9 @@ export async function salesItemsImport(env, { from, to, rows, slips } = {}) {
   if (rows.length > 60000) return { ok: false, error: "품목 줄이 너무 많습니다 (6만 줄까지) — 기간을 나눠 주세요" };
   const list = slips.filter((s) => s && DAY.test(s.d || "") && s.d >= from && s.d <= to && /^\d+$/.test(noOf(s.no)));
   const m = groupItemRows(rows, from, to), chk = checkItems(list, m);
-  if (list.length && !chk.ok) return { ok: false, error: `전표 ${chk.slips}건 중 합계가 맞는 것이 없어 저장하지 않았습니다`, slips: 0, bad: chk.bad.length };
+  // 전표 목록이 비면 지울 것과 「못 읽은 것」을 가릴 수 없다 — 저장해 둔 품목을 지우지 않게 거절한다
+  if (!list.length) return { ok: false, error: "그 기간의 전표 목록이 비어 있어 품목을 그대로 두었습니다", slips: 0, bad: 0 };
+  if (!chk.ok) return { ok: false, error: `전표 ${chk.slips}건 중 합계가 맞는 것이 없어 저장하지 않았습니다`, slips: 0, bad: chk.bad.length };
   const old = (await get(env, ITEMS, range(from, to))) || {}, by = {}; let count = 0, lines = 0, total = 0, kept = 0;
   const badKeys = new Set(chk.bad.map((b) => `${b.d}|${b.no}`));
   for (const s of list) {
@@ -106,11 +108,17 @@ export async function salesProductsMonthly(env, from, to) {
       P.set(key, p);
     }
   };
-  for (const [d, day] of Object.entries(items || {})) for (const s of listOf(day)) { mo(d).k++; put(d, s); }
-  for (const [d, list] of Object.entries(slips || {})) for (const r of listOf(list)) {
-    const x = mo(d), t = r.total || r.supply || 0; x.s += t; if (r.slip) { x.n++; continue; }
-    // 예전에 품목이 한 줄씩 든 엑셀로 올린 판매 — 그날 로봇 품목이 없으면 이 줄을 쓴다(둘 다 쓰면 두 번 더해진다)
-    if (!(items && items[d])) put(d, { c: r.c, t, l: [{ code: r.code, name: r.name, spec: r.spec, qty: r.qty, total: t }] });
+  // 판매 자료(전표 합계)와 1원까지 맞는 품목만 더한다 — 품목을 받은 뒤 전표가 고쳐졌거나 지워졌으면 빼고 「덜 들어온 달」로 센다
+  const sold = new Set(Object.keys(slips || {}).map((d) => d.slice(0, 7)));   // 판매 자료가 있는 달
+  for (const d of new Set([...Object.keys(slips || {}), ...Object.keys(items || {})])) {
+    const rows = listOf(slips && slips[d]), its = listOf(items && items[d]), bySlip = new Map(), lines = []; let sum = 0;
+    for (const r of rows) { const x = mo(d), t = r.total || r.supply || 0; x.s += t; if (r.slip) { x.n++; bySlip.set(noOf(r.no), Math.round(t)); } else { lines.push([r, t]); sum += t; } }
+    if (bySlip.size || !rows.length) {
+      if (!rows.length && sold.has(d.slice(0, 7))) continue;   // 그 달 판매 자료는 있는데 그날 전표가 없음 = 지워진 전표
+      for (const s of its) if (!rows.length || bySlip.get(noOf(s.no)) === Math.round(s.t || 0)) { mo(d).k++; put(d, s); }
+    } else if (its.length && Math.round(its.reduce((a, s) => a + (s.t || 0), 0) - sum) === 0) for (const s of its) put(d, s);
+    // 예전에 품목이 한 줄씩 든 엑셀로 올린 날 — 로봇 품목이 그날 합계와 똑같지 않으면 엑셀 줄을 쓴다(둘 다 쓰면 두 번 더해진다)
+    else for (const [r, t] of lines) put(d, { c: r.c, t, l: [{ code: r.code, name: r.name, spec: r.spec, qty: r.qty, total: t }] });
   }
   const imports = listOf(meta && meta.imports);
   return { ok: true, from, to, products: [...P.values()], months, last: imports.length ? imports[imports.length - 1] : null };

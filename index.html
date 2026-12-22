@@ -21309,9 +21309,9 @@ function salesItemsOf(day, stamp) {
   return p;
 }
 // 품목 자료 가져오기 — 판매 로봇에 그 기간의 전표별 품목을 맡긴다
-async function salesItemsAsk(from, to) {
+async function salesItemsAsk(from, to, via = "") {
   try {
-    const j = await (await fetch("/api/sales/robot", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ from, to, items: true }) })).json();
+    const j = await (await fetch("/api/sales/robot", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ from, to, items: true, via }) })).json();
     if (!j || j.ok === false) { showToast(`요청하지 못했어요 — ${(j && j.error) || "서버 응답이 이상해요"}`, "error"); return; }
     const req = (j.status && j.status.req) || j.req || {};
     if (req.atMs) { try { localStorage.setItem(SALES_ROBOT_WAIT, String(req.atMs)); } catch {} }
@@ -21348,7 +21348,7 @@ function SlipItems({ day, no, total, stamp, onProduct }) {
     {ls.map((l, i) => { const [b, z] = itemBase(l.name, l.spec); return (
       <div key={i} style={{ display: "grid", gridTemplateColumns: cols, gap: 8, alignItems: "baseline", padding: "6px 0", borderBottom: "1px solid var(--divider)" }}>
         <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>
-          {onProduct ? <button type="button" onClick={() => onProduct(b)} title="이 품목의 매출 추이 보기" style={{ border: "none", background: "none", padding: 0, textAlign: "left", color: "var(--text1)", fontSize: 13, fontWeight: 600, cursor: "pointer", fontFamily: "inherit" }}>{b || l.code}</button> : <b style={{ fontWeight: 600 }}>{b || l.code}</b>}
+          {onProduct ? <button type="button" onClick={() => onProduct(b || l.code, day)} title="이 품목의 매출 추이 보기" style={{ border: "none", background: "none", padding: 0, textAlign: "left", color: "var(--text1)", fontSize: 13, fontWeight: 600, cursor: "pointer", fontFamily: "inherit" }}>{b || l.code}</button> : <b style={{ fontWeight: 600 }}>{b || l.code}</b>}
           {slim && z ? <span style={{ color: "var(--text3)", marginLeft: 6 }}>{z}</span> : null}
         </span>
         {!slim && <span style={{ color: "var(--text2)" }}>{z}</span>}
@@ -21363,9 +21363,12 @@ function SlipItems({ day, no, total, stamp, onProduct }) {
 }
 // 「품목」 탭 — 연도별로 품목마다 월 매출(금액·수량)을 견주고, 품목을 누르면 달별 추이·사이즈·거래처를 본다
 const _salesProdCache = {};   // "해" → { at, stamp, data }
-function ProductSales({ today, stamp, focus, onFocus, onOpenMonth }) {
+function ProductSales({ today, stamp, focus, focusYear, onFocus, onOpenMonth }) {
   const thisY = Number(today.slice(0, 4)), thisYm = today.slice(0, 7);
-  const [year, setYear] = useState(thisY);
+  const [year, setYear] = useState(() => (focusYear && Date.now() - focusYear.t < 5000 && focusYear.y > thisY - 6 && focusYear.y <= thisY ? focusYear.y : thisY));
+  const detailRef = useRef(null), tapped = useRef(false);
+  const tapProd = (name) => { tapped.current = !!name; onFocus(name); };   // 목록에서 누르면 위에 펼쳐지는 상세로 화면을 옮긴다
+  useEffect(() => { if (!focus || !tapped.current) return; tapped.current = false; try { detailRef.current && detailRef.current.scrollIntoView({ behavior: "smooth", block: "start" }); } catch {} }, [focus]);
   const [unit, setUnit] = useState(() => { try { return localStorage.getItem("frw_sales_prod_unit") || "amt"; } catch { return "amt"; } });
   const pickUnit = (u) => { setUnit(u); try { localStorage.setItem("frw_sales_prod_unit", u); } catch {} };
   const [q, setQ] = useState("");
@@ -21376,10 +21379,10 @@ function ProductSales({ today, stamp, focus, onFocus, onOpenMonth }) {
   const slim = boxW < 620;
   useEffect(() => {
     const c = _salesProdCache[year];
-    if (tick === 0 && c && c.stamp === stamp && Date.now() - c.at < 10 * 60e3) { setSt({ data: c.data }); return; }
-    let dead = false; setSt({ load: true });
+    if (tick === 0 && c && c.stamp === stamp && Date.now() - c.at < 10 * 60e3) { setSt({ data: c.data, year }); return; }
+    let dead = false; setSt(p => (p.data && p.year === year ? p : { load: true }));   // 같은 해를 다시 받을 때는 보던 화면을 그대로 두고 뒤에서 바꾼다
     fetch(`/api/sales/products?from=${year - 1}-01-01&to=${year}-12-31`, { cache: "no-store" }).then(r => r.json())
-      .then(j => { if (dead) return; if (!j || !j.ok) { setSt({ err: (j && j.error) || "불러오지 못했어요" }); return; } _salesProdCache[year] = { at: Date.now(), stamp, data: j }; setSt({ data: j }); })
+      .then(j => { if (dead) return; if (!j || !j.ok) { setSt({ err: (j && j.error) || "불러오지 못했어요" }); return; } _salesProdCache[year] = { at: Date.now(), stamp, data: j }; setSt({ data: j, year }); })
       .catch(() => { if (!dead) setSt({ err: "불러오지 못했어요" }); });
     return () => { dead = true; };
   }, [year, stamp, tick]);
@@ -21387,9 +21390,12 @@ function ProductSales({ today, stamp, focus, onFocus, onOpenMonth }) {
   const months = Array.from({ length: 12 }, (_, i) => String(i + 1).padStart(2, "0"));
   const D = st.data, mon = (D && D.months) || {};
   // 올해는 끝난 달까지만 전년과 견준다. 품목이 다 들어온 달끼리만 (한쪽이 비면 늘거나 준 것처럼 보인다)
-  const full = (ym) => { const x = mon[ym]; return !x || !x.n ? true : x.k >= x.n && Math.abs(x.s - x.i) < 1; };
-  const part = (ym) => { const x = mon[ym]; return !!(x && x.n && !full(ym)); };
-  const cmpMonths = months.filter(m => `${year}-${m}` < thisYm && mon[`${year}-${m}`] && mon[`${year - 1}-${m}`] && mon[`${year}-${m}`].k && mon[`${year - 1}-${m}`].k && full(`${year}-${m}`) && full(`${year - 1}-${m}`));
+  const full = (ym) => { const x = mon[ym]; return !x ? true : x.k >= x.n && Math.abs(x.s - x.i) < 1; };
+  const part = (ym) => !full(ym);
+  const got = (ym) => { const x = mon[ym]; return !!x && Math.abs(x.i) > 0; };   // 품목 자료가 조금이라도 있는 달
+  const cmpMonths = months.filter(m => `${year}-${m}` < thisYm && [year, year - 1].every(y => got(`${y}-${m}`) && full(`${y}-${m}`)));
+  // 지난해 품목 자료 — 없음 / 일부만 / 다 있음. 없는 것을 「0개」로 보여 주지 않는다
+  const prevState = !months.some(m => got(`${year - 1}-${m}`)) ? "none" : months.some(m => part(`${year - 1}-${m}`)) ? "part" : "full";
   const rows = React.useMemo(() => {
     if (!D) return [];
     return D.products.map(p => {
@@ -21427,7 +21433,7 @@ function ProductSales({ today, stamp, focus, onFocus, onOpenMonth }) {
     const names = (a) => a.map(x => `${Number(x.slice(5))}월`).join("·"); const f = missYms.length ? missYms : missPrev;
     return (
       <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", padding: "10px 12px", borderRadius: 10, background: "var(--surface2)", fontSize: 12.5, color: "var(--text2)", marginBottom: 12, lineHeight: 1.5 }}>
-        <span style={{ flex: "1 1 260px", minWidth: 0 }}>{missYms.length ? <>{year}년 {names(missYms)}은 품목이 덜 들어왔어요{missSlips ? ` (전표 ${W(missSlips)}건)` : ""} — 그 달은 실제보다 적게 보여요.</> : <>비교할 {year - 1}년 {names(missPrev)}은 품목이 덜 들어와서 전년 대비에서 뺐어요.</>}</span>
+        <span style={{ flex: "1 1 260px", minWidth: 0 }}>{missYms.length > 0 && <div>{year}년 {names(missYms)}은 품목이 덜 들어왔어요{missSlips ? ` (전표 ${W(missSlips)}건)` : ""} — 그 달은 실제보다 적게 보여요.</div>}{missPrev.length > 0 && <div>{year - 1}년 {names(missPrev)}은 품목이 {prevState === "none" ? "아직 없어서" : "덜 들어와서"} 전년 대비에서 뺐어요.</div>}</span>
         <button type="button" onClick={() => salesItemsAsk(`${f[0]}-01`, ymMonthEnd(f[f.length - 1]))} style={btn(true)}>{names([f[0]])}{f.length > 1 ? `~${names([f[f.length - 1]])}` : ""} 품목 가져오기</button>
       </div>);
   })();
@@ -21438,18 +21444,19 @@ function ProductSales({ today, stamp, focus, onFocus, onOpenMonth }) {
     const cols = slim ? "minmax(0,1fr) 104px" : "minmax(0,1.6fr) minmax(130px,1fr) 80px 116px 74px 50px";
     return <>
       {miss}
+      {focus && !cur && <div style={{ fontSize: 12.5, color: "var(--text2)", marginBottom: 10 }}>「{focus}」은 {year}년과 {year - 1}년 품목 자료에 없어요. 위에서 다른 연도를 골라 보세요.</div>}
       {list.length === 0 ? <div style={{ fontSize: 13, color: "var(--text3)", padding: "6px 0" }}>{qq ? "검색 결과가 없어요." : `${year}년 품목 자료가 아직 없어요.`}</div> : <>
         <div style={{ fontSize: 12.5, color: "var(--text2)", marginBottom: 8 }}>{year}년 품목 {W(list.length)}가지 · <b style={{ color: "var(--text1)" }}>{qq ? U(listSum) : `${W(all.a)}원 · ${W(all.q)}개`}</b></div>
         <div style={{ display: "grid", gridTemplateColumns: cols, gap: 10, padding: "6px 8px", fontSize: 11, fontWeight: 700, color: "var(--text3)", borderBottom: "1px solid var(--border)" }}>
           <span>품목</span>{!slim && <span>1월 → 12월</span>}{!slim && <span style={{ textAlign: "right" }}>수량</span>}<span style={{ textAlign: "right" }}>{slim ? (unit === "amt" ? "금액" : "수량") : "금액"}</span>{!slim && <span style={{ textAlign: "right" }}>전년 대비</span>}{!slim && <span style={{ textAlign: "right" }}>비중</span>}
         </div>
         {list.slice(0, limit).map(r => { const on = focus === r.name, m = mx(r); return (
-          <button key={r.name} type="button" aria-expanded={on} data-prod-row onClick={() => onFocus(on ? null : r.name)}
+          <button key={r.name} type="button" aria-expanded={on} data-prod-row onClick={() => tapProd(on ? null : r.name)}
             style={{ width: "100%", display: "grid", gridTemplateColumns: cols, gap: 10, alignItems: "center", padding: "9px 8px", border: "none", borderBottom: "1px solid var(--divider)", background: on ? "var(--accent-tonal)" : "transparent", cursor: "pointer", fontFamily: "inherit", textAlign: "left", fontSize: 13, color: "var(--text1)", fontVariantNumeric: "tabular-nums" }}>
             <span style={{ minWidth: 0, fontWeight: 600, overflowWrap: "anywhere" }}>{r.name}</span>
             {!slim && <span aria-hidden="true" style={{ display: "grid", gridTemplateColumns: "repeat(12, 1fr)", gap: 2, height: 26, alignItems: "end" }}>{r.cur.map((x, i) => <span key={i} title={`${i + 1}월 ${U(x[k])}`} style={{ height: `${x[k] ? Math.max(8, Math.abs(x[k]) / m * 100) : 4}%`, borderRadius: 2, background: x[k] < 0 ? "var(--negative-text)" : x[k] ? "var(--accent-strong)" : "var(--border)" }}/>)}</span>}
             {!slim && <span style={{ textAlign: "right", color: "var(--text2)" }}>{W(r.q0)}</span>}
-            <span style={{ textAlign: "right", fontWeight: 700 }}>{slim ? W(val(r)) : W(r.a0)}</span>
+            <span style={{ textAlign: "right", fontWeight: 700 }}>{slim ? W(val(r)) : W(r.a0)}{slim && growth(r) != null ? <span style={{ display: "block", fontSize: 11 }}>{pctEl(growth(r))}</span> : null}</span>
             {!slim && <span style={{ textAlign: "right", fontSize: 12 }}>{pctEl(growth(r))}</span>}
             {!slim && <span style={{ textAlign: "right", fontSize: 12, color: "var(--text3)" }}>{all[unit === "amt" ? "a" : "q"] > 0 ? `${(val(r) / all[unit === "amt" ? "a" : "q"] * 100).toFixed(1)}%` : ""}</span>}
           </button>); })}
@@ -21472,13 +21479,13 @@ function ProductSales({ today, stamp, focus, onFocus, onOpenMonth }) {
         {list2.length > 12 && <div style={{ fontSize: 12, color: "var(--text3)", paddingTop: 4 }}>외 {list2.length - 12}곳</div>}
       </div>); };
     return (
-      <div className="card" data-prod-detail>
+      <div ref={detailRef} className="card" data-prod-detail style={{ scrollMarginTop: 80 }}>
         <div className="section-header" style={{ gap: 8 }}><span className="section-header-title" style={{ minWidth: 0, overflowWrap: "anywhere" }}>{cur.name}</span>
           <button type="button" onClick={() => onFocus(null)} aria-label="품목 상세 닫기" style={{ marginLeft: "auto", border: "none", background: "transparent", color: "var(--text3)", cursor: "pointer", padding: 6, display: "inline-flex" }}><Icon name="close" size={16}/></button></div>
-        <div style={{ fontSize: 13, color: "var(--text2)", marginBottom: 10 }}>{year}년 <b style={{ color: "var(--text1)" }}>{W(cur.q0)}개 · {W(cur.a0)}원</b> · {year - 1}년 {W(cur.q1)}개 · {W(cur.a1)}원{cur.q0 > 0 ? ` · 개당 평균 ${W(cur.a0 / cur.q0)}원(부가세 포함)` : ""}</div>
+        <div style={{ fontSize: 13, color: "var(--text2)", marginBottom: 10 }}>{year}년 <b style={{ color: "var(--text1)" }}>{W(cur.q0)}개 · {W(cur.a0)}원</b> · {year - 1}년 {prevState === "none" ? "품목 자료 없음" : `${W(cur.q1)}개 · ${W(cur.a1)}원${prevState === "part" ? "(들어온 달만)" : ""}`}{growth(cur) != null ? <> · 전년 대비 {pctEl(growth(cur))}</> : null}{cur.q0 > 0 ? ` · 개당 평균 ${W(cur.a0 / cur.q0)}원(부가세 포함)` : ""}</div>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(12, minmax(0, 1fr))", gap: slim ? 3 : 8, height: 160, alignItems: "end" }}>
           {months.map((mm, i) => { const ym = `${year}-${mm}`; return (
-            <button key={mm} type="button" disabled={!c[i] || !onOpenMonth} onClick={() => onOpenMonth(ym)} title={`${year}년 ${i + 1}월 ${ym > thisYm && !c[i] ? "아직" : U(c[i])}${part(ym) ? " (품목이 덜 들어온 달)" : ""} / ${year - 1}년 ${U(p[i])}`}
+            <button key={mm} type="button" disabled={!c[i] || !onOpenMonth} onClick={() => onOpenMonth(ym)} title={`${year}년 ${i + 1}월 ${ym > thisYm && !c[i] ? "아직" : U(c[i])}${part(ym) ? " (품목이 덜 들어온 달)" : ""} / ${year - 1}년 ${!got(`${year - 1}-${mm}`) ? "품목 자료 없음" : `${U(p[i])}${part(`${year - 1}-${mm}`) ? " (일부만)" : ""}`}`}
               style={{ height: "100%", display: "flex", flexDirection: "column", justifyContent: "flex-end", gap: 3, padding: 0, border: "none", background: "transparent", cursor: c[i] ? "pointer" : "default", fontFamily: "inherit", minWidth: 0 }}>
               {!slim && c[i] !== 0 && <span style={{ fontSize: 10.5, fontWeight: 700, color: "var(--text2)", textAlign: "center", whiteSpace: "nowrap", overflow: "hidden" }}>{unit === "amt" ? manWon(c[i]) : W(c[i])}</span>}
               <span style={{ flex: 1, minHeight: 0, display: "flex", alignItems: "flex-end", justifyContent: "center", gap: 2 }}>
@@ -22970,7 +22977,8 @@ function SalesTab({ pendingFile = null, clearPending, darkMode = false, clientsD
   const [slipOpen, setSlipOpen] = useState(() => new Set());            // 품목을 펼친 전표
   const toggleSlip = (k) => setSlipOpen(p => { const n = new Set(p); n.has(k) ? n.delete(k) : n.add(k); return n; });
   const [prodFocus, setProdFocus] = useViewState("sales.product", null);   // 「품목」 탭에서 펼친 품목
-  const openProduct = (name) => { setProdFocus(name); pickSub("products"); try { window.scrollTo({ top: 0, behavior: "smooth" }); } catch {} };
+  const [prodYear, setProdYear] = useState(null);   // 전표에서 넘어온 품목의 해 { y, t }
+  const openProduct = (name, day) => { setProdFocus(name); if (day) setProdYear({ y: Number(day.slice(0, 4)), t: Date.now() }); pickSub("products"); try { window.scrollTo({ top: 0, behavior: "smooth" }); } catch {} };
   const openSlips = (q = "") => { setSlipQ(q); setSlipLimit(60); pickSub("slips"); try { window.scrollTo({ top: 0, behavior: "smooth" }); } catch {} };
   const [allClients, setAllClients] = useViewState("sales.allClients", false);
   const [allProducts, setAllProducts] = useViewState("sales.allProducts", false);
@@ -23065,6 +23073,7 @@ function SalesTab({ pendingFile = null, clearPending, darkMode = false, clientsD
     // 지난달 1일 ~ 다음 달 말일 — 오늘 입력했지만 지난달·다음 달 날짜로 잡은 전표도 함께 받으려고
     // 맥을 기다리던 요청이 있으면 물리고, 문자 인증 로봇으로 다시 건다
     if (via === "sms" && robot && robot.req && !robot.req.claimed) { try { await fetch("/api/sales/robot", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cancel: true }) }); } catch {} }
+    if (via === "sms" && robot && robot.req && robot.req.mode === "items") return salesItemsAsk(robot.req.from, robot.req.to, "sms");   // 품목 요청이었으면 품목으로 다시 건다
     salesRobotAsk(`${ymShift(today.slice(0, 7), -1)}-01`, ymMonthEnd(ymShift(today.slice(0, 7), 1)), via);
   };
   // 이카운트가 처음 보는 곳(GitHub 로봇)의 로그인에 문자 인증을 요구하면 — 대표님이 받은 인증번호를 로봇에 건넨다
@@ -23961,7 +23970,7 @@ function SalesTab({ pendingFile = null, clearPending, darkMode = false, clientsD
     const text = lines.join("\n") + `\n합계 ${pickedSlips.length}건 ${fmt(tot)}원 (부가세 포함)`;
     try { navigator.clipboard.writeText(text).then(() => showToast("고른 전표와 합계를 복사했어요", "success"), () => showToast("복사하지 못했어요")); } catch { showToast("복사하지 못했어요"); }
   };
-  const salesItemStamp = `${(robot && robot.last && robot.last.at) || ""}|${tick}`;   // 로봇이 새로 가져오면 품목도 다시 받는다
+  const salesItemStamp = `${(robot && robot.last && robot.last.at) || ""}|${(data && data.lastImport && data.lastImport.at) || ""}`;   // 로봇이 새로 가져오면 품목도 다시 받는다
   const slipsView = data && (() => {
     const shown = slipsFiltered.slice(0, slipLimit);
     const sum = slipsFiltered.reduce((a, x) => a + x.total, 0);
@@ -24157,11 +24166,11 @@ function SalesTab({ pendingFile = null, clearPending, darkMode = false, clientsD
         <div className="card" role="alert" style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", padding: "12px 16px", background: "rgba(240,68,82,0.08)", borderColor: "rgba(240,68,82,0.4)" }}>
           <span style={{ width: 9, height: 9, borderRadius: 4, background: "var(--negative)", flexShrink: 0 }}/>
           <div style={{ flex: "1 1 240px", minWidth: 0, fontSize: 13, lineHeight: 1.6, color: "var(--text1)" }}>
-            <b>판매 내역을 가져오지 못했어요</b><span style={{ color: "var(--text3)" }}> · {robot.last.at ? robot.last.at.slice(11) : ""}</span>
-            <div style={{ fontSize: 12, color: "var(--text2)" }}>{robot.last.error || "원인을 알 수 없어요"}</div>
+            <b>{robot.last.mode === "items" ? "전표별 품목을 가져오지 못했어요" : "판매 내역을 가져오지 못했어요"}</b><span style={{ color: "var(--text3)" }}> · {robot.last.at ? robot.last.at.slice(11) : ""}</span>
+            <div style={{ fontSize: 12, color: "var(--text2)" }}>{(robot.last.mode === "items" && robot.last.items && robot.last.items.error) || robot.last.error || "원인을 알 수 없어요"}</div>
             <div style={{ fontSize: 12, color: "var(--text3)" }}>판매 현황은 그대로예요. 다시 눌러도 같으면 Claude 에게 「판매 로봇 기록 봐줘」라고 해 주세요.</div>
           </div>
-          {robot.gh && robot.gh.on && <button type="button" onClick={() => { setRobotFailSeen(robot.last.atMs); robotRefresh("sms"); }} className="btn-orange" style={{ height: 32, padding: "0 12px", borderRadius: 8, fontSize: 13, fontWeight: 600, whiteSpace: "nowrap" }}>문자 인증으로 다시</button>}
+          {robot.gh && robot.gh.on && <button type="button" onClick={() => { setRobotFailSeen(robot.last.atMs); if (robot.last.mode === "items" && robot.last.from && robot.last.to) salesItemsAsk(robot.last.from, robot.last.to, "sms"); else robotRefresh("sms"); }} className="btn-orange" style={{ height: 32, padding: "0 12px", borderRadius: 8, fontSize: 13, fontWeight: 600, whiteSpace: "nowrap" }}>문자 인증으로 다시</button>}
           <button type="button" onClick={() => setRobotFailSeen(robot.last.atMs)} style={{ height: 32, padding: "0 12px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--surface)", color: "var(--text2)", fontSize: 13, fontWeight: 600, cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap" }}>닫기</button>
         </div>
       )}
@@ -24186,7 +24195,7 @@ function SalesTab({ pendingFile = null, clearPending, darkMode = false, clientsD
               <span style={{ color: "var(--text2)" }}>{r.mode === "stock" ? " · 재고현황" : <> · {robotMd(r.from)}~{robotMd(r.to)}{r.alsoStock ? " · 재고도 같이" : ""}</>}</span>
               <div style={{ fontSize: 12, color: "var(--text3)" }}>
                 {need ? <>{au.error ? <b style={{ color: "var(--negative-text, var(--negative-text))" }}>{au.error} </b> : null}{au.hint ? `${au.hint} 번호로 ` : ""}이카운트가 보낸 문자의 숫자를 넣으면 로봇이 이어서 진행해요. 4분 안에 넣어 주세요.</>
-                  : checking ? "맞으면 바로 판매 내역을 가져오기 시작해요."
+                  : checking ? `맞으면 바로 ${r.mode === "items" ? "전표별 품목" : r.mode === "stock" ? "재고" : "판매 내역"}${r.mode === "stock" ? "를" : "을"} 가져오기 시작해요.`
                   : r.claimed ? "보통 2~3분 걸려요. 이 화면을 닫아도 계속 진행되고, 끝나면 자동으로 새로 읽어요. 이카운트가 본인 인증을 요구하면 여기에 인증번호 칸이 떠요."
                   : off ? `${ghErr ? `GitHub 로봇을 깨우지 못했어요(${ghErr}). ` : ""}맥을 마지막으로 확인한 건 ${mac.seen ? robotAgo(mac.seen) : "아직 없음"}이에요. 맥을 켜면(뚜껑을 열면) 바로 시작되고, 요청은 6시간 동안 기다려요.`
                   : ghOk ? "이카운트가 문자로 본인 인증을 요구하면 여기에 인증번호 칸이 떠요 — 이 화면을 잠시 열어 두세요."
@@ -24236,7 +24245,7 @@ function SalesTab({ pendingFile = null, clearPending, darkMode = false, clientsD
         </div>
       )}
       {subTab === "radar" ? <ReorderRadar darkMode={darkMode} clientsDb={clientsDb} compact={narrow} onOpenClient={openClientYear}/>
-      : subTab === "products" ? <ProductSales today={today} stamp={`${(robot && robot.last && robot.last.at) || ""}|${tick}`} focus={prodFocus} onFocus={setProdFocus} onOpenMonth={(ym) => { pickMonthTo(ym); openSlips(""); }}/>
+      : subTab === "products" ? <ProductSales today={today} stamp={salesItemStamp} focus={prodFocus} focusYear={prodYear} onFocus={setProdFocus} onOpenMonth={(ym) => { pickMonthTo(ym); openSlips(""); }}/>
       : err ? <div className="card" style={{ fontSize: 13, color: "var(--negative-text)" }}>{err}</div>
       : !data ? <div className="card" style={{ fontSize: 13, color: "var(--text3)" }}>불러오는 중…</div>
       : subTab === "calendar" ? calendarView : subTab === "clients" ? clientsView : subTab === "slips" ? slipsView : summaryView}

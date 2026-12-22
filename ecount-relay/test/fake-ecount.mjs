@@ -89,7 +89,7 @@ function go(){${o.items ? "setTimeout(links,1500);" : ""}fetch('/ecount/ECAPI/SV
       const body = { "00": { "0A": { "01": "0A", "02": "재고 I" }, "0D": { "01": "0D", "02": "영업관리", "03": "0A" }, "0B": { "01": "0B", "02": "출력물", "03": "0A" }, "0C": { "01": "0C", "02": "재고현황", "03": "0B", "04": true, "05": "E040701", "06": "/ECERP/SVC/ESZ/ESZ001R" } } };
       s.setHeader("content-type", "application/keypack"); return s.end(JSON.stringify({ Status: 200, Data: ["__$KeyPack", dict, body] }));
     }
-    const near = () => ALL.filter((x) => x["SELL.IO_DATE_NO"].slice(0, 10).replace(/\//g, "-") <= TODAY).slice(-12).reverse();
+    const near = () => ALL.filter((x) => x["SELL.IO_DATE_NO"].slice(0, 10).replace(/\//g, "-") <= "2026-12-17").slice(-12).reverse();
     if (u === "/ecount/fake-links") return s.end(near().map((x) => { const y = itemsOf(x)[0]; return `<a href="#" onclick="event.preventDefault();openSlip('${y.dt}',${y.no},'${x.HID}')">${x["SELL.IO_DATE_NO"]}</a><br>`; }).join(""));
     if (u.startsWith("/ecount/slip-save")) { st.ev.push("SAVE"); return s.end("ok"); }
     if (u.startsWith("/ecount/ec56/api/v56app/action/page_report")) {
@@ -104,7 +104,7 @@ function go(){${o.items ? "setTimeout(links,1500);" : ""}fetch('/ecount/ECAPI/SV
     if (u.startsWith("/ecount/ec56/api/v56app/action/page")) {
       const r = JSON.parse(await body(q)); const x = ALL.find((y) => y.HID === r.p.sid); const y = itemsOf(x);
       if (y[0].dt !== r.p.trx_dt || y[0].no !== r.p.trx_no || JSON.parse(r.param).k !== `${r.p.trx_dt}-${r.p.trx_no}`) return json(s, { Status: 500 });
-      st.ev.push("slip"); return json(s, { Data: { details: y.map((z) => ({ inv_m$prod: { sid: "x", code: z.cd, name: z.nm }, inv_m$prod_nm: z.nm, inv_m$spec_nm_qty: z.sp, inv_m$qty: z.qty, inv_m$apply_price_amt: 0, inv_m$supply_amt: z.sup, inv_m$vat_amt: z.vat, inv_m$amt: z.sup + z.vat })) } });
+      st.ev.push("slip"); return json(s, { Data: { master: { inv_s$data_dt: y[0].dt, inv_s$data_no: y[0].no }, details: y.map((z) => ({ inv_m$prod: { sid: "x", code: z.cd, name: z.nm }, inv_m$prod_nm: z.nm, inv_m$spec_nm_qty: z.sp, inv_m$qty: z.qty, inv_m$apply_price_amt: 0, inv_m$supply_amt: z.sup, inv_m$vat_amt: z.vat, inv_m$amt: z.sup + z.vat })) } });
     }
     if (u.startsWith("/ecount/sms-") || u.startsWith("/ecount/code-tried") || u.startsWith("/ecount/pw-")) { st.ev.push(u.slice(8)); return s.end("ok"); }
     if (u === "/api/ecount/websales/auth") {
