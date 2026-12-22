@@ -23,7 +23,7 @@ import { fileURLToPath } from "node:url";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 
-const VERSION = "2026-12-22-items2";
+const VERSION = "2026-12-22-items4";
 // 기다리는 시간(시험 때만 줄인다): 인증번호 기다림 횟수(1.5초마다), 첫 화면 「판매조회」 기다림(ms)
 const AUTH_POLLS = Number(process.env.NJ_AUTH_POLLS) || 176, HOME_WAIT = Number(process.env.NJ_HOME_WAIT) || 40000;
 const GH = !!process.env.GITHUB_ACTIONS;   // GitHub Actions 에서 도는 중
@@ -603,20 +603,21 @@ try {
     }
     return Object.fromEntries(Object.entries(o).map(([k, v]) => [k, unpackDeep(v, d + 1)]));
   };
-  const numOf = (v) => { const x = Number(String(v ?? "").replace(/[,\s원]/g, "")); return Number.isFinite(x) ? x : 0; };
+  // 판매현황 응답은 숫자를 「∬N:42000.0000000000∬」 모양으로 감싸 보낸다(2026-12-22 실제 응답)
+  const numOf = (v) => { const x = Number(String(v ?? "").replace(/∬(?:[A-Z]:)?|[,\s원]/g, "")); return Number.isFinite(x) ? x : 0; };
   // 한 줄을 납작하게 — 「품목」 칸이 {code, name} 묶음으로 오기도 한다
   const flatRow = (o) => { const n = {}; for (const [k, v] of Object.entries(o)) { const kk = itemKey(k); const put = (a, b) => { if (b != null && b !== "" && (n[a] == null || n[a] === "")) n[a] = b; };
     if (v && typeof v === "object" && !Array.isArray(v)) { if ("value" in v && (v.value == null || typeof v.value !== "object")) put(kk, v.value); const q = v.value && typeof v.value === "object" ? v.value : v; put(`${kk}_cd`, q.code ?? q.cd); put(`${kk}_nm`, q.name ?? q.nm); if (q.dt || q.date) put(kk, `${q.dt || q.date} -${q.no ?? ""}`); } else put(kk, v); } return n; };
   const pickOf = (n, ks) => { for (const k of ks) if (n[k] != null && n[k] !== "") return n[k]; return ""; };
-  const isItemRow = (o) => { if (!o || typeof o !== "object" || Array.isArray(o)) return false; const ks = Object.keys(o).map(itemKey); return ks.some((k) => /^(prod|prod_cd|prod_nm|prod_des)$/.test(k)) && ks.some((k) => /^(qty|io_qty|sale_qty)$/.test(k)); };
+  const isItemRow = (o) => { if (!o || typeof o !== "object" || Array.isArray(o)) return false; const ks = Object.keys(o).map(itemKey); return ks.some((k) => /^(prod|prod_cd|prod_nm|prod_des|prod_spec_nm)$/.test(k)) && ks.some((k) => /^(qty|io_qty|sale_qty)$/.test(k)); };
   const slipAt = (s) => { const m = String(s || "").match(/(20\d{2})[\/.-]?(\d{2})[\/.-]?(\d{2})(?:\D+(\d+))?/); return m ? { d: `${m[1]}-${m[2]}-${m[3]}`, no: String(Number(m[4] || 0) || "") } : null; };
   const toItem = (o) => {
     const n = flatRow(o);
     const at = slipAt(pickOf(n, ["data_dt_no", "trx_dt_no", "io_date_no", "date_no"])) || {}, dt = slipAt(pickOf(n, ["data_dt", "trx_dt", "io_date"])) || {};
     const supply = numOf(pickOf(n, ["supply_amt"])), vat = numOf(pickOf(n, ["vat_amt"])), tot = pickOf(n, ["amt", "tot_amt", "total_amt", "sum_amt"]);
     return { d: at.d || dt.d || "", no: at.no || String(Number(pickOf(n, ["data_no", "trx_no", "io_no"])) || ""), c: String(pickOf(n, ["cust_nm", "cust_des"])),
-      code: String(pickOf(n, ["prod_cd"])), name: String(pickOf(n, ["prod_nm", "prod_des"])), spec: String(pickOf(n, ["spec_nm_qty", "spec_nm_prod", "spec_nm", "size_des", "spec"])),
-      qty: numOf(pickOf(n, ["qty", "io_qty", "sale_qty"])), price: numOf(pickOf(n, ["apply_price_amt", "price_amt", "price", "price_excl_vat", "price_vat_excluded"])), supply, vat, total: supply || vat ? supply + vat : numOf(tot) };
+      code: String(pickOf(n, ["prod_cd"])), name: String(pickOf(n, ["prod_nm", "prod_des", "prod_spec_nm"])), spec: String(pickOf(n, ["spec_nm_qty", "spec_nm_prod", "spec_nm", "size_des", "spec"])),
+      qty: numOf(pickOf(n, ["qty", "io_qty", "sale_qty"])), price: numOf(pickOf(n, ["apply_price_amt", "price_amt", "price", "price_excl_vat", "price_vat_excluded"])), supply, vat, total: tot !== "" ? numOf(tot) : supply + vat };
   };
   // 응답 안의 품목 줄 묶음들 (여러 개면 다 — 어느 게 맞는지는 전표 금액으로 가린다)
   const itemLists = (body) => {
@@ -626,7 +627,7 @@ try {
       if (typeof o === "string" && d < 30 && o.length > 200 && /^[\[{]/.test(o)) { try { o = unpackDeep(JSON.parse(o)); } catch { return; } }
       if (!o || typeof o !== "object" || d > 30 || seen.has(o)) return; seen.add(o);
       const vals = Array.isArray(o) ? o : Object.values(o), hit = vals.filter(isItemRow);
-      if (hit.length && hit.length >= vals.filter((v) => v && typeof v === "object").length / 2) { const L = hit.map(toItem).filter((x) => (x.name || x.code) && (x.qty || x.total || x.supply)); if (L.length) outs.push(L); return; }
+      if (hit.length && hit.length >= vals.filter((v) => v && typeof v === "object").length / 2) { const L = hit.map(toItem).filter((x) => (x.name || x.code) && (x.qty || x.total || x.supply || (x.d && x.no))); if (L.length) outs.push(L); return; }
       for (const v of vals) walk(v, d + 1);
     };
     walk(unpackDeep(j), 0);
@@ -699,7 +700,7 @@ try {
           if (hit) {
             take(hit.L, "판매현황 첫 조회");
             // 같은 조회를 원하는 기간으로 — 요청 본문에 든 날짜가 딱 둘(시작·끝)일 때만, 한 달씩
-            const DT = /20\d{2}([-\/]?)\d{2}\1\d{2}(?!\d)/g, norm = (x) => x.replace(/\D/g, ""), uniq = [...new Set((hit.x.reqBody.match(DT) || []).map(norm))].sort();
+            const DT = /(?<!\d)20\d{2}([-\/]?)\d{2}\1\d{2}(?!\d)/g, norm = (x) => x.replace(/\D/g, ""), uniq = [...new Set((hit.x.reqBody.match(DT) || []).map(norm))].sort();
             // 날짜가 세 가지 이상이거나 시작=끝이면 칸 이름(from/to · start/end)으로 가른다. 이름으로도 모르면 바꾸지 않는다
             const NAMED = /(\\?"[\w$.]*?(from|start|begin|bgn|_fr|_st|to|end|_ed)(?:_?(?:dt|date|ymd))?\\?"\s*:\s*\\?")(20\d{2}([-\/]?)\d{2}\4\d{2})(?!\d)/gi;
             const put = (t, like) => (/\D/.test(like) ? t.replace(/-/g, like[4]) : t.replace(/-/g, ""));
@@ -711,7 +712,8 @@ try {
               for (let a = from; a <= to && T(1) > 0;) {
                 const me = new Date(Date.UTC(Number(a.slice(0, 4)), Number(a.slice(5, 7)), 0)).toISOString().slice(0, 10), z = me < to ? me : to;
                 if (left().some((s) => s.d >= a && s.d <= z)) {
-                  try { const L = itemLists(await inPage(hit.x, moved(a, z), T(45000))).sort((p, q) => q.length - p.length)[0] || []; take(L, `판매현황 ${a}~${z}`); } catch (e) { how.push(`판매현황 ${a}~${z} 오류 ${e.message.slice(0, 80)}`); }
+                  try { const t = await inPage(hit.x, moved(a, z), T(45000)), L = itemLists(t).sort((p, q) => q.length - p.length)[0] || [], all = Number((t.match(/"total_count":(\d+)/) || [])[1]);
+                    take(L, `판매현황 ${a}~${z}${all > L.length ? ` (전체 ${all}줄 중 일부)` : ""}`); if (!L.length) how.push(`  응답 ${t.length}자: ${t.slice(0, 250)}`); } catch (e) { how.push(`판매현황 ${a}~${z} 오류 ${e.message.slice(0, 80)}`); }
                 }
                 a = new Date(Date.parse(z) + 864e5).toISOString().slice(0, 10);
               }
@@ -720,7 +722,7 @@ try {
         }
       } catch (e) { steps.push({ name: "I2 오류", note: e.message }); }
       // ② 전표 두 장을 열어 본 요청으로 나머지 전표 받기
-      if (left().length && T(1e9) > 60000) try {
+      if (got.size < slips.length / 2 && T(1e9) > 60000) try {   // 대부분 읽혔으면 전표 수정 화면은 열지 않는다
         phase = 22;
         // 눌러 볼 전표 — 요청 기간 밖이어도 화면에 보이는 전표면 된다(저장은 요청 기간 전표만)
         const pool = new Map((await within(sampleSlips(), T(30000), "기본 기간 목록이 늦음").catch((e) => { how.push(`기본 기간 목록: ${e.message}`); return []; })).map((s) => [key(s.d, s.no), s]));
@@ -781,8 +783,8 @@ try {
     over = true; phase = 29;
     const rows = []; for (const [k, L] of got) { const s = want.get(k); for (const r of L) rows.push({ ...r, d: s.d, no: String(s.no), c: s.c }); }
     const miss = left();
-    steps.push({ name: "I5 품목 결과", note: miss.length ? `못 읽은 전표 ${miss.length}장` : "", text: `${Math.round((Date.now() - T1) / 1000)}초 · 전표 ${slips.length}장 중 ${got.size}장 · 품목 ${rows.length}줄\n${how.join("\n")}${blocked.length ? `\n막은 요청: ${[...new Set(blocked)].slice(0, 8).join(", ")}` : ""}\n못 읽은 전표 앞 5장: ${miss.slice(0, 5).map((s) => `${s.d}-${s.no}`).join(", ")}` });
-    if (miss.length) out.dump = cap.filter((x) => x.phase >= 21 && x.phase < 29 && !/fetch_entity|\.(js|css|png|gif|svg|woff2?)(\?|$)/i.test(x.url)).sort((a, b) => b.body.length - a.body.length).slice(0, 14).map((x) => ({ url: x.url, method: x.method, phase: x.phase, ct: x.ct, headers: JSON.stringify(x.headers), reqBody: x.reqBody.slice(0, 20000), body: x.body.slice(0, 600000) }));
+    steps.push({ name: "I5 품목 결과", note: miss.length ? `못 읽은 전표 ${miss.length}장` : "", text: `${Math.round((Date.now() - T1) / 1000)}초 · 전표 ${slips.length}장 중 ${got.size}장 · 품목 ${rows.length}줄\n${how.join("\n")}${blocked.length ? `\n막은 요청: ${[...new Set(blocked)].slice(0, 8).join(", ")}` : ""}\n못 읽은 전표: ${miss.slice(0, 40).map((s) => `${s.d}-${s.no}(${s.total})`).join(", ")}` });
+    if (got.size < slips.length / 2) out.dump = cap.filter((x) => x.phase >= 21 && x.phase < 29 && !/fetch_entity|\.(js|css|png|gif|svg|woff2?)(\?|$)/i.test(x.url)).sort((a, b) => b.body.length - a.body.length).slice(0, 14).map((x) => ({ url: x.url, method: x.method, phase: x.phase, ct: x.ct, headers: JSON.stringify(x.headers), reqBody: x.reqBody.slice(0, 20000), body: x.body.slice(0, 600000) }));
     return got.size ? { rows, slips: slips.map((s) => ({ d: s.d, no: String(s.no), c: s.c, total: s.total })) } : { error: "전표의 품목 줄을 읽지 못했습니다 (주고받은 자료 기록을 보고 맞춰야 함)" };
   };
   if (job.mode === "itemprobe") {
@@ -878,7 +880,21 @@ try {
     const base = dm ? [`${dm[1]}-${dm[2]}-${dm[3]}`, `${dm[4]}-${dm[5]}-${dm[6]}`] : null;
     const r = await readItems(want.from, want.to, asSlips(res), until1, async () => { if (!base) return []; const q = await fetchRange(base[0], base[1], dm, null, true); return q.error ? [] : asSlips(q); });
     if (r.error) { out.itemsErr = r.error; await fail(r.error); }
-    out.items = { from: want.from, to: want.to, rows: r.rows, slips: r.slips };
+    // 석 달씩 나눠 보낸다 — 2년치를 한 번에 보내면 서버가 버거울 수 있고, 한 묶음이 실패해도 나머지는 저장된다
+    const parts = []; for (let a = want.from; a <= want.to;) { const e = new Date(Date.UTC(Number(a.slice(0, 4)), Number(a.slice(5, 7)) + 2, 0)).toISOString().slice(0, 10), z = e < want.to ? e : want.to; parts.push([a, z]); a = new Date(Date.parse(z) + 864e5).toISOString().slice(0, 10); }
+    if (parts.length === 1) out.items = { from: want.from, to: want.to, rows: r.rows, slips: r.slips };
+    else {
+      const sum = { slips: 0, lines: 0, bad: 0, of: 0 }, errs = [];
+      for (const [a, z] of parts) {
+        const inn = (x) => x.d >= a && x.d <= z, sl = r.slips.filter(inn); if (!sl.length) continue;
+        const body = { mode: "itemspart", items: { from: a, to: z, rows: r.rows.filter(inn), slips: sl } };
+        let q = null; for (let k = 0; k < 2 && !(q && q.items); k++) q = await api("/api/ecount/websales/push", body).catch((e) => ({ error: e.message }));
+        const it = (q && q.items) || { ok: false, error: (q && q.error) || "응답 이상" };
+        if (it.ok) { for (const k of ["slips", "lines", "bad", "of"]) sum[k] += Number(it[k]) || 0; } else errs.push(`${a}~${z}: ${it.error}`);
+      }
+      steps.push({ name: "I6 나눠 저장", note: errs.length ? `${errs.length}묶음 실패` : "", text: `전표 ${sum.of}장 중 ${sum.slips}장 · 줄 ${sum.lines}\n${errs.join("\n")}` });
+      out.itemsSum = { ok: !errs.length, error: errs.length ? `일부 기간을 저장하지 못했습니다 — ${errs.join(" / ").slice(0, 200)}` : "", ...sum };
+    }
     out.ok = true; await finish();
   }
   if (job.mode === "import") {

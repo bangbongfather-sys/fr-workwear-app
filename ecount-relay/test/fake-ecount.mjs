@@ -97,9 +97,8 @@ function go(){${o.items ? "setTimeout(links,1500);" : ""}fetch('/ecount/ECAPI/SV
       const L = ALL.flatMap(itemsOf).filter((y) => y.dt >= r.from && y.dt <= r.to);
       if (o.items === "slip") return json(s, { Status: 200, Data: { msg: "없음" } });
       if (o.items === "dom") return json(s, { table: `<table><tr><th>일자-No.</th><th>품목명(규격)</th><th>수량</th><th>단가</th><th>공급가액</th><th>부가세</th><th>합계</th><th>거래처명</th></tr>${L.map((y) => `<tr><td>${y.dt.slice(0, 4)}/${y.dt.slice(4, 6)}/${y.dt.slice(6)} -${y.no}</td><td>${y.nm} [${y.sp}]</td><td>${y.qty}</td><td></td><td>${y.sup.toLocaleString()}</td><td>${y.vat.toLocaleString()}</td><td></td><td>${y.c}</td></tr>`).join("")}<tr><td colspan=8>총합계</td></tr></table>` });
-      const dict = { "95": "inv_s$data_dt_no", "01": "inv_m$prod_nm", "02": "inv_m$prod_cd", "03": "inv_m$spec_nm_qty", "04": "inv_m$qty", "05": "inv_m$supply_amt", "06": "inv_m$vat_amt", "07": "inv_s$cust_nm", "08": "rows" };
-      s.setHeader("content-type", "application/keypack");
-      return s.end(JSON.stringify({ Status: 200, Data: ["__$KeyPack", dict, { "08": L.map((y) => ({ "95": `${y.dt.slice(0, 4)}/${y.dt.slice(4, 6)}/${y.dt.slice(6)} -${y.no}`, "01": y.nm, "02": y.cd, "03": y.sp, "04": `${y.qty}.0000`, "05": y.sup, "06": y.vat, "07": y.c })) }] }));
+      const N = (v) => `∬N:${Number(v).toFixed(10)}∬`;   // 실제 응답 모양(2026-12-22)
+      return json(s, { Status: 200, Data: { total_count: L.length, data: L.map((y) => ({ inv_s$data_dt_first: y.dt, inv_s$data_no_first: y.no, inv_m$prod_spec_nm: y.sp ? `${y.nm} [${y.sp}]` : y.nm, inv_m$qty: N(y.qty), inv_m$supply_amt: N(y.sup), inv_m$vat_amt: N(y.vat), inv_m$amt: N(y.sup + y.vat), inv_s$cust_nm: y.c, inv_m$data_dt: y.dt, inv_m$data_no: y.no, inv_s$data_dt: y.dt, inv_s$data_no: y.no })) } });
     }
     if (u.startsWith("/ecount/ec56/api/v56app/action/page")) {
       const r = JSON.parse(await body(q)); const x = ALL.find((y) => y.HID === r.p.sid); const y = itemsOf(x);
@@ -113,7 +112,7 @@ function go(){${o.items ? "setTimeout(links,1500);" : ""}fetch('/ecount/ECAPI/SV
       return json(s, { code: o.codes[Math.min(st.needs, o.codes.length) - 1], alsoStock: o.alsoStock });
     }
     if (u === "/api/ecount/websales/pending") return json(s, { pending: false });
-    if (u === "/api/ecount/websales/push") { st.push = JSON.parse(await body(q)); return json(s, { ok: true, saved: true }); }
+    if (u === "/api/ecount/websales/push") { const b = JSON.parse(await body(q)); if (b.mode === "itemspart") { (st.parts = st.parts || []).push(b.items); return json(s, { ok: true, items: { ok: true, slips: b.items.slips.length, lines: b.items.rows.length, bad: 0, of: b.items.slips.length } }); } st.push = b; return json(s, { ok: true, saved: true }); }
     s.statusCode = 404; s.end("no");
   });
   return new Promise((res) => server.listen(o.port, "127.0.0.1", () => res({ st, ALL, STOCK, TODAY, close: () => new Promise((r) => server.close(r)) })));

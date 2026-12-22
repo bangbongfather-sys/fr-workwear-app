@@ -146,6 +146,8 @@ export async function websalesPending(env, dev = "") {
 // hooks.onStock(stock) — 로봇이 읽어 온 재고현황을 재고에 반영하는 함수 (worker.js 가 mcp.js 의 것을 넘긴다 — 서로 가져오면 고리가 생겨서)
 export async function websalesPush(env, b = {}, dev = "", hooks = {}) {
   const at = kstAt();
+  // 품목을 석 달씩 나눠 보내는 중간 묶음 — 저장만 하고 요청·기록은 마지막 결과가 정리한다
+  if (b.mode === "itemspart") return { ok: true, items: await salesItemsImport(env, b.items || {}).catch((e) => ({ ok: false, error: clip(e && e.message, 200) })) };
   if (b.mode === "authcheck") {
     // 점검은 사람이 건 요청·마지막 실행 기록을 건드리지 않는다 (점검용으로 건 요청이었으면 그것만 치운다)
     const chk = { at, atMs: Date.now(), ok: !!b.ok, error: clip(b.error, 300), version: clip(b.version, 30), took: Number(b.took) || 0, dev: clip(dev, 20) };
@@ -171,6 +173,7 @@ export async function websalesPush(env, b = {}, dev = "", hooks = {}) {
   // 전표별 품목 줄 — 「품목 가져오기」(mode items)이거나 판매 반영에 딸려 온 것. 전표 합계와 견준 뒤 따로 저장한다(판매 합계는 건드리지 않는다)
   let items = null;
   if (b.items && Array.isArray(b.items.rows)) items = await salesItemsImport(env, b.items).catch((e) => ({ ok: false, error: clip(e && e.message, 200) }));
+  else if (b.itemsSum) items = { ok: !!b.itemsSum.ok, error: clip(b.itemsSum.error, 300), slips: Number(b.itemsSum.slips) || 0, lines: Number(b.itemsSum.lines) || 0, bad: Number(b.itemsSum.bad) || 0, of: Number(b.itemsSum.of) || 0 };
   else if (b.itemsErr || b.mode === "items") items = { ok: false, error: clip(b.itemsErr || b.error || "로봇이 품목을 읽지 않았어요", 300) };
   let cur = await fbGet(env, REQ).catch(() => null);
   if (cur && b.mode === "itemprobe" && cur.mode !== "itemprobe") cur = null;   // 정찰 결과를 사람이 건 요청의 결과로 적지 않는다
