@@ -85,7 +85,7 @@ async function ghWake(env) {
 
 // 요청 걸기 — mode "probe" | "import", from·to (import 일 때 필수)
 export async function websalesRequest(env, { mode = "probe", from = "", to = "", by = "app", only = "" } = {}) {
-  if (!["probe", "import", "authcheck", "stock"].includes(mode)) return { ok: false, error: "mode 는 probe · import · stock(재고현황) · authcheck(로그인 단계 점검, 문자 안 보냄) 입니다" };
+  if (!["probe", "import", "authcheck", "stock", "itemprobe"].includes(mode)) return { ok: false, error: "mode 는 probe · import · stock(재고현황) · authcheck(로그인 단계 점검, 문자 안 보냄) 입니다" };
   if (mode === "import" && (!DAY.test(from) || !DAY.test(to) || from > to)) return { ok: false, error: "가져올 기간(from·to, YYYY-MM-DD)이 필요합니다" };
   const cur = await fbGet(env, REQ).catch(() => null);
   if (cur && cur.atMs && Date.now() - cur.atMs < REQ_TTL) {
@@ -147,7 +147,7 @@ export async function websalesPush(env, b = {}, dev = "", hooks = {}) {
     await clearReqIf(env, (r) => r.mode === "authcheck").catch(() => {});
     return { ok: true, saved: true, check: chk };
   }
-  const steps = (Array.isArray(b.steps) ? b.steps : []).slice(0, 32).map((s) => ({
+  const steps = (Array.isArray(b.steps) ? b.steps : []).slice(0, 40).map((s) => ({
     name: clip(s && s.name, 60), t: Number(s && s.t) || 0, url: clip(s && s.url, 300), title: clip(s && s.title, 120), text: clip(s && s.text, 4000),
     inputs: (Array.isArray(s && s.inputs) ? s.inputs : []).slice(0, 40), buttons: (Array.isArray(s && s.buttons) ? s.buttons : []).slice(0, 60).map((x) => clip(x, 60)),
     frames: (Array.isArray(s && s.frames) ? s.frames : []).slice(0, 10).map((x) => clip(x, 200)), note: clip(s && s.note, 500),

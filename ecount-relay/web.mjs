@@ -23,7 +23,7 @@ import { fileURLToPath } from "node:url";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 
-const VERSION = "2026-12-16-pwnotice";
+const VERSION = "2026-12-22-itemprobe";
 // 기다리는 시간(시험 때만 줄인다): 인증번호 기다림 횟수(1.5초마다), 첫 화면 「판매조회」 기다림(ms)
 const AUTH_POLLS = Number(process.env.NJ_AUTH_POLLS) || 176, HOME_WAIT = Number(process.env.NJ_HOME_WAIT) || 40000;
 const GH = !!process.env.GITHUB_ACTIONS;   // GitHub Actions 에서 도는 중
@@ -96,7 +96,7 @@ if (cmd === "check") {
       process.exit(rr.status == null ? 1 : rr.status);
     }
   } catch (e) { say("최신본 확인 실패(있던 것으로 계속):", e.message); }
-} else job = { mode: ["import", "authcheck", "stock"].includes(cmd) ? cmd : "probe", from: a1, to: a2, alsoStock: process.env.NJ_ALSO_STOCK === "1" };
+} else job = { mode: ["import", "authcheck", "stock", "itemprobe"].includes(cmd) ? cmd : "probe", from: a1, to: a2, alsoStock: process.env.NJ_ALSO_STOCK === "1" };
 
 const COM = kc("nj-ecount-com"), ID = kc("nj-ecount-web-id"), PW = kc("nj-ecount-web-pw");
 const t0 = Date.now();
@@ -106,6 +106,7 @@ steps.push = function (...a) { for (const x of a) if (x && typeof x === "object"
 let phase = 1;   // 어느 단계에서 주고받은 자료인지 (4 이상 = 판매조회 화면)
 let listReq = null;   // 판매조회 목록 요청 { url, headers, body }
 let loginStarted = 0;   // 로그인 단추가 먹었는지 — 누르면 이카운트가 곧바로 Zone·기기 확인 요청을 보낸다
+let cap = [];         // 품목 정찰·품목 읽기 때 주고받은 자료 { url, method, reqBody, headers, rt, ct, body, phase } (phase 20 이상)
 let stockCand = null; // 재고현황 목록 요청과 응답 { url, method, headers, body, list, total, keys } — phase 10~11 에 온 응답 중 품목코드(PROD_CD) 줄 목록
 const cleanH = (hs) => { const h = {}; for (const [k, v] of Object.entries(hs || {})) if (!/^(cookie|host|content-length|origin|referer|user-agent|accept-encoding|connection|sec-)/i.test(k)) h[k] = v; return h; };
 // 응답(JSON) 안에서 품목코드 열이 있는 가장 긴 줄 목록 찾기 — 이카운트는 열 이름 앞에 「표이름.」을 붙이기도 한다(SELL.PROD_DES 처럼)
@@ -309,6 +310,11 @@ try {
       if (!(/(^|\.)ecount\.com$/.test(host) || host === LOGIN_HOST) || /resource(v3)?\.ecount\.com/.test(host)) return;   // LOGIN_HOST: 시험(가짜 이카운트) 때
       // 메뉴 목록 자료는 기록 한도와 상관없이 붙잡는다 — 첫 화면에서 일찍 와서 기록이 80개로 찰 때 이미 지나가 버릴 수 있다(2026-12-07 실제로 80번째)
       if (/GetNavigationSearchMenuAction/i.test(u)) { try { const t = unb64(await r.text()); if (t.length > menuRaw.length) menuRaw = t; } catch {} }
+      if (phase >= 20) {   // 품목 — 요청 본문까지 통째로 붙잡는다(기록에는 앞부분만)
+        let bd = ""; try { bd = unb64(await r.text()); } catch {}
+        const q = r.request(); if (cap.length < 300) cap.push({ url: u, method: q.method(), reqBody: q.postData() || "", headers: cleanH(q.headers()), rt, ct: r.headers()["content-type"] || "", status: r.status(), body: bd, phase });
+        return;
+      }
       if (net.length >= 80 && phase < 9) return;   // 기록은 80개까지 — 재고현황을 찾고 여는 동안(phase 9~)은 자료를 붙잡고 따로 더 남긴다
       const ct = r.headers()["content-type"] || "";
       let body = ""; if (/json|text\/plain|keypack/.test(ct) && rt !== "document") { body = await r.text(); }
@@ -548,6 +554,62 @@ try {
     if (!loggedIn() && await skipPwNotice()) { for (let k = 0, ok3 = 0; k < 40 && ok3 < 2; k++) { await sleep(400); ok3 = loggedIn() ? ok3 + 1 : 0; } }
     if (!loggedIn()) await fail(`로그인이 안 됐습니다${dialogs.length ? ` — ${dialogs.join(" / ")}` : " — 화면 사진의 안내 문구를 확인해 주세요"}`);
   } else await snap("2 이미 로그인돼 있음", "", false);
+
+  // ── 품목 정찰 (mode "itemprobe") — 전표 한 장을 열 때와 「판매현황」을 조회할 때 품목 줄이 어떤 모양으로 오는지 기록만 한다 (읽기만, 저장·수정 단추는 누르지 않는다) ──
+  const capNote = (name, from) => {
+    const list = cap.slice(from).filter((x) => !/\.(js|css|png|gif|svg|woff2?)(\?|$)/i.test(x.url));
+    const short = (u) => { try { return new URL(u).pathname; } catch { return u.slice(0, 120); } };
+    steps.push({ name: `${name} 주고받은 목록`, text: list.map((x) => `${x.phase} ${x.method} ${x.status} ${short(x.url)} [${x.rt}] 요청 ${x.reqBody.length}자 · 응답 ${x.body.length}자${/PROD_DES|품목명/.test(x.body) ? " ★품목" : ""}${/"[\w.]*QTY"/.test(x.body) ? " ★수량" : ""}`).join("\n").slice(0, 3900) });
+    const hot = list.filter((x) => /PROD_CD|PROD_DES|품목명/.test(x.body) && /QTY|수량/.test(x.body)).sort((a, b) => b.body.length - a.body.length).slice(0, 3);
+    hot.forEach((x, i) => {
+      const at = Math.max(0, x.body.search(/PROD_CD|PROD_DES|품목명/) - 700);
+      steps.push({ name: `${name} 품목 자료 ${i + 1} 요청`, url: x.url, text: `머리글: ${JSON.stringify(x.headers).slice(0, 500)}\n본문: ${x.reqBody.slice(0, 3300)}` });
+      steps.push({ name: `${name} 품목 자료 ${i + 1} 응답`, url: x.url, note: `${x.ct} · ${x.body.length}자 · ${at}번째부터`, text: x.body.slice(at, at + 3900) });
+    });
+  };
+  const labelAt = (label) => async () => { for (const f of page.frames()) { try { const l = f.getByText(label, { exact: true }); const n = await l.count(); for (let i = n - 1; i >= 0; i--) { const el = l.nth(i); if (!(await el.isVisible().catch(() => false))) continue; if (await el.evaluate((e) => !!e.closest("[ep-type], .wrapper-widget-list, .widget-list-body")).catch(() => true)) continue; return el; } } catch {} } return null; };
+  // 메뉴 열기 — 보이는 글자 → 메뉴 검색 → 메뉴 자료의 경로대로 위에서부터
+  const openMenu = async (label) => {
+    let link = await until(labelAt(label), 2000, 300), route = link ? "첫 화면" : "";
+    if (!link) {
+      const search = await findVisible(["#inputFavMSearch", "input[placeholder*='메뉴']"]);
+      if (search) { await search.click().catch(() => {}); await search.fill("").catch(() => {}); await search.type(label, { delay: 120 }); link = await until(labelAt(label), 8000, 300); if (link) route = "메뉴 검색"; }
+    }
+    if (!link) {
+      await page.keyboard.press("Escape").catch(() => {});
+      if (!menuRaw) await until(() => menuRaw, 5000, 250);
+      const mp = menuPathOf(label); route = `메뉴 경로 ${mp.path.join(" › ") || mp.why}`;
+      for (const x of mp.path.slice(0, -1)) { const el = await until(labelAt(x), 6000, 300); if (!el) break; await tap(el); await sleep(700); }
+      link = await until(labelAt(label), 6000, 300);
+    }
+    const how = link ? await tap(link) : "";
+    return { ok: !!how, route: `${route} · ${how || "못 누름"}` };
+  };
+  if (job.mode === "itemprobe") {
+    await until(labelAt("판매조회"), HOME_WAIT, 400);
+    try {
+      phase = 20; let n0 = cap.length;
+      const m = await openMenu("판매현황");
+      await sleep(6000); await snap("P1 판매현황 화면", m.route);
+      phase = 21;
+      const b = await findVisible(["button:has-text('검색(F8)')", "a:has-text('검색(F8)')", "button:has-text('검색')"]);
+      if (b) await tap(b); else await page.keyboard.press("F8").catch(() => {});
+      await sleep(12000); await snap("P2 판매현황 조회 뒤", b ? "" : "검색 단추를 못 찾아 F8");
+      for (const f of page.frames()) { try { const h = await f.evaluate(() => { const t = [...document.querySelectorAll("table")].filter((x) => /품목|수량/.test(x.innerText || "")).sort((a, b) => b.rows.length - a.rows.length)[0]; return t ? `${t.rows.length}줄\n${t.outerHTML.replace(/ style="[^"]*"/g, "").slice(0, 3700)}` : ""; }); if (h) steps.push({ name: "P2 판매현황 표", url: f.url(), text: h }); } catch {} }
+      capNote("P2 판매현황", n0);
+    } catch (e) { steps.push({ name: "P2 오류", note: e.message }); }
+    try {
+      phase = 22; const n1 = cap.length;
+      const m = await openMenu("판매조회"); await sleep(5000); await snap("P3 판매조회 화면", m.route);
+      phase = 23; const n2 = cap.length;
+      const slip = await until(async () => { for (const f of page.frames()) { try { const l = f.locator("a").filter({ hasText: /^\s*\d{4}\/\d{2}\/\d{2}\s*-\s*\d+/ }); const n = await l.count(); for (let i = 0; i < n; i++) if (await l.nth(i).isVisible()) return l.nth(i); } catch {} } return null; }, 8000, 400);
+      if (slip) await tap(slip);
+      await sleep(9000); await snap("P4 전표 연 화면", slip ? "" : "전표 번호 링크를 못 찾음");
+      capNote("P4 전표", n2);
+      if (n2 === n1) steps.push({ name: "P3 자료 없음", note: "" });
+    } catch (e) { steps.push({ name: "P4 오류", note: e.message }); }
+    out.ok = true; await finish();
+  }
 
   if (job.mode === "stock") {
     const r = await readStock(true);
