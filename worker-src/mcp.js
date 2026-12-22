@@ -855,7 +855,7 @@ async function toolGetSection(args, env) {
   // 배포 확인용 마커 — 어떤 커밋이 라이브인지 원격에서 검증 (Claude가 배포 상태 점검에 사용)
   if (section === "_version") {
     // 배포 확인용 — 앱(index.html)만 바뀐 커밋은 자동 배포가 안 걸리는 경우가 있어, 앱을 고칠 때 이 값을 같이 올려 배포를 확실히 한다
-    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-22-items6", note: "판매 현황: 전표별 품목 보기 · 품목별 매출 추이 탭 · 로봇이 이카운트에서 품목 줄 읽기" }) }] };
+    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-22-items7", note: "판매 현황: 전표별 품목 보기 · 품목별 매출 추이 탭 · 로봇이 이카운트에서 품목 줄 읽기" }) }] };
   }
   // 뉴스 탭 진단 — "_news:피드" (캐시 사용) · "_news:피드:fresh" (출처를 새로 시도). 어느 출처로 받았는지·실패 이유·첫 기사 제목 몇 개
   if (section.startsWith("_news:")) {
@@ -925,6 +925,16 @@ async function toolGetSection(args, env) {
     return { content: [{ type: "text", text: JSON.stringify({ 안내: "이카운트 판매현황 엑셀로 올린 실제 판매. total=합계(없으면 공급가). covered=이 기간 중 엑셀이 들어온 범위 — 그 밖의 날은 아직 안 올린 것", ...r }) }] };
   }
   // 판매현황 요약(캠퍼스 판매현황 창) — "_salesum:" + JSON {from,to,top,slips} : 품목 전부(top, 기본 500)·전표 목록은 slips:true 일 때만
+  // 품목별 매출 — _items:2026-01-01:2026-12-31[:품목 이름 일부]  (앱 「판매 현황 › 품목」과 같은 계산. 읽기만)
+  if (section.startsWith("_items:")) {
+    const [from, to, q = ""] = section.slice(7).split(":");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(from || "") || !/^\d{4}-\d{2}-\d{2}$/.test(to || "")) return errContent("_items:시작일:끝일[:품목 이름] 으로 부르세요 (예: _items:2026-01-01:2026-12-31)");
+    const { salesProductsMonthly } = await import("./salesitems.js"); const t0 = Date.now(), r = await salesProductsMonthly(env, from, to);
+    const sum = (p) => Object.values(p.m).reduce((a, x) => [a[0] + x[0], a[1] + x[1]], [0, 0]), 이름 = q.replace(/\s/g, "");
+    const L = r.products.filter((p) => !이름 || p.name.replace(/\s/g, "").includes(이름)).map((p) => ({ p, s: sum(p) })).sort((a, b) => b.s[1] - a.s[1]);
+    return textContent({ 안내: "금액은 부가세 포함, 반품은 뺀 값. 달별: 전표합계(s) · 품목으로 풀린 금액(i) · 전표 수(n) · 품목이 있는 전표 수(k)", 기간: `${from}~${to}`, 걸린ms: Date.now() - t0, 품목수: L.length, 달별: r.months,
+      품목: L.slice(0, 이름 ? 40 : 60).map(({ p, s }) => ({ 품목: p.name, 수량: Math.round(s[0] * 100) / 100, 금액: Math.round(s[1]), ...(이름 ? { 달별: p.m } : {}) })) });
+  }
   if (section.startsWith("_salesum:")) {
     let o = {}; try { o = JSON.parse(section.slice(9)); } catch { return errContent("_salesum 인자 JSON 이 잘못됐습니다."); }
     if (!/^\d{4}-\d{2}-\d{2}$/.test(o.from || "") || !/^\d{4}-\d{2}-\d{2}$/.test(o.to || "") || o.from > o.to) return errContent("from·to(YYYY-MM-DD)가 필요합니다.");
