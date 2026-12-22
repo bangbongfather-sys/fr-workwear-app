@@ -1,7 +1,7 @@
 // ── 이카운트 전표별 품목 줄 (판매 로봇이 읽어 온다) ──
 // 「판매 현황」의 전표 자료(/frw_sales)는 전표당 합계 한 줄뿐이라 품목별 매출을 낼 수 없다. 품목 줄은 여기 따로 둔다 —
 // 같은 칸에 섞으면 매출 합계가 두 번 더해지므로 절대 /frw_sales 에 넣지 않는다.
-//   /frw_sales_items/<YYYY-MM-DD>/n<전표번호> = { no, c(거래처), t(줄 합계), l: [ { code, name, spec, qty, price, supply, vat, total } ] }
+//   /frw_sales_items/<YYYY-MM-DD>/n<전표번호> = { no, c(거래처), t(줄 합계), v(이카운트에서 고친 횟수), l: [ { code, name, spec, qty, price, supply, vat, total } ] }
 //   /frw_sales_items_meta = { imports: [ { at, from, to, slips, lines, total, bad } ] }   (최근 60회 — 어느 기간을 받았는지)
 // 같은 기간을 다시 받으면 그 기간의 날짜들을 통째로 바꾼다 → 몇 번을 받아도 중복이 없다.
 const FB_HOST = "njsafety-2ee24-default-rtdb.asia-southeast1.firebasedatabase.app";   // sales.js 와 같게
@@ -61,7 +61,7 @@ export async function salesItemsImport(env, { from, to, rows, slips } = {}) {
   const badKeys = new Set(chk.bad.map((b) => `${b.d}|${b.no}`));
   for (const s of list) {
     const no = noOf(s.no), key = `${s.d}|${no}`; let v = null;
-    if (!badKeys.has(key)) { const g = m.get(key); v = { no, c: str(s.c) || g.c, t: Math.round(g.t), l: g.l }; }
+    if (!badKeys.has(key)) { const g = m.get(key); v = { no, c: str(s.c) || g.c, t: Math.round(g.t), l: g.l, ...(n(s.v) ? { v: n(s.v) } : {}) }; }
     else { const o = old[s.d] && old[s.d][`n${no}`]; if (o && Math.round(o.t) === Math.round(n(s.total))) { v = o; kept++; } }
     if (!v) continue;
     (by[s.d] = by[s.d] || {})[`n${no}`] = v; count++; lines += listOf(v.l).length; total += v.t;
@@ -74,6 +74,16 @@ export async function salesItemsImport(env, { from, to, rows, slips } = {}) {
   const meta = await get(env, IMETA).catch(() => null);
   await fetch(url(IMETA, env.FIREBASE_DB_SECRET), { method: "PUT", body: JSON.stringify({ imports: listOf(meta && meta.imports).concat(entry).slice(-60) }) });
   return { ok: true, ...entry, of: list.length, badList: chk.bad.slice(0, 20) };
+}
+
+// 판매 반영 때 로봇이 묻는다 — 이 전표들 가운데 품목을 (다시) 읽어야 하는 것이 있는 기간. 읽기만 한다.
+//   품목이 없거나, 합계가 다르거나, 품목을 읽은 뒤 이카운트에서 또 고친 전표(고친 횟수가 다름 — 금액은 같고 사이즈만 바꾼 것도 잡는다)
+export async function salesItemsNeed(env, slips) {
+  const list = (Array.isArray(slips) ? slips : []).filter((s) => s && DAY.test(s.d || "") && /^\d+$/.test(noOf(s.no)));
+  if (!list.length) return { ok: true, need: 0 };
+  const days = list.map((s) => s.d).sort(), old = (await get(env, ITEMS, range(days[0], days[days.length - 1]))) || {};
+  const miss = list.filter((s) => { const o = old[s.d] && old[s.d][`n${noOf(s.no)}`]; return !o || Math.round(n(o.t)) !== Math.round(n(s.total)) || (n(s.v) && n(o.v) !== n(s.v)); }).map((s) => s.d).sort();
+  return miss.length ? { ok: true, need: miss.length, from: miss[0], to: miss[miss.length - 1] } : { ok: true, need: 0 };
 }
 
 // 「같은 제품 묶기」에서 사람이 고른 것 — /frw_sales_prod_groups/<키> = { n, to, at }.  품목 자료는 건드리지 않고 보여 줄 때만 쓴다

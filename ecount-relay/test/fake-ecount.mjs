@@ -114,7 +114,7 @@ function go(){${o.items ? "setTimeout(links,1500);" : ""}fetch('/ecount/ECAPI/SV
       return json(s, { code: o.codes[Math.min(st.needs, o.codes.length) - 1], alsoStock: o.alsoStock });
     }
     if (u === "/api/ecount/websales/pending") return json(s, { pending: false });
-    if (u === "/api/ecount/websales/push") { const b = JSON.parse(await body(q)); if (b.mode === "itemspart") { (st.parts = st.parts || []).push(b.items); return json(s, { ok: true, items: { ok: true, slips: b.items.slips.length, lines: b.items.rows.length, bad: 0, of: b.items.slips.length } }); } st.push = b; return json(s, { ok: true, saved: true }); }
+    if (u === "/api/ecount/websales/push") { const b = JSON.parse(await body(q)); if (b.mode === "itemspart" && b.items.ask) { st.ev.push("ask"); return json(s, o.need ? { ok: true, need: 1, from: o.need[0], to: o.need[1] } : { ok: true, need: 0 }); } if (b.mode === "itemspart") { (st.parts = st.parts || []).push(b.items); return json(s, { ok: true, items: { ok: true, slips: b.items.slips.length, lines: b.items.rows.length, bad: 0, of: b.items.slips.length } }); } st.push = b; return json(s, { ok: true, saved: true }); }
     s.statusCode = 404; s.end("no");
   });
   return new Promise((res) => server.listen(o.port, "127.0.0.1", () => res({ st, ALL, STOCK, TODAY, close: () => new Promise((r) => server.close(r)) })));

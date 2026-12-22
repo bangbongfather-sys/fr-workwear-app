@@ -21406,7 +21406,7 @@ function SlipItems({ day, no, total, stamp, onProduct }) {
       </div>); })}
     <div style={{ display: "flex", justifyContent: "space-between", gap: 10, paddingTop: 8, fontWeight: 700, color: "var(--text1)" }}><span>합계 {fmtQty(qty)}개</span><span style={R}>{W(sum)}원</span></div>
     <div style={{ fontSize: 11, color: "var(--text3)", marginTop: 4 }}>단가는 부가세 별도, 금액은 부가세 포함이에요.</div>
-    {off !== 0 && <div style={{ fontSize: 12, color: "var(--warning-text)", marginTop: 6 }}>품목 합계가 전표 합계({W(total)}원)와 {W(Math.abs(off))}원 달라요 — 전표를 고친 뒤 다시 가져오지 않았을 수 있어요.</div>}
+    {off !== 0 && <div style={{ fontSize: 12, color: "var(--warning-text)", marginTop: 6 }}>품목 합계가 전표 합계({W(total)}원)와 {W(Math.abs(off))}원 달라요 — 이카운트에서 전표를 고친 뒤 품목을 다시 가져오지 않았어요. <button type="button" onClick={() => salesItemsAsk(`${day.slice(0, 7)}-01`, ymMonthEnd(day.slice(0, 7)))} style={{ border: "none", background: "none", padding: "4px 0", color: "var(--accent-strong)", fontWeight: 700, fontSize: 13, cursor: "pointer", fontFamily: "inherit" }}>{Number(day.slice(5, 7))}월 품목 다시 가져오기</button></div>}
   </>);
 }
 // 같은 제품 묶기 — 이름에서 「연도」만 다른 품목을 한 제품으로 본다: 「방염 하계 남방(2026)」 = 「방염 하계 남방」, 「(melange2024)」 = 「(melange)」.
@@ -22283,6 +22283,8 @@ const robotMd = (d) => String(d || "").slice(5).replace("-", ".");
 // 로봇 재고 결과 — 재고만 요청했으면 따로 알리고, 판매 반영에 같이 붙었으면 판매 알림 끝에 붙인다
 const robotStockNote = (s) => !s ? "" : s.ok ? `재고 ${Number(s.items || 0).toLocaleString("ko-KR")}개 품목 반영(바뀐 ${s.changed != null ? s.changed : 0}개)` : `재고는 못 가져왔어요(${s.error || "원인을 알 수 없어요"})`;
 const robotStockToast = (l) => { const s = l && l.stock; if (l && l.ok && s && s.ok) showToast(`이카운트 재고를 반영했어요 — ${Number(s.items || 0).toLocaleString("ko-KR")}개 품목 · 바뀐 품목 ${s.changed != null ? s.changed : 0}개`, "success"); else showToast(`이카운트 재고를 가져오지 못했어요 — ${(s && s.error) || (l && l.error) || "원인을 알 수 없어요"}`, "error"); };
+// 판매 반영에 딸려 온 품목 — 새로 생겼거나 고쳐진 전표가 있을 때만 온다
+const robotItemsNote = (it) => !it ? "" : !it.ok ? ` · 바뀐 전표의 품목은 못 가져왔어요(${it.error || "원인을 알 수 없어요"})` : ` · 바뀐 전표 품목도 반영${it.bad ? `(${it.bad}건은 못 맞춤)` : ""}`;
 const robotItemsToast = (l) => { const it = (l && l.items) || {}, W = (n) => Number(n || 0).toLocaleString("ko-KR"); if (l && l.ok && it.ok) showToast(`전표별 품목을 반영했어요 — 전표 ${W(it.slips)}건 · 품목 ${W(it.lines)}줄${it.bad ? ` · 합계가 안 맞는 전표 ${W(it.bad)}건` : ""}`, "success"); else showToast(`품목을 가져오지 못했어요 — ${it.error || (l && l.error) || "원인을 알 수 없어요"}`, "error"); };
 const robotAgo = (ms) => { const m = Math.max(1, Math.round((Date.now() - ms) / 60e3)); return m < 60 ? `${m}분 전` : m < 1440 ? `${Math.round(m / 60)}시간 전` : `${Math.round(m / 1440)}일 전`; };
 // via "sms" = 맥을 기다리지 않고 곧바로 GitHub 로봇으로 — 이카운트가 보내는 문자 인증번호를 앱에 넣어 주면 진행된다
@@ -23061,7 +23063,7 @@ function SalesRobotWatcher() {
         try { localStorage.removeItem(SALES_ROBOT_WAIT); } catch {}
         if (j.last.mode === "stock") robotStockToast(j.last);
         else if (j.last.mode === "items") robotItemsToast(j.last);
-        else if (j.last.ok) showToast(`이카운트 판매 내역을 반영했어요 — ${robotMd(j.last.from)}~${robotMd(j.last.to)} · ${Number(j.last.count != null ? j.last.count : j.last.rows || 0).toLocaleString("ko-KR")}건${j.last.stock ? ` · ${robotStockNote(j.last.stock)}` : ""}`, "success");
+        else if (j.last.ok) showToast(`이카운트 판매 내역을 반영했어요 — ${robotMd(j.last.from)}~${robotMd(j.last.to)} · ${Number(j.last.count != null ? j.last.count : j.last.rows || 0).toLocaleString("ko-KR")}건${j.last.stock ? ` · ${robotStockNote(j.last.stock)}` : ""}${robotItemsNote(j.last.items)}`, "success");
         else showToast(`이카운트에서 가져오지 못했어요 — ${j.last.error || "원인을 알 수 없어요"}`, "error");
         setRobot(null); return;
       }
@@ -23200,7 +23202,7 @@ function SalesTab({ pendingFile = null, clearPending, darkMode = false, clientsD
         try { localStorage.removeItem(SALES_ROBOT_WAIT); } catch {}
         if (j.last.mode === "stock") robotStockToast(j.last);
         else if (j.last.mode === "items") { robotItemsToast(j.last); setTick(t => t + 1); }
-        else if (j.last.ok) { showToast(`이카운트 판매 내역을 반영했어요 — ${robotMd(j.last.from)}~${robotMd(j.last.to)} · ${fmt(j.last.count != null ? j.last.count : j.last.rows)}건${j.last.total != null ? ` · ${won(j.last.total)}` : ""}${j.last.stock ? ` · ${robotStockNote(j.last.stock)}` : ""}`, "success"); setTick(t => t + 1); }
+        else if (j.last.ok) { showToast(`이카운트 판매 내역을 반영했어요 — ${robotMd(j.last.from)}~${robotMd(j.last.to)} · ${fmt(j.last.count != null ? j.last.count : j.last.rows)}건${j.last.total != null ? ` · ${won(j.last.total)}` : ""}${j.last.stock ? ` · ${robotStockNote(j.last.stock)}` : ""}${robotItemsNote(j.last.items)}`, "success"); setTick(t => t + 1); }
         else showToast(`이카운트에서 가져오지 못했어요 — ${j.last.error || "원인을 알 수 없어요"}`, "error");
       } else if (wait && !j.req && Date.now() - wait > 90e3) { try { localStorage.removeItem(SALES_ROBOT_WAIT); } catch {} }   // 취소됐거나 너무 오래돼 사라진 요청
       if (j.req) timer = setTimeout(step, j.req.auth && j.req.auth.state !== "need" ? 1500 : j.req.auth || j.req.claimed ? 2500 : 5000);   // 번호를 넣은 뒤엔 더 자주 본다 — 끝나는 걸 바로 알리려고
