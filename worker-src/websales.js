@@ -22,6 +22,7 @@ const FB_HOST = "njsafety-2ee24-default-rtdb.asia-southeast1.firebasedatabase.ap
 const REQ = "/frw_websales_req", LOG = "/frw_websales_log", SHOTS = "/frw_websales_shots", SEEN = "/frw_websales_seen", DUMP = "/frw_websales_dump";
 const HIST = "/frw_websales_hist";
 const CHECK = "/frw_websales_check";   // 매일 아침 로그인 점검(authcheck — 인증 창·문자 칸까지만, 문자는 안 보냄) 마지막 결과   // 최근 실행 30번의 짧은 기록 (어디서 실패하는지 한눈에)
+const BLOCK = "/frw_websales_block";   // { atMs } — 이카운트 「접속국가설정」이 GitHub(미국) 로봇을 막고 있음. GitHub 로봇이 다시 로그인에 성공하면 지운다
 const GH_REPO = "bangbongfather-sys/fr-workwear-app", GH_WORKFLOW = "ecount-sales.yml", GH_ISS = "https://token.actions.githubusercontent.com", GH_AUD = "nj-websales";
 const CLAIM_TTL = 12 * 60e3;   // 맥이 가져간 뒤 12분 안에 결과가 없으면 다시 가져갈 수 있게
 const REQ_TTL = 6 * 3600e3;    // 6시간 넘게 아무도 안 가져간 요청은 버린다 (맥이 꺼져 있던 경우)
@@ -71,6 +72,8 @@ export async function websalesGhAuth(env, token) {
 //   맥은 평소 쓰던 인터넷이라 인증 없이 되므로, 맥이 켜져 있으면 맥에 먼저 맡긴다. 끄려면 Cloudflare 변수 WEBSALES_GH = "off".
 const ghOn = (env) => !!env.GITHUB_ACTIONS_TOKEN && env.WEBSALES_GH !== "off";
 const MAC_LIVE = 150e3;      // 맥은 1분마다 묻는다 — 2분 30초 안에 물었으면 켜져 있는 것으로 본다
+const HAND_WAIT = 180e3;     // 해외 접속이 막혀 맥에 넘긴 요청 — 맥이 이만큼 안 가져가면 거두고 실패를 알린다(끝없이 기다리지 않게)
+const BLOCK_TTL = 24 * 3600e3;
 const GH_FALLBACK = 100e3;   // 맥에 맡겼는데 이만큼 지나도 안 가져가면 GitHub 로봇을 깨운다
 async function ghWake(env) {
   if (!ghOn(env)) return null;
@@ -113,6 +116,12 @@ export async function websalesRequest(env, { mode = "probe", from = "", to = "",
     return { ok: true, already: true, message: "이미 걸린 요청이 있어요 — 맥이 처리 중이거나 곧 가져갑니다", req: { mode: cur.mode, from: cur.from, to: cur.to, at: cur.at, atMs: cur.atMs } };
   }
   const req = { mode, from: DAY.test(from) ? from : "", to: DAY.test(to) ? to : "", at: kstAt(), atMs: Date.now(), by: clip(by, 30) };
+  // 이카운트가 해외 접속을 막고 있는 동안엔, 「문자 인증으로 반영」을 눌러도 맥이 켜져 있으면 맥에 맡긴다(한국에서 접속하므로 안 막힌다).
+  //   맥이 안 가져가면 GitHub 로봇이 이어받는다 — 그 사이 설정을 풀었을 수도 있어서.
+  if (only === "github" && by === "app") {
+    const [bl, sn] = await Promise.all([fbGet(env, BLOCK).catch(() => null), fbGet(env, SEEN).catch(() => 0)]);
+    if (bl && Date.now() - Number(bl.atMs) < BLOCK_TTL && Number(sn) && Date.now() - Number(sn) < MAC_LIVE) only = "";
+  }
   if (only === "github" || only === "mac") req.only = only;   // 점검용 — 한쪽 로봇만 가져가게
   if (yields) { if (!(await fbPutIfMatch(env, REQ, req, etag).catch(() => false))) return { ok: false, busy: true, error: "로봇이 방금 다른 일을 시작했어요. 2~3분 뒤 다시 눌러 주세요" }; }   // 그 사이 정찰을 가져갔으면 덮어쓰지 않는다
   else await fbPut(env, REQ, req);
@@ -149,6 +158,11 @@ export async function websalesPush(env, b = {}, dev = "", hooks = {}) {
   // 품목을 석 달씩 나눠 보내는 중간 묶음 — 저장만 하고 요청·기록은 마지막 결과가 정리한다
   if (b.mode === "itemspart" && b.items && b.items.ask) return salesItemsNeed(env, b.items.slips).catch((e) => ({ ok: false, error: clip(e && e.message, 200) }));   // 묻기만 — 저장하지 않는다
   if (b.mode === "itemspart") return { ok: true, items: await salesItemsImport(env, b.items || {}).catch((e) => ({ ok: false, error: clip(e && e.message, 200) })) };
+  // GitHub 로봇이 「접속국가설정」에 막혔는지 기억해 둔다 (로그인까지 간 실행이면 지운다)
+  if (dev === "github") {
+    if (b.block === "country") await fbPut(env, BLOCK, { at, atMs: Date.now() }).catch(() => {});
+    else if (b.ok) await fbPut(env, BLOCK, null).catch(() => {});
+  }
   if (b.mode === "authcheck") {
     // 점검은 사람이 건 요청·마지막 실행 기록을 건드리지 않는다 (점검용으로 건 요청이었으면 그것만 치운다)
     const chk = { at, atMs: Date.now(), ok: !!b.ok, error: clip(b.error, 300), version: clip(b.version, 30), took: Number(b.took) || 0, dev: clip(dev, 20) };
@@ -201,6 +215,17 @@ export async function websalesPush(env, b = {}, dev = "", hooks = {}) {
   } catch {}
   const shots = (Array.isArray(b.shots) ? b.shots : []).slice(0, 14).filter((x) => x && typeof x.data === "string" && x.data.length < 900000).map((x) => ({ name: clip(x.name, 60), data: x.data }));
   await fbPut(env, SHOTS, shots.length ? shots : null).catch(() => {});
+  // 해외 접속이 막혀 실패했는데 맥이 켜져 있으면 — 요청을 지우지 않고 맥에 넘긴다 (대표님이 다시 누르지 않아도 되게)
+  if (cur && cur.atMs && dev === "github" && b.block === "country" && ["import", "items", "stock"].includes(cur.mode)) {
+    const sn = Number(await fbGet(env, SEEN).catch(() => 0)) || 0;
+    if (sn && Date.now() - sn < MAC_LIVE) {
+      const { etag, value: q } = await fbGetTagged(env, REQ).catch(() => ({ etag: null, value: null }));
+      if (q && Number(q.atMs) === Number(cur.atMs) && q.claim && q.claim.dev === "github") {
+        const { claim, auth, gh, ...rest } = q;
+        if (await fbPutIfMatch(env, REQ, { ...rest, only: "mac", handed: Date.now() }, etag).catch(() => false)) return { ok: true, saved: true, handed: true, result, stock, items };
+      }
+    }
+  }
   // 이 결과의 요청만 치운다 — 이 로봇(dev)이 가져간 그 요청일 때만. 결과를 보내는 사이 앱이 새 요청을 걸었거나 다른 로봇이 가져갔으면 그대로 둔다
   if (cur && cur.atMs) await clearReqIf(env, (r) => Number(r.atMs) === Number(cur.atMs) && !!r.claim && String(r.claim.dev || "") === clip(dev, 20)).catch(() => {});
   return { ok: true, saved: true, result, stock, items };
@@ -267,6 +292,10 @@ export async function websalesBrief(env) {
   const [req, log, seen] = await Promise.all([fbGet(env, REQ).catch(() => null), fbGet(env, LOG).catch(() => null), fbGet(env, SEEN).catch(() => null)]);
   const s = Number(seen) || 0;
   let live = req && req.atMs && Date.now() - req.atMs < REQ_TTL ? req : null;
+  // 해외 접속이 막혀 맥에 넘겼는데 맥도 안 가져가면 요청을 거둔다 — 앱에는 막힌 이유와 푸는 방법이 뜬다
+  if (live && live.handed && !live.claim && Date.now() - Number(live.handed) > HAND_WAIT) {
+    if (await clearReqIf(env, (r) => Number(r.atMs) === Number(live.atMs) && !r.claim).catch(() => false)) live = null;
+  }
   // 맥에 맡겼는데 한참 안 가져가면(잠들었거나 꺼짐) GitHub 로봇을 깨운다
   if (live && !live.claim && !live.gh && live.only !== "mac" && Date.now() - live.atMs > GH_FALLBACK && ghOn(env)) {
     const gh = await ghWake(env); if (gh) { live = { ...live, gh }; await fbPut(env, REQ, live).catch(() => {}); }
@@ -276,13 +305,13 @@ export async function websalesBrief(env) {
     const gh = await ghWake(env); if (gh) { live = { ...live, gh: { ...gh, again: true } }; await fbPut(env, REQ, live).catch(() => {}); }
   }
   const au = live && live.auth;
-  const chk = await fbGet(env, CHECK).catch(() => null);
+  const [chk, bl] = await Promise.all([fbGet(env, CHECK).catch(() => null), fbGet(env, BLOCK).catch(() => null)]);
   const r = log && log.result;
   return { ok: true, now: Date.now(),
     mac: { seen: s, alive: !!s && Date.now() - s < 5 * 60e3, installed: !!s },
-    gh: { on: ghOn(env) },
+    gh: { on: ghOn(env), blocked: !!(bl && Date.now() - Number(bl.atMs) < BLOCK_TTL) },
     check: chk && chk.atMs ? { at: chk.at, atMs: chk.atMs, ok: !!chk.ok, error: chk.error || "" } : null,
-    req: live ? { mode: live.mode, from: live.from, to: live.to, at: live.at, atMs: live.atMs, alsoStock: !!live.alsoStock, claimed: !!(live.claim && Date.now() - Number(live.claim.ts) < CLAIM_TTL), by: (live.claim && live.claim.dev) || "",
+    req: live ? { mode: live.mode, from: live.from, to: live.to, at: live.at, atMs: live.atMs, alsoStock: !!live.alsoStock, handed: !!live.handed, claimed: !!(live.claim && Date.now() - Number(live.claim.ts) < CLAIM_TTL), by: (live.claim && live.claim.dev) || "",
       gh: live.gh ? { ok: !!live.gh.ok, error: live.gh.error || "" } : null,
       auth: au ? { state: au.state, hint: au.hint || "", at: Number(au.at) || 0, error: au.error || "" } : null } : null,
     last: log ? { at: log.at, atMs: Number(log.atMs) || 0, reqAtMs: Number(log.reqAtMs) || 0, mode: log.mode, from: log.from, to: log.to, ok: !!log.ok, error: clip(log.error || (r && r.ok === false && r.error) || "", 300),
