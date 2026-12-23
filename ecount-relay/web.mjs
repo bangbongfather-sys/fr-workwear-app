@@ -23,7 +23,7 @@ import { fileURLToPath } from "node:url";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 
-const VERSION = "2026-12-22-items7";
+const VERSION = "2026-12-23-country1";
 // 기다리는 시간(시험 때만 줄인다): 인증번호 기다림 횟수(1.5초마다), 첫 화면 「판매조회」 기다림(ms)
 const AUTH_POLLS = Number(process.env.NJ_AUTH_POLLS) || 176, HOME_WAIT = Number(process.env.NJ_HOME_WAIT) || 40000;
 const GH = !!process.env.GITHUB_ACTIONS;   // GitHub Actions 에서 도는 중
@@ -477,9 +477,17 @@ try {
       steps.push({ name: "2 비밀번호 변경 알림 넘김", note: `「다음에변경」 누름 (${pwLater}번째) — 비밀번호는 그대로` });
       return true;
     };
+    // 이카운트 「접속국가설정」이 이 로봇의 나라(GitHub = 미국)를 막은 경우 — 다시 눌러도 소용없으니 바로 멈추고 이유를 정확히 알린다
+    //   (2026-12-22 22:52부터 GitHub 네 번: 「접속국가설정으로 인해 로그인할 수 없습니다」 창이 떴는데 못 알아보고 50초 기다린 뒤 「로그인이 안 됐습니다」로만 알림)
+    let notice = "";
     for (let i = 0; i < 90 && inside < 2; i++) {
       await sleep(400);
       const txt = await bodyText();
+      if (/접속\s*국가\s*설정/.test(txt) && !loggedIn()) {
+        out.block = "country"; await snap("2 로그인 뒤", "접속국가설정에 막힘");
+        await fail(GH ? "이카운트 「접속국가설정」이 해외 접속을 막아서, 미국에 있는 문자 인증 로봇이 로그인하지 못했습니다 (비밀번호·문자 문제 아님)" : "이카운트 「접속국가설정」이 이 맥의 접속 위치를 막아서 로그인하지 못했습니다 (비밀번호·문자 문제 아님)");
+      }
+      notice = (txt.match(/[^\n]*(?:할 수 없습니다|일치하지 않습니다|초과하였습니다|잠[겼김]|차단)[^\n]*/) || [""])[0].trim().slice(0, 150);   // 그 밖의 거절 안내 문구
       if (/추가\s*보안\s*인증|2단계\s*인증/.test(txt)) { extra = true; break; }
       if (await skipPwNotice(txt)) { inside = 0; continue; }
       inside = loggedIn() ? inside + 1 : 0;
@@ -556,7 +564,7 @@ try {
     }
     // 마지막으로 한 번 더 — 알림 창이 늦게 떠서 위에서 못 넘긴 경우
     if (!loggedIn() && await skipPwNotice()) { for (let k = 0, ok3 = 0; k < 40 && ok3 < 2; k++) { await sleep(400); ok3 = loggedIn() ? ok3 + 1 : 0; } }
-    if (!loggedIn()) await fail(`로그인이 안 됐습니다${dialogs.length ? ` — ${dialogs.join(" / ")}` : " — 화면 사진의 안내 문구를 확인해 주세요"}`);
+    if (!loggedIn()) await fail(`로그인이 안 됐습니다${dialogs.length ? ` — ${dialogs.join(" / ")}` : notice ? ` — 이카운트 안내: ${notice}` : " — 화면 사진의 안내 문구를 확인해 주세요"}`);
   } else await snap("2 이미 로그인돼 있음", "", false);
 
   // ── 품목 정찰 (mode "itemprobe") — 전표 한 장을 열 때와 「판매현황」을 조회할 때 품목 줄이 어떤 모양으로 오는지 기록만 한다 (읽기만, 저장·수정 단추는 누르지 않는다) ──
