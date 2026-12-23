@@ -23,9 +23,9 @@ import { fileURLToPath } from "node:url";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 
-const VERSION = "2026-12-23-country1";
+const VERSION = "2026-12-23-fast1";
 // 기다리는 시간(시험 때만 줄인다): 인증번호 기다림 횟수(1.5초마다), 첫 화면 「판매조회」 기다림(ms)
-const AUTH_POLLS = Number(process.env.NJ_AUTH_POLLS) || 176, HOME_WAIT = Number(process.env.NJ_HOME_WAIT) || 40000;
+const AUTH_POLLS = Number(process.env.NJ_AUTH_POLLS) || 0, HOME_WAIT = Number(process.env.NJ_HOME_WAIT) || 40000;
 const GH = !!process.env.GITHUB_ACTIONS;   // GitHub Actions 에서 도는 중
 const APP = process.env.NJ_APP || "https://fr-workwear-app.njsafety91.workers.dev";
 const DIR = process.env.NJ_DIR || (GH ? join(process.env.RUNNER_TEMP || "/tmp", "nj-ecount") : join(homedir(), "Library/Application Support/nj-ecount"));
@@ -83,7 +83,7 @@ if (cmd === "check") {
   const p = await api("/api/ecount/websales/pending");
   if (GH && p && p.error) { say("회사 앱이 받아 주지 않았습니다:", p.error); process.exit(1); }
   if (!p || !p.pending) { if (GH) say(p && p.busy ? "다른 로봇이 이미 처리 중 — 끝" : "걸린 요청 없음 — 끝"); process.exit(0); }
-  job = { mode: p.mode || "probe", from: p.from || "", to: p.to || "", alsoStock: !!p.alsoStock };
+  job = { mode: p.mode || "probe", from: p.from || "", to: p.to || "", alsoStock: !!p.alsoStock, reqAtMs: Number(p.atMs) || 0 };
   say("요청 받음", JSON.stringify(job));
   if (!GH) try {
     const self = fileURLToPath(import.meta.url);
@@ -92,11 +92,11 @@ if (cmd === "check") {
     if (latest.includes("NJ SAFETY") && latest !== readFileSync(self, "utf8")) {
       writeFileSync(self, latest);
       say("최신 로봇으로 바꿔 실행");
-      const rr = spawnSync(process.execPath, [self, job.mode, job.from, job.to], { stdio: "inherit", env: { ...process.env, NJ_ALSO_STOCK: job.alsoStock ? "1" : "" } });
+      const rr = spawnSync(process.execPath, [self, job.mode, job.from, job.to], { stdio: "inherit", env: { ...process.env, NJ_ALSO_STOCK: job.alsoStock ? "1" : "", NJ_REQ_AT: String(job.reqAtMs || "") } });
       process.exit(rr.status == null ? 1 : rr.status);
     }
   } catch (e) { say("최신본 확인 실패(있던 것으로 계속):", e.message); }
-} else job = { mode: ["import", "authcheck", "stock", "itemprobe", "items"].includes(cmd) ? cmd : "probe", from: a1, to: a2, alsoStock: process.env.NJ_ALSO_STOCK === "1" };
+} else job = { mode: ["import", "authcheck", "stock", "itemprobe", "items"].includes(cmd) ? cmd : "probe", from: a1, to: a2, alsoStock: process.env.NJ_ALSO_STOCK === "1", reqAtMs: Number(process.env.NJ_REQ_AT) || 0 };
 
 const COM = kc("nj-ecount-com"), ID = kc("nj-ecount-web-id"), PW = kc("nj-ecount-web-pw");
 const t0 = Date.now();
@@ -151,10 +151,11 @@ function menuPathOf(label) {
 }
 const unb64 = (raw) => { if (/^[A-Za-z0-9+/=\s]{40,}$/.test(String(raw).slice(0, 200))) { try { const t = Buffer.from(raw, "base64").toString("utf8"); if (/^[\[{]/.test(t.trim())) return t; } catch {} } return raw; };
 let browser = null, page = null;
-const out = { mode: job.mode, from: job.from, to: job.to, ok: false, error: "", version: VERSION };
+const out = { mode: job.mode, from: job.from, to: job.to, ok: false, error: "", version: VERSION, ...(job.reqAtMs ? { reqAtMs: job.reqAtMs } : {}) };   // reqAtMs = 어느 요청을 맡은 것인지 (다른 요청의 결과로 적히지 않게)
 
+const pack = () => { out.steps = steps; out.shots = shots; out.net = net; out.dialogs = dialogs; out.took = Math.round((Date.now() - t0) / 1000); return out; };
 async function finish() {
-  out.steps = steps; out.shots = shots; out.net = net; out.dialogs = dialogs; out.took = Math.round((Date.now() - t0) / 1000);
+  pack();
   try { if (browser) await browser.close(); } catch {}
   const r = CAN_AUTH ? await api("/api/ecount/websales/push", out) : { error: "인증키 없음" };
   say(out.ok ? "끝" : `실패: ${quiet(out.error)}`, "→ 회사 앱:", GH ? (r && r.saved ? "받음" : `못 받음 (${(r && r.error) || "응답 이상"})`) : JSON.stringify(r).slice(0, 300));
@@ -449,7 +450,8 @@ try {
     const id = await findVisible(["#id", "input[name=id]", "input[name=USER_ID]", "input[placeholder*='아이디']", "input[placeholder*='ID']", "input[title*='아이디']"]);
     if (!com || !id) await fail("로그인 화면에서 회사코드·아이디 칸을 찾지 못했습니다 (화면 사진을 보고 맞춰야 함)");
     // 로그인 화면이 다 준비되기 전에 누르면 아무 일도 안 일어난다(2026-12-07 16:36·16:37 GitHub, 2026-12-08 11:37 맥 — 누른 뒤 오간 자료가 없음)
-    await page.waitForLoadState("networkidle", { timeout: 10000 }).catch(() => {});
+    // 다 조용해질 때까지 10초씩 기다리지 않는다 — 2.5초만 보고 누르고, 안 먹었으면(로그인 요청이 안 나감) 곧바로 다시 누른다
+    await page.waitForLoadState("networkidle", { timeout: 2500 }).catch(() => {});
     const pressLogin = async (how) => {
       const c2 = (await findVisible(["#com_code", "input[name=com_code]", "input[name=COM_CODE]", "input[placeholder*='회사코드']", "input[title*='회사코드']"])) || com;
       const i2 = (await findVisible(["#id", "input[name=id]", "input[name=USER_ID]", "input[placeholder*='아이디']", "input[placeholder*='ID']", "input[title*='아이디']"])) || id;
@@ -491,8 +493,8 @@ try {
       if (/추가\s*보안\s*인증|2단계\s*인증/.test(txt)) { extra = true; break; }
       if (await skipPwNotice(txt)) { inside = 0; continue; }
       inside = loggedIn() ? inside + 1 : 0;
-      // 8초·18초가 지나도 로그인이 시작조차 안 됐으면(누른 게 안 먹음) 다시 넣고 다시 누른다 — 처음엔 Enter, 그다음 단추
-      if (!loginStarted && !loggedIn() && (i === 20 || i === 45) && retried < 2) { retried++; steps.push({ name: "2 로그인 다시 누름", note: `${retried}번째 — 누른 뒤 ${Math.round((i + 1) * 0.4)}초 동안 로그인이 시작되지 않음` }); await pressLogin(retried === 1 ? "enter" : "click").catch(() => {}); }
+      // 3초·8초·18초가 지나도 로그인이 시작조차 안 됐으면(누른 게 안 먹음) 다시 넣고 다시 누른다 — 처음엔 Enter, 그다음 단추
+      if (!loginStarted && !loggedIn() && (i === 7 || i === 18 || i === 45) && retried < 3) { retried++; steps.push({ name: "2 로그인 다시 누름", note: `${retried}번째 — 누른 뒤 ${Math.round((i + 1) * 0.4)}초 동안 로그인이 시작되지 않음` }); await pressLogin(retried === 1 ? "enter" : "click").catch(() => {}); }
     }
     await snap("2 로그인 뒤", dialogs.length ? `확인창: ${dialogs.join(" / ")}` : "");
     // 「추가 보안 인증」(처음 보는 기기·위치) — 문자(SMS) 인증을 골라 놓고, 대표님이 회사 앱에 인증번호를 넣어 주면 이어서 진행한다.
@@ -542,7 +544,9 @@ try {
         if (need && need.cancelled) { why = "요청이 취소됐습니다"; break; }
         say("문자 인증번호를 기다리는 중");
         let code = "";
-        for (let k = 0; k < AUTH_POLLS && !code && !why; k++) { await sleep(1500); const r = await api("/api/ecount/websales/auth"); if (r && r.code) code = String(r.code); else if (r && r.cancelled) why = "요청이 취소됐습니다"; }   // 이카운트 유효시간 5분 — 4분 30초까지 기다린다
+        // 이카운트 번호는 5분만 유효하다 — 4분 40초까지만 기다린다. GitHub 는 12분이면 끊기므로 시작 뒤 9분도 넘기지 않는다 (AUTH_POLLS 는 시험용 횟수)
+        const stop = Math.min(Date.now() + 280e3, GH ? t0 + 540e3 : Infinity);
+        for (let k = 0; (AUTH_POLLS ? k < AUTH_POLLS : Date.now() < stop) && !code && !why; k++) { await sleep(800); const r = await api("/api/ecount/websales/auth"); if (r && r.code) code = String(r.code); else if (r && r.cancelled) why = "요청이 취소됐습니다"; }   // 이카운트 유효시간 5분 — 4분 30초까지 기다린다
         if (why) break;
         if (!code) { why = "시간 안에 인증번호가 들어오지 않았습니다"; break; }
         const ins = await codeInputs();
@@ -582,7 +586,15 @@ try {
   const labelAt = (label) => async () => { for (const f of page.frames()) { try { const l = f.getByText(label, { exact: true }); const n = await l.count(); for (let i = n - 1; i >= 0; i--) { const el = l.nth(i); if (!(await el.isVisible().catch(() => false))) continue; if (await el.evaluate((e) => !!e.closest("[ep-type], .wrapper-widget-list, .widget-list-body")).catch(() => true)) continue; return el; } } catch {} } return null; };
   // 메뉴 열기 — 보이는 글자 → 메뉴 검색 → 메뉴 자료의 경로대로 위에서부터
   const openMenu = async (label) => {
-    let link = await until(labelAt(label), 2000, 300), route = link ? "첫 화면" : "";
+    let link = await until(labelAt(label), 600, 200), route = link ? "첫 화면" : "";
+    // 메뉴 자료를 이미 받아 뒀으면 경로대로 바로 연다 — 메뉴 검색부터 해 보면 10초 넘게 헛걸음한다(2026-12-23 실제: 품목 화면 여는 데 55초)
+    const byPath = async () => {
+      const mp = menuPathOf(label); if (!mp.path.length) return `메뉴 경로 ${mp.why}`;
+      for (const x of mp.path.slice(0, -1)) { const el = await until(labelAt(x), 6000, 200); if (!el) break; await tap(el); await sleep(250); }
+      link = await until(labelAt(label), 6000, 200);
+      return `메뉴 경로 ${mp.path.join(" › ")}`;
+    };
+    if (!link && menuRaw) route = await byPath();
     if (!link) {
       const search = await findVisible(["#inputFavMSearch", "input[placeholder*='메뉴']"]);
       if (search) { await search.click().catch(() => {}); await search.fill("").catch(() => {}); await search.type(label, { delay: 120 }); link = await until(labelAt(label), 8000, 300); if (link) route = "메뉴 검색"; }
@@ -590,9 +602,7 @@ try {
     if (!link) {
       await page.keyboard.press("Escape").catch(() => {});
       if (!menuRaw) await until(() => menuRaw, 5000, 250);
-      const mp = menuPathOf(label); route = `메뉴 경로 ${mp.path.join(" › ") || mp.why}`;
-      for (const x of mp.path.slice(0, -1)) { const el = await until(labelAt(x), 6000, 300); if (!el) break; await tap(el); await sleep(700); }
-      link = await until(labelAt(label), 6000, 300);
+      route = await byPath();
     }
     const how = link ? await tap(link) : "";
     return { ok: !!how, route: `${route} · ${how || "못 누름"}` };
@@ -876,7 +886,7 @@ try {
   if (!link) await fail("판매조회로 가는 글자·메뉴를 찾지 못했습니다");
   await link.scrollIntoViewIfNeeded().catch(() => {});
   phase = 4;
-  await link.click();
+  await tap(link);
   // 판매조회 화면은 열리면서 기본 기간 목록을 스스로 한 번 불러온다 — 그 요청이 잡히는 즉시 다음으로 (예전엔 7초씩 두 번 쉬고 검색도 한 번 더 눌렀다)
   await until(() => listReq, 25000, 250);
   if (!listReq) { const again = await findLink(); if (again) { await again.click().catch(() => {}); await until(() => listReq, 20000, 250); } }
@@ -942,6 +952,22 @@ try {
     out.ok = true; await finish();
   }
   if (job.mode === "import") {
+    // 판매 내역은 이미 반영됐다(m.logAt = 그 기록) — 바뀐 전표의 품목을 읽어 따로 보내고 끝낸다. 여기서 무엇이 잘못돼도 판매 반영은 그대로다.
+    const sendLater = async (m, a, z, mine) => {
+      const late = { mode: "itemspart", ...(m.logAt ? { late: m.logAt } : {}) };   // logAt 이 없으면(배포 직전의 옛 서버) 품목만 저장된다
+      if (m.result && m.result.ok === false) late.itemsErr = "판매 내역이 반영되지 않아 품목은 읽지 않았습니다";
+      else try {
+        const end = Math.min(Date.now() + 150e3, t0 + (GH ? 510e3 : 600e3)), part = mine.filter((x) => x.d >= a && x.d <= z);
+        const r = end - Date.now() < 80e3 ? { error: "로그인·인증에 시간이 오래 걸려 품목은 읽지 못했습니다" } : await readItems(a, z, part, end);
+        if (r.error) late.itemsErr = r.error; else late.items = { from: a, to: z, rows: r.rows, slips: r.slips };
+      } catch (e) { late.itemsErr = `품목 읽기 오류: ${e.message}`; }
+      steps.push({ name: "9 바뀐 전표 품목", note: late.itemsErr || "", text: `판매 내역을 먼저 반영한 뒤 이어서 읽음 · ${a} ~ ${z}` });
+      const p = pack(); Object.assign(late, { steps: p.steps, shots: p.shots, took: p.took, ...(out.dump ? { dump: out.dump } : {}) });
+      let r = null; if (late.late || late.items) for (let k = 0; k < 2 && !(r && (r.saved || (!late.late && r.items))); k++) r = await api("/api/ecount/websales/push", late).catch((e) => ({ error: e.message }));
+      try { if (browser) await browser.close(); } catch {}
+      say("판매 반영 끝 · 품목:", late.itemsErr ? quiet(late.itemsErr) : "읽음", "→ 회사 앱:", r && r.saved ? "받음" : "못 받음");
+      process.exit(0);
+    };
     if (res.total != null && res.rows.length < res.total) await fail(`이카운트는 ${res.total}건이라는데 ${res.rows.length}건만 받았습니다 — 반영하지 않았습니다`);
     if (res.outside) await fail(`요청 기간 밖 날짜가 ${res.outside}줄 섞여 왔습니다 — 기간 바꾸기가 안 먹은 것 같아 반영하지 않았습니다`);
     out.rows = res.rows; out.from = want.from; out.to = want.to; out.fileName = `${GH ? "문자 인증 로봇" : "맥 로봇"} 판매조회 ${today}`;
@@ -988,7 +1014,10 @@ try {
       const mine = res.rows.map((x) => ({ d: x.d, no: x.no, c: x.c, total: x.total, v: x.v || 0 }));
       const q = await api("/api/ecount/websales/push", { mode: "itemspart", items: { ask: true, from: want.from, to: want.to, rows: [], slips: mine.map(({ d, no, total, v }) => ({ d, no, total, v })) } }).catch((e) => ({ error: e.message }));
       const known = !!(q && q.need != null), a = known ? q.from : want.from, z = known ? q.to : want.to;   // 답을 못 받으면 이번에 받은 기간 전부
+      // 판매 내역부터 먼저 반영한다 — 품목 화면을 여는 데 1분쯤 더 걸려서, 그동안 대표님이 기다리지 않게. 품목은 이어서 읽어 따로 보낸다.
       if (!known || q.need) {
+        out.ok = true; const m = await api("/api/ecount/websales/push", { ...pack(), later: known ? q.need : mine.length }).catch(() => null);
+        if (m && m.saved) await sendLater(m, a, z, mine);   // 여기서 끝난다. 먼저 보내기가 안 됐으면 아래에서 예전처럼 품목까지 읽고 한 번에 보낸다
         const until2 = Math.min(Date.now() + 150e3, t0 + (GH ? 510e3 : 600e3)), part = mine.filter((x) => x.d >= a && x.d <= z);
         const r = until2 - Date.now() < 80e3 ? { error: "로그인·인증에 시간이 오래 걸려 품목은 읽지 못했습니다" } : await readItems(a, z, part, until2);
         if (r.error) out.itemsErr = r.error; else out.items = { from: a, to: z, rows: r.rows, slips: r.slips };

@@ -71,10 +71,15 @@ export async function websalesGhAuth(env, token) {
 //   그래서 GitHub 로봇은 문자 인증을 고른 뒤 멈춰서 기다리고, 대표님이 앱에 인증번호를 넣으면 이어서 진행한다(아래 websalesAuth*).
 //   맥은 평소 쓰던 인터넷이라 인증 없이 되므로, 맥이 켜져 있으면 맥에 먼저 맡긴다. 끄려면 Cloudflare 변수 WEBSALES_GH = "off".
 const ghOn = (env) => !!env.GITHUB_ACTIONS_TOKEN && env.WEBSALES_GH !== "off";
-const MAC_LIVE = 150e3;      // 맥은 1분마다 묻는다 — 2분 30초 안에 물었으면 켜져 있는 것으로 본다
+const MAC_LIVE = 150e3;      // 맥은 1분마다 묻는다 — 2분 30초 안에 물었으면 켜져 있는 것으로 본다 (실패한 요청을 넘길 때)
+const MAC_POLL = 80e3;       // 새 요청은 더 엄하게 — 1분마다 묻는 맥이 80초 넘게 조용하면 잠든 것으로 보고 기다리지 않는다 (2026-12-23: 잠든 맥을 1분 42초 헛기다림)
 const HAND_WAIT = 180e3;     // 해외 접속이 막혀 맥에 넘긴 요청 — 맥이 이만큼 안 가져가면 거두고 실패를 알린다(끝없이 기다리지 않게)
 const BLOCK_TTL = 24 * 3600e3;
-const GH_FALLBACK = 100e3;   // 맥에 맡겼는데 이만큼 지나도 안 가져가면 GitHub 로봇을 깨운다
+const GH_FALLBACK = 75e3;   // 맥에 맡겼는데 이만큼 지나도 안 가져가면 GitHub 로봇을 깨운다
+// 「깨웠다」 표시 — 깨우는 동안 취소되거나 새로 걸리거나 맥이 가져갔으면 덮어쓰지 않는다
+async function markGh(env, atMs, gh) {
+  try { const { etag, value } = await fbGetTagged(env, REQ); if (value && Number(value.atMs) === Number(atMs) && !value.claim) { const next = { ...value, gh }; return (await fbPutIfMatch(env, REQ, next, etag)) ? next : await fbGet(env, REQ); } return value; } catch { return undefined; }
+}
 async function ghWake(env) {
   if (!ghOn(env)) return null;
   try {
@@ -112,25 +117,20 @@ export async function websalesRequest(env, { mode = "probe", from = "", to = "",
     const busyName = { items: "전표별 품목", import: "판매 내역", stock: "재고", itemprobe: "품목 정찰" };
     if (cur.mode !== mode && (cur.mode === "items" || mode === "items" || cur.mode === "itemprobe")) return { ok: false, busy: true, error: `로봇이 ${busyName[cur.mode] || "다른 자료"} 가져오기를 ${taken ? "하는 중" : "기다리는 중"}이에요. 끝난 뒤(또는 그 요청을 취소하고) 다시 눌러 주세요` };
     // 아직 아무도 안 가져갔고, GitHub 를 못 깨웠거나 깨운 지 10분이 넘었으면 한 번 더 깨운다
-    if (!taken && cur.only !== "mac" && (!cur.gh || !cur.gh.ok || Date.now() - Number(cur.gh.ts) > 10 * 60e3)) { const gh = await ghWake(env); if (gh) await fbPut(env, REQ, { ...cur, gh }).catch(() => {}); }
+    if (!taken && cur.only !== "mac" && (!cur.gh || !cur.gh.ok || Date.now() - Number(cur.gh.ts) > 10 * 60e3)) { const gh = await ghWake(env); if (gh) await markGh(env, cur.atMs, gh); }
     return { ok: true, already: true, message: "이미 걸린 요청이 있어요 — 맥이 처리 중이거나 곧 가져갑니다", req: { mode: cur.mode, from: cur.from, to: cur.to, at: cur.at, atMs: cur.atMs } };
   }
   const req = { mode, from: DAY.test(from) ? from : "", to: DAY.test(to) ? to : "", at: kstAt(), atMs: Date.now(), by: clip(by, 30) };
-  // 이카운트가 해외 접속을 막고 있는 동안엔, 「문자 인증으로 반영」을 눌러도 맥이 켜져 있으면 맥에 맡긴다(한국에서 접속하므로 안 막힌다).
-  //   맥이 안 가져가면 GitHub 로봇이 이어받는다 — 그 사이 설정을 풀었을 수도 있어서.
-  if (only === "github" && by === "app") {
-    const [bl, sn] = await Promise.all([fbGet(env, BLOCK).catch(() => null), fbGet(env, SEEN).catch(() => 0)]);
-    if (bl && Date.now() - Number(bl.atMs) < BLOCK_TTL && Number(sn) && Date.now() - Number(sn) < MAC_LIVE) only = "";
-  }
+  // 「문자 인증으로 반영」은 맥을 기다리지 않고 늘 바로 GitHub 로봇을 깨운다. 이카운트가 해외 접속을 막고 있으면 20초 안에 알아채고 맥으로 넘어간다(websalesPush).
   if (only === "github" || only === "mac") req.only = only;   // 점검용 — 한쪽 로봇만 가져가게
   if (yields) { if (!(await fbPutIfMatch(env, REQ, req, etag).catch(() => false))) return { ok: false, busy: true, error: "로봇이 방금 다른 일을 시작했어요. 2~3분 뒤 다시 눌러 주세요" }; }   // 그 사이 정찰을 가져갔으면 덮어쓰지 않는다
   else await fbPut(env, REQ, req);
   const seen = Number(await fbGet(env, SEEN).catch(() => 0)) || 0;
   const alive = seen && Date.now() - seen < 5 * 60e3;
   // 맥이 방금까지 묻고 있었으면 맥에 먼저 맡긴다(인증 문자 없이 됨). 아니면 GitHub 로봇을 바로 깨운다.
-  const macFirst = only !== "github" && seen && Date.now() - seen < MAC_LIVE;
+  const macFirst = only !== "github" && seen && Date.now() - seen < MAC_POLL;
   const gh = only === "mac" || macFirst ? null : await ghWake(env);
-  if (gh) { req.gh = gh; await fbPut(env, REQ, req).catch(() => {}); }
+  if (gh) { req.gh = gh; await markGh(env, req.atMs, gh); }
   if (gh && gh.ok) return { ok: true, queued: true, req, robot: "GitHub 로봇을 깨웠어요 — 1분쯤 뒤 시작" };
   return { ok: true, queued: true, req, gh: gh ? gh.error : undefined, mac: alive ? "켜져 있음 — 1분 안에 시작" : (seen ? `마지막 확인 ${Math.round((Date.now() - seen) / 60e3)}분 전 — 맥이 꺼져 있거나 설치 전일 수 있어요` : "아직 맥이 한 번도 확인하지 않았어요 — 설치가 필요합니다") };
 }
@@ -148,13 +148,45 @@ export async function websalesPending(env, dev = "") {
   if (req.claim && Date.now() - Number(req.claim.ts) < CLAIM_TTL) return { pending: false, busy: true };
   if (req.only && (req.only === "github") !== (dev === "github")) return { pending: false };
   if (!(await fbPutIfMatch(env, REQ, { ...req, claim: { dev: clip(dev, 20), ts: Date.now() } }, etag))) return { pending: false, busy: true };
-  return { pending: true, mode: req.mode, from: req.from, to: req.to, at: req.at, alsoStock: !!req.alsoStock };
+  return { pending: true, mode: req.mode, from: req.from, to: req.to, at: req.at, atMs: Number(req.atMs), alsoStock: !!req.alsoStock };
 }
 
 // 맥이 결과를 보낸다 — 실행 기록·화면 사진 저장, import 면 판매 현황에 반영
 // hooks.onStock(stock) — 로봇이 읽어 온 재고현황을 재고에 반영하는 함수 (worker.js 가 mcp.js 의 것을 넘긴다 — 서로 가져오면 고리가 생겨서)
+const cleanSteps = (L) => (Array.isArray(L) ? L : []).slice(0, 40).map((s) => ({
+  name: clip(s && s.name, 60), t: Number(s && s.t) || 0, url: clip(s && s.url, 300), title: clip(s && s.title, 120), text: clip(s && s.text, 4000),
+  inputs: (Array.isArray(s && s.inputs) ? s.inputs : []).slice(0, 40), buttons: (Array.isArray(s && s.buttons) ? s.buttons : []).slice(0, 60).map((x) => clip(x, 60)),
+  frames: (Array.isArray(s && s.frames) ? s.frames : []).slice(0, 10).map((x) => clip(x, 200)), note: clip(s && s.note, 500),
+}));
+const cleanShots = (L) => (Array.isArray(L) ? L : []).slice(0, 14).filter((x) => x && typeof x.data === "string" && x.data.length < 900000).map((x) => ({ name: clip(x.name, 60), data: x.data }));
+const saveDump = (env, L) => fbPut(env, DUMP, L.slice(0, 14).map((x) => ({ url: clip(x.url, 600), method: clip(x.method, 8), phase: Number(x.phase) || 0, ct: clip(x.ct, 80), headers: clip(x.headers, 1500), reqBody: clip(x.reqBody, 20000), body: clip(x.body, 600000) }))).catch(() => {});
+const itemsLine = (it) => (it.ok ? `전표 ${it.slips} · 줄 ${it.lines} · 합계 안 맞음 ${it.bad}` : `실패 — ${clip(it.error, 120)}`);
+const LATE_TTL = 6 * 60e3;   // 이어서 읽는 품목 — 이만큼 지나도 안 오면 로봇이 멈춘 것으로 본다
+
+// 판매 내역을 먼저 반영한 뒤 이어서 온 품목 — 품목만 저장하고, 앞서 적은 실행 기록(late = 그 기록의 atMs)에 결과를 덧붙인다
+async function websalesLate(env, b) {
+  const items = b.items && Array.isArray(b.items.rows) ? await salesItemsImport(env, b.items).catch((e) => ({ ok: false, error: clip(e && e.message, 200) })) : { ok: false, error: clip(b.itemsErr || "로봇이 품목을 읽지 않았어요", 300) };
+  if (Array.isArray(b.dump) && b.dump.length) await saveDump(env, b.dump);
+  let noted = false;   // 「이어서 읽는 중」 표시를 풀었나 — 못 풀었으면 로봇이 다시 보내게 한다(품목 저장은 다시 해도 같다)
+  for (let k = 0; k < 3 && !noted; k++) try {
+    const { etag, value: L } = await fbGetTagged(env, LOG);
+    if (!L || Number(L.atMs) !== Number(b.late)) noted = true;   // 그 사이 다른 실행이 새 기록을 썼으면 덮어쓰지 않는다
+    else {
+      const steps = cleanSteps(b.steps);
+      if (await fbPutIfMatch(env, LOG, { ...L, items, later: null, took: Number(b.took) || L.took, ...(steps.length ? { steps } : {}) }, etag)) { noted = true; const shots = cleanShots(b.shots); if (shots.length) await fbPut(env, SHOTS, shots).catch(() => {}); }
+    }
+  } catch {}
+  try {
+    const h = await fbGet(env, HIST).catch(() => null);
+    if (Array.isArray(h)) { const i = h.findLastIndex((x) => x && Number(x.atMs) === Number(b.late)); if (i >= 0) { h[i] = { ...h[i], items: itemsLine(items), took: Number(b.took) || h[i].took }; await fbPut(env, HIST, h); } }
+  } catch {}
+  return { ok: true, saved: noted, items };
+}
+
 export async function websalesPush(env, b = {}, dev = "", hooks = {}) {
   const at = kstAt();
+  if (dev && dev !== "github") await fbPut(env, SEEN, Date.now()).catch(() => {});   // 맥은 일하는 동안 요청을 묻지 않는다 — 결과를 보낸 것도 「켜져 있음」으로 친다
+  if (b.mode === "itemspart" && b.late) return websalesLate(env, b);
   // 품목을 석 달씩 나눠 보내는 중간 묶음 — 저장만 하고 요청·기록은 마지막 결과가 정리한다
   if (b.mode === "itemspart" && b.items && b.items.ask) return salesItemsNeed(env, b.items.slips).catch((e) => ({ ok: false, error: clip(e && e.message, 200) }));   // 묻기만 — 저장하지 않는다
   if (b.mode === "itemspart") return { ok: true, items: await salesItemsImport(env, b.items || {}).catch((e) => ({ ok: false, error: clip(e && e.message, 200) })) };
@@ -171,11 +203,7 @@ export async function websalesPush(env, b = {}, dev = "", hooks = {}) {
     await clearReqIf(env, (r) => r.mode === "authcheck").catch(() => {});
     return { ok: true, saved: true, check: chk };
   }
-  const steps = (Array.isArray(b.steps) ? b.steps : []).slice(0, 40).map((s) => ({
-    name: clip(s && s.name, 60), t: Number(s && s.t) || 0, url: clip(s && s.url, 300), title: clip(s && s.title, 120), text: clip(s && s.text, 4000),
-    inputs: (Array.isArray(s && s.inputs) ? s.inputs : []).slice(0, 40), buttons: (Array.isArray(s && s.buttons) ? s.buttons : []).slice(0, 60).map((x) => clip(x, 60)),
-    frames: (Array.isArray(s && s.frames) ? s.frames : []).slice(0, 10).map((x) => clip(x, 200)), note: clip(s && s.note, 500),
-  }));
+  const steps = cleanSteps(b.steps);
   const net = (Array.isArray(b.net) ? b.net : []).slice(0, 120).map((x) => ({ url: clip(x && x.url, 300), status: x && x.status, type: clip(x && x.type, 60), phase: x && x.phase, key: !!(x && x.key), body: clip(x && x.body, x && x.key ? 6000 : 500) }));
   let result = null;
   if (b.mode === "import" && Array.isArray(b.rows) && b.rows.length && DAY.test(b.from || "") && DAY.test(b.to || "")) {
@@ -183,7 +211,7 @@ export async function websalesPush(env, b = {}, dev = "", hooks = {}) {
     if (result && result.ok) { const e = await salesEnteredSave(env, { entered: b.entered, rows: b.rows }).catch((er) => ({ ok: false, error: er.message })); result.entered = { ...e, src: b.entered && b.entered.ok ? "작성일" : "수정일", why: clip(b.entered && b.entered.why, 200) }; }
   }
   // 원본 자료 — 품목을 다 못 읽었을 때만 온다(왜 못 읽었는지 맞춰 보려고). "_websales:dump:N" 으로 본다
-  if (Array.isArray(b.dump) && b.dump.length) await fbPut(env, DUMP, b.dump.slice(0, 14).map((x) => ({ url: clip(x.url, 600), method: clip(x.method, 8), phase: Number(x.phase) || 0, ct: clip(x.ct, 80), headers: clip(x.headers, 1500), reqBody: clip(x.reqBody, 20000), body: clip(x.body, 600000) }))).catch(() => {});
+  if (Array.isArray(b.dump) && b.dump.length) await saveDump(env, b.dump);
   else if (b.mode === "items" && b.ok) await fbPut(env, DUMP, null).catch(() => {});
   // 전표별 품목 줄 — 「품목 가져오기」(mode items)이거나 판매 반영에 딸려 온 것. 전표 합계와 견준 뒤 따로 저장한다(판매 합계는 건드리지 않는다)
   let items = null;
@@ -194,26 +222,27 @@ export async function websalesPush(env, b = {}, dev = "", hooks = {}) {
   if (cur && b.mode === "itemprobe" && cur.mode !== "itemprobe") cur = null;   // 정찰 결과를 사람이 건 요청의 결과로 적지 않는다
   // cur = 어느 요청의 결과인지 남긴다 (앱이 「내가 건 요청이 끝났나」를 안다)
   // 재고 — mode stock 이거나 판매 반영에 「재고도 같이」가 붙은 경우. 반영(검사 포함)은 hooks.onStock 이 한다.
+  if (cur && Number(b.reqAtMs) && Number(cur.atMs) !== Number(b.reqAtMs)) cur = null;   // 그 사이 새로 걸린 다른 요청 — 이 결과로 치우거나 끝났다고 적지 않는다
   let stock = null;
   const wantStock = b.mode === "stock" || !!(cur && cur.alsoStock && b.mode === "import");
   if (b.stock && Array.isArray(b.stock.inv) && hooks.onStock) {
     const r = await hooks.onStock(b.stock).catch((e) => ({ ok: false, error: `재고 반영 실패: ${e && e.message}` }));
     stock = { ok: !!(r && r.ok), error: clip(r && (r.error || r.message), 300), items: Number(r && r["품목수"]) || 0, changed: r && r["바뀐품목"] != null ? Number(r["바뀐품목"]) : null, rows: b.stock.inv.length };
   } else if (wantStock) stock = { ok: false, error: clip(b.stockErr || (b.mode === "stock" ? b.error : "") || (b.ok ? "로봇이 재고를 읽지 않았어요" : "판매 반영이 끝나지 못해 재고도 못 가져왔어요"), 300), items: 0, changed: null, rows: 0 };
-  const log = { at, atMs: Date.now(), reqAtMs: Number(cur && cur.atMs) || 0, dev: clip(dev, 20), mode: clip(b.mode, 10), from: clip(b.from, 10), to: clip(b.to, 10), ok: !!b.ok && (!result || result.ok !== false) && (b.mode !== "stock" || !!(stock && stock.ok)) && (b.mode !== "items" || !!(items && items.ok)), stock, items,
+  const log = { at, atMs: Date.now(), reqAtMs: Number(b.reqAtMs) || Number(cur && cur.atMs) || 0, dev: clip(dev, 20), mode: clip(b.mode, 10), from: clip(b.from, 10), to: clip(b.to, 10), ok: !!b.ok && (!result || result.ok !== false) && (b.mode !== "stock" || !!(stock && stock.ok)) && (b.mode !== "items" || !!(items && items.ok)), stock, items,
     error: clip(b.error, 600), dialogs: (Array.isArray(b.dialogs) ? b.dialogs : []).slice(0, 10).map((x) => clip(x, 300)), steps, net,
-    rows: Array.isArray(b.rows) ? b.rows.length : 0, result, version: clip(b.version, 30), took: Number(b.took) || 0 };
+    rows: Array.isArray(b.rows) ? b.rows.length : 0, result, version: clip(b.version, 30), took: Number(b.took) || 0, ...(Number(b.later) > 0 && !(result && result.ok === false) ? { later: Number(b.later) } : {}) };
   await fbPut(env, LOG, log);
   try {
     const h = await fbGet(env, HIST).catch(() => null);
-    const list = (Array.isArray(h) ? h : []).concat({ at, dev: log.dev, mode: log.mode, ok: log.ok, error: clip(log.error || (result && result.ok === false && result.error) || "", 200), took: log.took, version: log.version, rows: log.rows,
+    const list = (Array.isArray(h) ? h : []).concat({ at, atMs: log.atMs, dev: log.dev, mode: log.mode, ok: log.ok, error: clip(log.error || (result && result.ok === false && result.error) || "", 200), took: log.took, version: log.version, rows: log.rows,
       last: steps.length ? steps[steps.length - 1].name : "", entered: result && result.entered ? `${result.entered.src}${result.entered.why ? ` (${clip(result.entered.why, 60)})` : ""}` : "",
       ...(!log.ok && log.dialogs.length ? { dlg: clip(log.dialogs[0], 120) } : {}),   // 실패 때 뜬 확인창 문구 (다음에 원인 보려고)
-      ...(items ? { items: items.ok ? `전표 ${items.slips} · 줄 ${items.lines} · 합계 안 맞음 ${items.bad}` : `실패 — ${clip(items.error, 120)}` } : {}),
+      ...(items ? { items: itemsLine(items) } : {}),
       ...(stock ? { stock: stock.ok ? `반영 ${stock.items}개 · 바뀐 ${stock.changed ?? "?"}개` : `실패 — ${clip(stock.error, 120)}` } : {}) }).slice(-30);
     await fbPut(env, HIST, list);
   } catch {}
-  const shots = (Array.isArray(b.shots) ? b.shots : []).slice(0, 14).filter((x) => x && typeof x.data === "string" && x.data.length < 900000).map((x) => ({ name: clip(x.name, 60), data: x.data }));
+  const shots = cleanShots(b.shots);
   await fbPut(env, SHOTS, shots.length ? shots : null).catch(() => {});
   // 해외 접속이 막혀 실패했는데 맥이 켜져 있으면 — 요청을 지우지 않고 맥에 넘긴다 (대표님이 다시 누르지 않아도 되게)
   if (cur && cur.atMs && dev === "github" && b.block === "country" && ["import", "items", "stock"].includes(cur.mode)) {
@@ -228,7 +257,7 @@ export async function websalesPush(env, b = {}, dev = "", hooks = {}) {
   }
   // 이 결과의 요청만 치운다 — 이 로봇(dev)이 가져간 그 요청일 때만. 결과를 보내는 사이 앱이 새 요청을 걸었거나 다른 로봇이 가져갔으면 그대로 둔다
   if (cur && cur.atMs) await clearReqIf(env, (r) => Number(r.atMs) === Number(cur.atMs) && !!r.claim && String(r.claim.dev || "") === clip(dev, 20)).catch(() => {});
-  return { ok: true, saved: true, result, stock, items };
+  return { ok: true, saved: true, result, stock, items, logAt: log.atMs };
 }
 
 // 상태 읽기 (앱·커넥터) — 사진은 빼고
@@ -297,12 +326,12 @@ export async function websalesBrief(env) {
     if (await clearReqIf(env, (r) => Number(r.atMs) === Number(live.atMs) && !r.claim).catch(() => false)) live = null;
   }
   // 맥에 맡겼는데 한참 안 가져가면(잠들었거나 꺼짐) GitHub 로봇을 깨운다
-  if (live && !live.claim && !live.gh && live.only !== "mac" && Date.now() - live.atMs > GH_FALLBACK && ghOn(env)) {
-    const gh = await ghWake(env); if (gh) { live = { ...live, gh }; await fbPut(env, REQ, live).catch(() => {}); }
+  if (live && !live.claim && !live.gh && live.only !== "mac" && (Date.now() - live.atMs > GH_FALLBACK || (Date.now() - live.atMs > 8e3 && Date.now() - s > MAC_POLL)) && ghOn(env)) {
+    const gh = await ghWake(env); if (gh) { const v = await markGh(env, live.atMs, gh); live = v === undefined ? { ...live, gh } : v; }
   }
   // GitHub 로봇을 깨웠는데 2분이 지나도 안 가져가면(준비 단계에서 멈춘 경우) 한 번 더 깨운다
   if (live && !live.claim && live.gh && live.gh.ok && !live.gh.again && Date.now() - Number(live.gh.ts) > 120e3 && ghOn(env)) {
-    const gh = await ghWake(env); if (gh) { live = { ...live, gh: { ...gh, again: true } }; await fbPut(env, REQ, live).catch(() => {}); }
+    const gh = await ghWake(env); if (gh) { const g2 = { ...gh, again: true }, v = await markGh(env, live.atMs, g2); live = v === undefined ? { ...live, gh: g2 } : v; }
   }
   const au = live && live.auth;
   const [chk, bl] = await Promise.all([fbGet(env, CHECK).catch(() => null), fbGet(env, BLOCK).catch(() => null)]);
@@ -314,8 +343,8 @@ export async function websalesBrief(env) {
     req: live ? { mode: live.mode, from: live.from, to: live.to, at: live.at, atMs: live.atMs, alsoStock: !!live.alsoStock, handed: !!live.handed, claimed: !!(live.claim && Date.now() - Number(live.claim.ts) < CLAIM_TTL), by: (live.claim && live.claim.dev) || "",
       gh: live.gh ? { ok: !!live.gh.ok, error: live.gh.error || "" } : null,
       auth: au ? { state: au.state, hint: au.hint || "", at: Number(au.at) || 0, error: au.error || "" } : null } : null,
-    last: log ? { at: log.at, atMs: Number(log.atMs) || 0, reqAtMs: Number(log.reqAtMs) || 0, mode: log.mode, from: log.from, to: log.to, ok: !!log.ok, error: clip(log.error || (r && r.ok === false && r.error) || "", 300),
-      rows: Number(log.rows) || 0, count: r && r.count != null ? r.count : null, total: r && r.total != null ? r.total : null, stock: log.stock || null, items: log.items ? { ok: !!log.items.ok, error: clip(log.items.error, 200), slips: log.items.slips || 0, lines: log.items.lines || 0, bad: typeof log.items.bad === "number" ? log.items.bad : 0 } : null } : null };
+    last: log ? { later: log.later && Date.now() - Number(log.atMs) < LATE_TTL ? Number(log.later) : 0, dev: log.dev || "", at: log.at, atMs: Number(log.atMs) || 0, reqAtMs: Number(log.reqAtMs) || 0, mode: log.mode, from: log.from, to: log.to, ok: !!log.ok, error: clip(log.error || (r && r.ok === false && r.error) || "", 300),
+      rows: Number(log.rows) || 0, count: r && r.count != null ? r.count : null, total: r && r.total != null ? r.total : null, stock: log.stock || null, items: log.later && !log.items && Date.now() - Number(log.atMs) >= LATE_TTL ? { ok: false, error: "품목을 읽다가 로봇이 멈췄어요 — 다시 반영하면 이어서 읽어요", slips: 0, lines: 0, bad: 0 } : log.items ? { ok: !!log.items.ok, error: clip(log.items.error, 200), slips: log.items.slips || 0, lines: log.items.lines || 0, bad: typeof log.items.bad === "number" ? log.items.bad : 0 } : null } : null };
 }
 export async function websalesShot(env, i) {
   const shots = await fbGet(env, SHOTS).catch(() => null);

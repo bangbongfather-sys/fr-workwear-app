@@ -21226,8 +21226,8 @@ function SlipItems({ day, no, total, stamp, onProduct }) {
   if (st.err) return wrap(<span style={{ color: "var(--negative-text)" }}>{st.err}</span>);
   if (!st.slip) return wrap(
     <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", color: "var(--text3)" }}>
-      <span>이 전표의 품목은 아직 가져오지 않았어요.</span>
-      <button type="button" onClick={() => salesItemsAsk(`${day.slice(0, 7)}-01`, ymMonthEnd(day.slice(0, 7)))} style={{ border: "none", background: "none", padding: 0, color: "var(--accent-strong)", fontWeight: 700, fontSize: 13, cursor: "pointer", fontFamily: "inherit" }}>{Number(day.slice(5, 7))}월 품목 가져오기</button>
+      <span>{/\(later\)/.test(stamp || "") ? "이 전표의 품목은 로봇이 이어서 읽는 중이에요 — 1분쯤 뒤 저절로 나타나요." : "이 전표의 품목은 아직 가져오지 않았어요."}</span>
+      {!/\(later\)/.test(stamp || "") && <button type="button" onClick={() => salesItemsAsk(`${day.slice(0, 7)}-01`, ymMonthEnd(day.slice(0, 7)))} style={{ border: "none", background: "none", padding: 0, color: "var(--accent-strong)", fontWeight: 700, fontSize: 13, cursor: "pointer", fontFamily: "inherit" }}>{Number(day.slice(5, 7))}월 품목 가져오기</button>}
     </div>);
   const ls = st.slip.lines || [], sum = ls.reduce((a, l) => a + (l.total || 0), 0), qty = ls.reduce((a, l) => a + (l.qty || 0), 0), off = Math.round(sum - (total || 0));
   const slim = boxW < 520, cols = slim ? "minmax(0,1fr) 52px 92px" : "minmax(0,1fr) 56px 64px 92px 104px";
@@ -22253,6 +22253,7 @@ const robotStockNote = (s) => !s ? "" : s.ok ? `재고 ${Number(s.items || 0).to
 const robotStockToast = (l) => { const s = l && l.stock; if (l && l.ok && s && s.ok) showToast(`이카운트 재고를 반영했어요 — ${Number(s.items || 0).toLocaleString("ko-KR")}개 품목 · 바뀐 품목 ${s.changed != null ? s.changed : 0}개`, "success"); else showToast(`이카운트 재고를 가져오지 못했어요 — ${(s && s.error) || (l && l.error) || "원인을 알 수 없어요"}`, "error"); };
 // 판매 반영에 딸려 온 품목 — 새로 생겼거나 고쳐진 전표가 있을 때만 온다
 const robotItemsNote = (it) => !it ? "" : !it.ok ? ` · 바뀐 전표의 품목은 못 가져왔어요(${it.error || "원인을 알 수 없어요"})` : ` · 바뀐 전표 품목도 반영${it.bad ? `(${it.bad}건은 못 맞춤)` : ""}`;
+const robotLaterNote = (l) => l && l.later ? " · 바뀐 전표의 품목은 이어서 읽는 중이에요" : "";
 const robotItemsToast = (l) => { const it = (l && l.items) || {}, W = (n) => Number(n || 0).toLocaleString("ko-KR"); if (l && l.ok && it.ok) showToast(`전표별 품목을 반영했어요 — 전표 ${W(it.slips)}건 · 품목 ${W(it.lines)}줄${it.bad ? ` · 합계가 안 맞는 전표 ${W(it.bad)}건` : ""}`, "success"); else showToast(`품목을 가져오지 못했어요 — ${it.error || (l && l.error) || "원인을 알 수 없어요"}`, "error"); };
 const robotAgo = (ms) => { const m = Math.max(1, Math.round((Date.now() - ms) / 60e3)); return m < 60 ? `${m}분 전` : m < 1440 ? `${Math.round(m / 60)}시간 전` : `${Math.round(m / 1440)}일 전`; };
 // via "sms" = 맥을 기다리지 않고 곧바로 GitHub 로봇으로 — 이카운트가 보내는 문자 인증번호를 앱에 넣어 주면 진행된다
@@ -22266,7 +22267,7 @@ async function salesRobotAsk(f, t2, via = "") {
     if (j.already) showToast(`이미 가져오는 중이에요 (${robotMd(req.from)}~${robotMd(req.to)}) — 끝나면 판매 현황에 반영돼요.`, "info");
     else if (ghOk) showToast(`이카운트에서 ${robotMd(f)}~${robotMd(t2)} 판매 내역을 가져오라고 요청했어요. 다른 화면에서 일하셔도 돼요 — 인증번호를 물으면 어느 화면에서든 팝업이 떠요.`, "success");
     else if (mac.alive) showToast(`이카운트에서 ${robotMd(f)}~${robotMd(t2)} 판매 내역을 가져오라고 맥에 요청했어요 — 2~3분 뒤 반영돼요.`, "success");
-    else if (st.gh && st.gh.on) showToast("요청을 걸었어요 — 맥이 2분 안에 시작하지 않으면 다른 로봇이 이어받아요.", "info");
+    else if (st.gh && st.gh.on) showToast("요청을 걸었어요 — 맥이 1분 남짓 안에 시작하지 않으면 다른 로봇이 이어받아요.", "info");
     else if (mac.installed) showToast(`요청을 걸어 뒀어요. 지금은 맥이 꺼져(잠들어) 있어요(마지막 확인 ${robotAgo(mac.seen)}) — 맥을 켜면 바로 시작돼요.`, "info");
     else showToast("요청은 걸었지만, 판매 로봇이 설치된 맥이 아직 없어요.", "info");
     return st;
@@ -23027,16 +23028,16 @@ function SalesRobotWatcher() {
       if (!alive) return;
       if (!j || !j.ok) { timer = setTimeout(step, 15000); return; }
       setRobot(j);
-      if (j.last && j.last.reqAtMs === wait) {                          // 내가 건 요청이 끝났다
+      if (j.last && j.last.reqAtMs === wait && !(j.req && j.req.atMs === wait)) {   // 내가 건 요청이 끝났다 (맥으로 넘어간 요청은 아직 진행 중)
         try { localStorage.removeItem(SALES_ROBOT_WAIT); } catch {}
         if (j.last.mode === "stock") robotStockToast(j.last);
         else if (j.last.mode === "items") robotItemsToast(j.last);
-        else if (j.last.ok) showToast(`이카운트 판매 내역을 반영했어요 — ${robotMd(j.last.from)}~${robotMd(j.last.to)} · ${Number(j.last.count != null ? j.last.count : j.last.rows || 0).toLocaleString("ko-KR")}건${j.last.stock ? ` · ${robotStockNote(j.last.stock)}` : ""}${robotItemsNote(j.last.items)}`, "success");
+        else if (j.last.ok) showToast(`이카운트 판매 내역을 반영했어요 — ${robotMd(j.last.from)}~${robotMd(j.last.to)} · ${Number(j.last.count != null ? j.last.count : j.last.rows || 0).toLocaleString("ko-KR")}건${j.last.stock ? ` · ${robotStockNote(j.last.stock)}` : ""}${robotItemsNote(j.last.items)}${robotLaterNote(j.last)}`, "success");
         else showToast(`이카운트에서 가져오지 못했어요 — ${j.last.error || "원인을 알 수 없어요"}`, "error");
         setRobot(null); return;
       }
       if (!j.req && Date.now() - wait > 90e3) { try { localStorage.removeItem(SALES_ROBOT_WAIT); } catch {} setRobot(null); return; }
-      timer = setTimeout(step, j.req && j.req.auth && j.req.auth.state !== "need" ? 1500 : j.req && (j.req.auth || j.req.claimed) ? 2500 : 5000);
+      timer = setTimeout(step, j.req && (j.req.auth || j.req.claimed) ? 1500 : 3000);
     };
     step();
     const onVis = () => { if (document.visibilityState === "visible") step(); };
@@ -23143,6 +23144,7 @@ function SalesTab({ pendingFile = null, clearPending, darkMode = false, clientsD
   }, []);
   // 「최신 내역 반영하기」 — 판매 로봇(맥)에 맡긴다. 기본 기간: 이번 달(월초 7일까지는 지난달부터) ~ 이번 달 말일.
   const [robot, setRobot] = useState(null);   // 판매 로봇 상태 { mac, req, last }
+  const salesItemStamp = `${(robot && robot.last && robot.last.at) || ""}${robot && robot.last && robot.last.later ? "(later)" : robot && robot.last && robot.last.items ? `(${robot.last.items.ok ? 1 : 0}-${robot.last.items.slips}-${robot.last.items.lines})` : ""}|${(data && data.lastImport && data.lastImport.at) || ""}`;   // 로봇이 새로 가져오면 품목도 다시 받는다
   const [robotCode, setRobotCode] = useState("");        // 이카운트 추가 보안 인증 — 문자로 온 인증번호
   const [awayOpen, setAwayOpen] = useState(false);       // 「앱을 닫아 둬도 인증되게」 안내 창
   const [robotSending, setRobotSending] = useState(false);
@@ -23158,22 +23160,29 @@ function SalesTab({ pendingFile = null, clearPending, darkMode = false, clientsD
   const [robotFailSeen, setRobotFailSeen] = useState(() => { try { return Number(localStorage.getItem("frw_sales_robot_failseen")) || 0; } catch { return 0; } });   // 닫은 실패 안내(그 실행 시각)
   useEffect(() => { try { localStorage.setItem("frw_sales_robot_failseen", String(robotFailSeen || 0)); } catch {} }, [robotFailSeen]);
   useEffect(() => {
-    let alive = true, timer = null;
+    let alive = true, timer = null, laterAt = 0;   // laterAt = 품목을 이어서 읽는 중인 실행 기록
     const step = async () => {
       clearTimeout(timer);
       let j = null; try { j = await (await fetch("/api/sales/robot", { cache: "no-store" })).json(); } catch {}
       if (!alive) return;
       let wait = 0; try { wait = Number(localStorage.getItem(SALES_ROBOT_WAIT)) || 0; } catch {}
-      if (!j || !j.ok) { if (wait) timer = setTimeout(step, 15000); return; }
+      if (!j || !j.ok) { if (wait || laterAt) timer = setTimeout(step, laterAt ? 5000 : 15000); return; }
       setRobot(j);
       if (wait && j.last && j.last.reqAtMs === wait && !(j.req && j.req.atMs === wait)) {            // 내가 건 요청이 끝났다 (해외 접속이 막혀 맥으로 넘어간 요청은 아직 진행 중)
         try { localStorage.removeItem(SALES_ROBOT_WAIT); } catch {}
         if (j.last.mode === "stock") robotStockToast(j.last);
         else if (j.last.mode === "items") { robotItemsToast(j.last); setTick(t => t + 1); }
-        else if (j.last.ok) { showToast(`이카운트 판매 내역을 반영했어요 — ${robotMd(j.last.from)}~${robotMd(j.last.to)} · ${fmt(j.last.count != null ? j.last.count : j.last.rows)}건${j.last.total != null ? ` · ${won(j.last.total)}` : ""}${j.last.stock ? ` · ${robotStockNote(j.last.stock)}` : ""}${robotItemsNote(j.last.items)}`, "success"); setTick(t => t + 1); }
+        else if (j.last.ok) { showToast(`이카운트 판매 내역을 반영했어요 — ${robotMd(j.last.from)}~${robotMd(j.last.to)} · ${fmt(j.last.count != null ? j.last.count : j.last.rows)}건${j.last.total != null ? ` · ${won(j.last.total)}` : ""}${j.last.stock ? ` · ${robotStockNote(j.last.stock)}` : ""}${robotItemsNote(j.last.items)}${robotLaterNote(j.last)}`, "success"); setTick(t => t + 1); }
         else showToast(`이카운트에서 가져오지 못했어요 — ${j.last.error || "원인을 알 수 없어요"}`, "error");
       } else if (wait && !j.req && Date.now() - wait > 90e3) { try { localStorage.removeItem(SALES_ROBOT_WAIT); } catch {} }   // 취소됐거나 너무 오래돼 사라진 요청
-      if (j.req) timer = setTimeout(step, j.req.auth && j.req.auth.state !== "need" ? 1500 : j.req.auth || j.req.claimed ? 2500 : 5000);   // 번호를 넣은 뒤엔 더 자주 본다 — 끝나는 걸 바로 알리려고
+      // 판매 내역이 먼저 반영되고 품목이 이어서 오는 중이면, 다 올 때까지 가끔 보고 화면을 다시 읽는다
+      if (j.last && j.last.later) laterAt = j.last.atMs;
+      else if (laterAt) {
+        const laterDone = laterAt, mine = j.last && j.last.atMs === laterAt; laterAt = 0; Object.keys(_salesItemsDay).forEach(k => { delete _salesItemsDay[k]; }); setTick(t => t + 1);
+        if (mine && j.last.items && window.__frwLaterTold !== laterDone) window.__frwLaterTold = laterDone, showToast(j.last.items.ok ? `바뀐 전표의 품목까지 반영했어요${j.last.items.bad ? ` — ${j.last.items.bad}건은 합계가 안 맞아 그대로 뒀어요` : ""}` : `판매 내역은 반영됐지만 품목은 못 가져왔어요 — ${j.last.items.error || "원인을 알 수 없어요"}`, j.last.items.ok ? "success" : "info");
+      }
+      if (!j.req && laterAt) timer = setTimeout(step, 4000);
+      if (j.req) timer = setTimeout(step, j.req.auth || j.req.claimed ? 1500 : 3000);   // 번호를 넣은 뒤엔 더 자주 본다 — 끝나는 걸 바로 알리려고
     };
     step();
     const onVis = () => { if (document.visibilityState === "visible") step(); };
@@ -24056,7 +24065,7 @@ function SalesTab({ pendingFile = null, clearPending, darkMode = false, clientsD
                   <span style={{ fontSize: 13, fontWeight: 700, color: s.total < 0 ? "var(--negative-text)" : "var(--text1)", fontVariantNumeric: "tabular-nums" }}>{fmt(s.total)}</span>
                   {s.no ? <span aria-hidden="true" style={{ fontSize: 11, color: "var(--text3)" }}>{slipOpen.has(slipKey(s)) ? "▴" : "▾"}</span> : null}
                 </div>
-                {s.no && slipOpen.has(slipKey(s)) ? <SlipItems day={s.d} no={s.no} total={s.total} stamp={(robot && robot.last && robot.last.at) || ""} onProduct={openProduct}/> : null}
+                {s.no && slipOpen.has(slipKey(s)) ? <SlipItems day={s.d} no={s.no} total={s.total} stamp={salesItemStamp} onProduct={openProduct}/> : null}
                 </React.Fragment>
               ))}
               {clientSlips.length > 10 && <button type="button" onClick={() => openSlips(clientInfo.name)} style={{ marginTop: 8, padding: 0, border: "none", background: "transparent", color: "var(--info-text)", fontSize: 12, fontWeight: 600, cursor: "pointer", fontFamily: "inherit" }}>외 {clientSlips.length - 10}건 — 전표 탭에서 모두 보기</button>}
@@ -24083,7 +24092,6 @@ function SalesTab({ pendingFile = null, clearPending, darkMode = false, clientsD
     const text = lines.join("\n") + `\n합계 ${pickedSlips.length}건 ${fmt(tot)}원 (부가세 포함)`;
     try { navigator.clipboard.writeText(text).then(() => showToast("고른 전표와 합계를 복사했어요", "success"), () => showToast("복사하지 못했어요")); } catch { showToast("복사하지 못했어요"); }
   };
-  const salesItemStamp = `${(robot && robot.last && robot.last.at) || ""}|${(data && data.lastImport && data.lastImport.at) || ""}`;   // 로봇이 새로 가져오면 품목도 다시 받는다
   const slipsView = data && (() => {
     const shown = slipsFiltered.slice(0, slipLimit);
     const sum = slipsFiltered.reduce((a, x) => a + x.total, 0);
@@ -24250,11 +24258,11 @@ function SalesTab({ pendingFile = null, clearPending, darkMode = false, clientsD
         </>}
         <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
           {data && data.lastImport && <span style={{ fontSize: 12, color: "var(--text3)", whiteSpace: "nowrap" }} title={data.lastImport.fileName}><span style={{ display: "inline-block", width: 7, height: 7, borderRadius: 4, background: "var(--positive)", marginRight: 6, verticalAlign: "1px" }}/>마지막 업로드 {md(data.lastImport.at.slice(0, 10))} {data.lastImport.at.slice(11)} · {md(data.lastImport.from)}~{md(data.lastImport.to)}</span>}
-          <button type="button" onClick={() => robotRefresh()} disabled={!!(robot && robot.req)} title="로봇이 이카운트 판매조회를 읽어 최신 내역을 반영해요 — 핸드폰에서도 누를 수 있어요"
+          <button type="button" onClick={() => robotRefresh()} disabled={!!(robot && (robot.req || (robot.last && robot.last.later)))} title="로봇이 이카운트 판매조회를 읽어 최신 내역을 반영해요 — 핸드폰에서도 누를 수 있어요"
             style={{ display: "inline-flex", alignItems: "center", gap: 6, height: 36, padding: "0 16px", borderRadius: 999, border: "none", background: "var(--ink)", color: "var(--on-ink)", fontSize: 13, fontWeight: 600, cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap" }}>
-            <Icon name="sparkles" size={14}/>{robot && robot.req ? "가져오는 중…" : "최신 내역 반영하기"}
+            <Icon name="sparkles" size={14}/>{robot && robot.req ? "가져오는 중…" : robot && robot.last && robot.last.later ? "품목 읽는 중…" : "최신 내역 반영하기"}
           </button>
-          {robot && robot.gh && robot.gh.on && !robot.req && (
+          {robot && robot.gh && robot.gh.on && !robot.req && !(robot.last && robot.last.later) && (
             <button type="button" onClick={() => robotRefresh("sms")} title="맥을 기다리지 않고 바로 진행해요 — 이카운트가 핸드폰으로 보내는 인증번호를 넣어 주면 반영돼요"
               style={{ display: "inline-flex", alignItems: "center", gap: 6, height: 36, padding: "0 16px", borderRadius: 999, border: "1px solid var(--border)", background: "var(--surface)", color: "var(--text1)", fontSize: 13, fontWeight: 600, cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap" }}>
               <Icon name="phone" size={14}/>문자 인증으로 반영
@@ -24264,7 +24272,7 @@ function SalesTab({ pendingFile = null, clearPending, darkMode = false, clientsD
         </div>
       </div>
 
-      {robot && !robot.req && robot.check && !robot.check.ok && Date.now() - robot.check.atMs < 20 * 3600e3 && robotFailSeen !== robot.check.atMs && (
+      {robot && !robot.req && robot.check && !robot.check.ok && Date.now() - robot.check.atMs < 20 * 3600e3 && robotFailSeen !== robot.check.atMs && !(robot.last && robot.last.ok && robot.last.dev === "github" && robot.last.atMs > robot.check.atMs) && (
         <div className="card" role="alert" style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", padding: "12px 16px", background: "rgba(255,176,60,0.10)", borderColor: "rgba(255,176,60,0.45)" }}>
           <span style={{ width: 9, height: 9, borderRadius: 4, background: "var(--warning)", flexShrink: 0 }}/>
           <div style={{ flex: "1 1 240px", minWidth: 0, fontSize: 13, lineHeight: 1.6, color: "var(--text1)" }}>
@@ -24273,6 +24281,19 @@ function SalesTab({ pendingFile = null, clearPending, darkMode = false, clientsD
             {/접속국가설정/.test(robot.check.error || "") ? <EcountCountryHelp/> : <div style={{ fontSize: 12, color: "var(--text3)" }}>「문자 인증으로 반영」이 실패할 수 있어요. Claude 에게 「판매 로봇 기록 봐줘」라고 하면 고쳐요.</div>}
           </div>
           <button type="button" onClick={() => setRobotFailSeen(robot.check.atMs)} style={{ height: 32, padding: "0 12px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--surface)", color: "var(--text2)", fontSize: 13, fontWeight: 600, cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap" }}>닫기</button>
+        </div>
+      )}
+      {robot && !robot.req && robot.last && robot.last.ok && robot.last.later > 0 && (
+        <div className="card" role="status" data-robot-later style={{ display: "flex", alignItems: "center", gap: 12, padding: "10px 16px", background: "rgba(49,130,246,0.07)", borderColor: "rgba(49,130,246,0.35)", fontSize: 13, lineHeight: 1.6, color: "var(--text1)" }}>
+          <span style={{ width: 9, height: 9, borderRadius: 4, background: "#3182F6", flexShrink: 0, animation: "aiPulse 1.4s ease-in-out infinite" }}/>
+          <div><b>판매 내역은 반영됐어요</b><span style={{ color: "var(--text2)" }}> · 바뀐 전표 {fmt(robot.last.later)}건의 품목은 이어서 읽는 중이에요(1분쯤). 기다리지 않고 일하셔도 돼요.</span></div>
+        </div>
+      )}
+      {robot && !robot.req && robot.last && robot.last.ok && robot.last.mode === "import" && !robot.last.later && robot.last.items && !robot.last.items.ok && Date.now() - robot.last.atMs < 12 * 3600e3 && robotFailSeen !== robot.last.atMs && (
+        <div className="card" role="status" data-robot-later-fail style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", padding: "10px 16px", background: "rgba(255,176,60,0.10)", borderColor: "rgba(255,176,60,0.45)", fontSize: 13, lineHeight: 1.6, color: "var(--text1)" }}>
+          <span style={{ width: 9, height: 9, borderRadius: 4, background: "#F59E0B", flexShrink: 0 }}/>
+          <div style={{ flex: "1 1 240px", minWidth: 0 }}><b>판매 내역은 반영됐지만, 바뀐 전표의 품목은 못 가져왔어요</b><div style={{ fontSize: 12, color: "var(--text2)" }}>{robot.last.items.error || "원인을 알 수 없어요"} · 다음에 반영할 때 다시 읽어요.</div></div>
+          <button type="button" onClick={() => setRobotFailSeen(robot.last.atMs)} style={{ height: 32, padding: "0 12px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--surface)", color: "var(--text2)", fontSize: 13, fontWeight: 600, cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap" }}>닫기</button>
         </div>
       )}
       {robot && !robot.req && robot.last && !robot.last.ok && robot.last.mode !== "stock" && robot.last.atMs && Date.now() - robot.last.atMs < 30 * 60e3 && robotFailSeen !== robot.last.atMs && (
@@ -24314,7 +24335,7 @@ function SalesTab({ pendingFile = null, clearPending, darkMode = false, clientsD
                   : r.handed ? "맥이 1분 안에 이어받아요. 3분 안에 시작하지 않으면 멈추고, 이카운트에서 막힌 것을 푸는 방법을 알려 드려요."
                   : off ? `${ghErr ? `GitHub 로봇을 깨우지 못했어요(${ghErr}). ` : ""}맥을 마지막으로 확인한 건 ${mac.seen ? robotAgo(mac.seen) : "아직 없음"}이에요. 맥을 켜면(뚜껑을 열면) 바로 시작되고, 요청은 6시간 동안 기다려요.`
                   : ghOk ? "이카운트가 문자로 본인 인증을 요구하면 여기에 인증번호 칸이 떠요 — 이 화면을 잠시 열어 두세요."
-                  : ghCan ? "맥이 2분 안에 시작하지 않으면 다른 로봇이 이어받아요. 그때는 문자 인증번호를 물어볼 수 있어요."
+                  : ghCan ? "맥이 1분 남짓 안에 시작하지 않으면 다른 로봇이 이어받아요. 그때는 문자 인증번호를 물어볼 수 있어요."
                   : "이 화면을 닫아도 계속 진행돼요."}
                 {" "}<button type="button" onClick={() => setAwayOpen(true)} style={{ border: "none", background: "none", padding: 0, color: "var(--accent)", fontFamily: "inherit", fontSize: 12, fontWeight: 600, cursor: "pointer", textDecoration: "underline" }}>앱을 닫아 둬도 인증되게 하기</button>
               </div>
