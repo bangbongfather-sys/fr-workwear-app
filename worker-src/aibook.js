@@ -113,6 +113,12 @@ export async function aiCall(env, feature, body, { beta = "", timeoutMs = 85000,
   const at = `${ROOT}/days/${today}/${feature}`;
   try { await patchStrict(env, at, { usd: inc(f.hold), ...(count ? { n: inc(1) } : {}) }); }
   catch { throw new AiError("book", "AI 가계부에 적지 못해 멈췄어요. 잠시 뒤 다시 해 주세요."); }
+  // 적은 뒤 한 번 더 본다 — 여러 곳에서 동시에 부르면 위의 확인을 함께 통과할 수 있다. 내 몫까지 넣어 넘으면 되돌리고 멈춘다.
+  const undo = () => patchStrict(env, at, { usd: inc(-f.hold), ...(count ? { n: inc(-1) } : {}) }).catch(() => {});
+  let now; try { now = await readBook(env); } catch { await undo(); throw new AiError("book", "AI 가계부를 읽지 못해 멈췄어요. 잠시 뒤 다시 해 주세요."); }
+  if (now.monthUsd > limits.monthUsd + 1e-6 || now.dayUsd > limits.dayUsd + 1e-6 || (count && (Number(((now.days[today] || {})[feature] || {}).n) || 0) > f.day)) {
+    await undo(); throw new AiError("limit", "여러 요청이 겹쳐 AI 한도에 닿았어요. 잠시 뒤 다시 해 주세요.");
+  }
   // 실제 금액으로 고치기 — 한 번 더 해 보고, 그래도 안 되면 예상 금액이 남는다
   const settle = async (usd, u = {}) => {
     const v = { usd: inc(round(usd - f.hold, 6)), in: inc((Number(u.input_tokens) || 0) + (Number(u.cache_read_input_tokens) || 0) + (Number(u.cache_creation_input_tokens) || 0)), out: inc(Number(u.output_tokens) || 0) };

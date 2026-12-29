@@ -638,7 +638,8 @@ async function claudeResearch(raw, env) {
     const until = Date.now() + 85000, blocks = []; let j = null, u = { input_tokens: 0, output_tokens: 0, server_tool_use: { web_search_requests: 0 } };
     for (let turn = 0; turn < 3; turn++) {
       if (turn && Date.now() > until - 5000) break;
-      j = await aiCall(env, "research", body, { timeoutMs: until - Date.now(), count: turn === 0 });
+      try { j = await aiCall(env, "research", body, { timeoutMs: until - Date.now(), count: turn === 0 }); }
+      catch (e) { if (turn && blocks.some((b) => b.type === "text" && b.text.trim())) break; throw e; }   // 이어 부르기만 실패하면 앞에서 받은 조사 결과는 살린다
       blocks.push(...(j.content || []));
       const x = j.usage || {}; u.input_tokens += x.input_tokens || 0; u.output_tokens += x.output_tokens || 0; u.server_tool_use.web_search_requests += (x.server_tool_use && x.server_tool_use.web_search_requests) || 0;
       if (j.stop_reason !== "pause_turn") break;
@@ -863,7 +864,7 @@ async function toolGetSection(args, env) {
   // 배포 확인용 마커 — 어떤 커밋이 라이브인지 원격에서 검증 (Claude가 배포 상태 점검에 사용)
   if (section === "_version") {
     // 배포 확인용 — 앱(index.html)만 바뀐 커밋은 자동 배포가 안 걸리는 경우가 있어, 앱을 고칠 때 이 값을 같이 올려 배포를 확실히 한다
-    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-29-aibook2", note: "AI 가계부(쓴 돈·한도·자동 멈춤) · 비서에서 급여·도장 차단 · 회의는 최종 정리만 클로드" }) }] };
+    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-30-aibook3", note: "AI 가계부(쓴 돈·한도·자동 멈춤) · 비서에서 급여·도장 차단 · 회의는 최종 정리만 클로드" }) }] };
   }
   // 뉴스 탭 진단 — "_news:피드" (캐시 사용) · "_news:피드:fresh" (출처를 새로 시도). 어느 출처로 받았는지·실패 이유·첫 기사 제목 몇 개
   if (section.startsWith("_news:")) {
