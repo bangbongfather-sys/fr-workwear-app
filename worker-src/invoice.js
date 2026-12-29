@@ -1,7 +1,9 @@
 // ── 명세서(거래명세서·송장) 사진 → 입고 행 ──
 // 매입 현황 「명세서 찍어 입고」: 앱이 사진(여러 장)을 줄여 보내면 Claude 비전이 품목·사이즈·수량·단가를 읽어 JSON 으로 돌려준다.
-// 등록은 앱이 한다(미리보기에서 사용자가 고친 뒤). 서버는 읽기만 — ANTHROPIC_API_KEY(시크릿)가 없으면 no_key 로 알려
-// 앱이 견적 탭에 저장된 키로 직접 부르게 한다.
+// 등록은 앱이 한다(미리보기에서 사용자가 고친 뒤). 서버는 읽기만 — ANTHROPIC_API_KEY(시크릿)가 없으면 no_key 로 알린다.
+// 부르는 돈·횟수는 AI 가계부(aibook.js)가 센다.
+
+import { aiCall, aiText } from "./aibook.js";
 
 export const INVOICE_PROMPT = (supplier, names) => `사진은 공장·업체가 보낸 거래명세서(송장·납품서)입니다. ${supplier ? `보낸 곳: ${supplier}. ` : ""}표의 품목을 읽어 JSON 만 출력하세요.
 
@@ -47,19 +49,13 @@ export async function invoiceOcr(env, body) {
   ];
   const model = env.OCR_MODEL || "claude-sonnet-5-5";
   try {
-    const ctrl = new AbortController(); const tm = setTimeout(() => ctrl.abort(), 85000);
-    const r = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST", signal: ctrl.signal,
-      headers: { "content-type": "application/json", "x-api-key": env.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01" },
-      // 생각(thinking) 분량도 max_tokens 에 들어간다 — 4000이면 품목 많은 명세서의 JSON이 중간에 끊길 수 있다
-      body: JSON.stringify({ model, max_tokens: 16000, messages: [{ role: "user", content }] }),
-    });
-    clearTimeout(tm);
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok) return { ok: false, error: `Claude API 응답 ${r.status}: ${(j.error && j.error.message) || ""}`.slice(0, 300) };
-    const text = (j.content || []).filter((b) => b.type === "text").map((b) => b.text).join("\n");
+    // 생각(thinking) 분량도 max_tokens 에 들어간다 — 4000이면 품목 많은 명세서의 JSON이 중간에 끊길 수 있다
+    const j = await aiCall(env, "invoice", { model, max_tokens: 16000, output_config: { effort: "medium" }, messages: [{ role: "user", content }] });
+    if (j.stop_reason === "refusal") return { ok: false, error: "AI가 이 사진을 읽지 않았습니다. 직접 입력해 주세요." };
+    if (j.stop_reason === "max_tokens") return { ok: false, error: "품목이 너무 많아 읽다가 끊겼습니다. 사진을 나눠서 다시 해 주세요" };
+    const text = aiText(j);
     return { ok: true, model, ...parseInvoiceJson(text) };
   } catch (e) {
-    return { ok: false, error: e && e.name === "AbortError" ? "시간 초과(85초) — 사진 수를 줄여 다시 해 주세요" : `읽기 실패: ${e && e.message}` };
+    return { ok: false, error: e && e.code === "timeout" ? "시간 초과(85초) — 사진 수를 줄여 다시 해 주세요" : e && e.code ? e.message : `읽기 실패: ${e && e.message}` };
   }
 }

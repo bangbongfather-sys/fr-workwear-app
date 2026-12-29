@@ -2606,28 +2606,14 @@ window.fetch = (input, init) => {
   } catch { /* 패치 실패 시 원본 fetch로 */ }
   return _njFetch(input, init);
 };
-// ─── Claude API 호출 (브라우저에서 직접) ───
-// 앱의 AI 기능(ERP 캡쳐 인식·명세서 읽기·견적서/발주서 작성·세무 메일 읽기)이 모두 이 함수를 쓴다.
-// 모델을 바꿀 때는 CLAUDE_MODEL 한 줄만 고치면 된다. (서버 쪽 명세서 읽기·리서치는 worker-src 에 따로 있다)
-//
-// Sonnet 4.6 → 5.5 로 올리며 달라진 점을 여기서 한 번에 처리한다:
-//  · 생각(thinking)이 기본으로 켜져 있어 응답 첫 칸이 글이 아닐 수 있다 → 글 칸만 골라 읽는다
-//  · 생각 분량도 max_tokens 에 들어간다 → 한도를 넉넉히 (모자라면 표·문서가 중간에 끊긴다)
-//  · 안전 정책으로 답을 거절하면 오류가 아니라 stop_reason "refusal" 로 온다 → 먼저 확인
-// effort: 답하기 전에 얼마나 따져 볼지. 표 읽기는 "medium", 받은 값을 문서로 옮기는 일은 "low".
-const CLAUDE_MODEL = "claude-sonnet-5-5";
-const CLAUDE_MODEL_LABEL = "Claude Sonnet 5.5";
-async function claudeText(apiKey, content, { effort = "medium", maxTokens = 16000 } = {}) {
-  const res = await fetch("https://api.anthropic.com/v1/messages", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "x-api-key": String(apiKey || "").trim(), "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-calls": "true" },
-    body: JSON.stringify({ model: CLAUDE_MODEL, max_tokens: maxTokens, output_config: { effort }, messages: [{ role: "user", content }] }),
-  });
-  const j = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error((j.error && j.error.message) || `API 오류 (HTTP ${res.status})`);
-  if (j.stop_reason === "refusal") throw new Error("AI가 이 요청을 처리하지 않았습니다(안전 정책). 내용을 바꿔 다시 시도해 주세요.");
-  if (j.stop_reason === "max_tokens") throw new Error("답이 너무 길어 중간에 끊겼습니다. 분량(사진·품목 수)을 줄여 다시 시도해 주세요.");
-  return (j.content || []).filter(b => b.type === "text").map(b => b.text).join("\n").trim();
+// ─── AI 읽기 — 캡쳐 이미지·세무 메일을 서버(/api/ai/read)에 맡긴다 ───
+// 예전엔 브라우저가 키를 들고 Claude 를 직접 불렀다(키가 모든 기기로 퍼진다). 이제 키는 서버에만 있고, 쓴 돈은 AI 가계부가 센다.
+async function aiRead(kind, content) {
+  const j = await fetch("/api/ai/read", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind, content: typeof content === "string" ? [{ type: "text", text: content }] : content }) })
+    .then(r => r.json()).catch(() => null);
+  if (!j) throw new Error("서버에 연결하지 못했습니다");
+  if (!j.ok) throw new Error(j.code === "no_key" ? "서버에 클로드 키가 아직 없어요" : j.error || "읽지 못했습니다");
+  return j.text;
 }
 const GMAIL_CLIENT_ID = "483707566941-58n12qi4jeepusbeg09n26iurt0199u7.apps.googleusercontent.com";
 const GMAIL_SCOPES = "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.compose https://www.googleapis.com/auth/gmail.send";
@@ -22324,6 +22310,63 @@ function vxSpeak(text, onEnd) {
     ss.speak(u);
   } catch { onEnd && onEnd(); }
 }
+// ─── AI 가계부 — 클로드를 부르는 데 쓴 돈과 한도 (자료·자동 멈춤은 서버 worker-src/aibook.js) ───
+function AiBook() {
+  const [d, setD] = useState(null), [err, setErr] = useState(""), [f, setF] = useState(null), [busy, setBusy] = useState(false);
+  const take = (j) => { if (j && j.ok) { setD(j); setErr(""); setF({ monthUsd: String(j.limits.monthUsd), dayUsd: String(j.limits.dayUsd), resetDay: String(j.limits.resetDay) }); return true; } setErr((j && j.error) || "AI 가계부를 불러오지 못했어요"); return false; };
+  useEffect(() => { fetch("/api/ai/usage", { cache: "no-store" }).then(r => r.json()).then(take).catch(() => take(null)); }, []);
+  const save = async (body) => {
+    if (busy) return; setBusy(true);
+    const j = await fetch("/api/ai/limits", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).then(r => r.json()).catch(() => null);
+    setBusy(false); if (take(j)) showToast("저장했습니다", "success");
+  };
+  const wrap = { marginTop: 10, padding: "12px 14px", borderRadius: 16, background: "rgba(127,127,127,0.10)", display: "flex", flexDirection: "column", gap: 10, overflowY: "auto", maxHeight: 340, flexShrink: 0 };
+  if (!d) return <div style={wrap}><span style={{ fontSize: 13, color: err ? "var(--negative-text)" : "var(--text3)" }}>{err || "불러오는 중…"}</span></div>;
+  const usd = (v) => `${(Number(v) || 0).toFixed(2)}달러`;
+  const { limits } = d, pct = limits.monthUsd > 0 ? Math.min(100, d.monthUsd / limits.monthUsd * 100) : 100;
+  const changed = ["monthUsd", "dayUsd", "resetDay"].some(k => f[k].trim() !== String(limits[k]));
+  const submit = () => {
+    const v = {}; for (const k of ["monthUsd", "dayUsd", "resetDay"]) { if (!f[k].trim() || !Number.isFinite(Number(f[k]))) { setErr("숫자만 적어 주세요"); return; } v[k] = Number(f[k]); }
+    save(v);
+  };
+  const field = (k, label, unit) => (
+    <label key={k} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, color: "var(--text2)" }}>
+      <span style={{ flex: 1 }}>{label}</span>
+      <input value={f[k]} onChange={e => { const t = e.target.value; setF(x => ({ ...x, [k]: t })); }} inputMode="decimal"
+        style={{ width: 72, height: 34, padding: "0 8px", textAlign: "right", fontSize: 16, fontFamily: "inherit", borderRadius: 10, border: "1px solid var(--border)", background: "transparent", color: "var(--text1)" }}/>
+      <span style={{ width: 28 }}>{unit}</span>
+    </label>);
+  return (
+    <div style={wrap}>
+      <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
+        <b style={{ fontSize: 20, fontVariantNumeric: "tabular-nums" }}>{usd(d.monthUsd)}</b>
+        <span style={{ fontSize: 13, color: "var(--text2)" }}>한도 {limits.monthUsd}달러</span>
+        <span style={{ marginLeft: "auto", fontSize: 12, color: "var(--text3)" }}>{d.start.slice(5).replace("-", "/")}부터 · 오늘 {usd(d.dayUsd)}</span>
+      </div>
+      <div style={{ height: 8, borderRadius: 4, background: "rgba(127,127,127,0.20)", overflow: "hidden", flexShrink: 0 }} role="img" aria-label={`한도의 ${Math.round(pct)}퍼센트를 썼습니다`}>
+        <div style={{ width: `${pct}%`, height: "100%", borderRadius: 4, background: pct >= 75 ? "var(--negative-text)" : "var(--accent-fill)" }}/>
+      </div>
+      {!d.configured && <span style={{ fontSize: 13, color: "var(--text2)", lineHeight: 1.6 }}>서버에 클로드 키가 아직 없어요. 키를 넣으면 여기에 쓴 돈이 쌓입니다.</span>}
+      {limits.off && <span style={{ fontSize: 13, color: "var(--negative-text)" }}>지금은 AI 사용이 꺼져 있어요.</span>}
+      {d.features.map(x => (
+        <div key={x.id} style={{ display: "flex", gap: 8, fontSize: 13, alignItems: "baseline" }}>
+          <span style={{ flex: 1, color: "var(--text1)" }}>{x.name}</span>
+          <span style={{ color: "var(--text3)", fontSize: 12 }}>{x.n}번{x.dayLimit ? ` · 오늘 ${x.today}/${x.dayLimit}` : ""}</span>
+          <b style={{ minWidth: 70, textAlign: "right", fontVariantNumeric: "tabular-nums" }}>{usd(x.usd)}</b>
+        </div>))}
+      {d.lastErr && <span style={{ fontSize: 12, color: "var(--text3)", lineHeight: 1.5, overflowWrap: "anywhere" }}>마지막 오류 {d.lastErr.at} · {d.lastErr.status} {d.lastErr.msg} {d.lastErr.loc}</span>}
+      <div style={{ borderTop: "1px solid var(--border)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 6 }}>
+        {field("monthUsd", "한 달 한도", "달러")}{field("dayUsd", "하루 한도", "달러")}{field("resetDay", "크레딧 들어오는 날", "일")}
+      </div>
+      {err && <span style={{ fontSize: 13, color: "var(--negative-text)" }}>{err}</span>}
+      <div style={{ display: "flex", gap: 6 }}>
+        {changed && <button type="button" className="vx-btn on" onClick={submit} disabled={busy}>한도 저장</button>}
+        <button type="button" className="vx-btn" onClick={() => save({ off: !limits.off })} disabled={busy}>{limits.off ? "AI 다시 켜기" : "AI 모두 끄기"}</button>
+      </div>
+      <span style={{ fontSize: 12, color: "var(--text3)", lineHeight: 1.5 }}>한도에 닿으면 자동으로 멈춥니다. 회의 정리는 무료 엔진으로 이어서 됩니다. 금액은 공개 요금표로 계산한 값이라 실제 청구와 조금 다를 수 있어요.</span>
+    </div>);
+}
+
 function VoiceAssistant() {
   const [open, setOpen] = useState(false);
   const [turns, setTurns] = useState([]);          // [{ q, a, actions, err }]
@@ -22334,6 +22377,7 @@ function VoiceAssistant() {
   const [tts, setTts] = useState(() => { try { return localStorage.getItem(VX_TTS_KEY) !== "0"; } catch { return true; } });
   const [hands, setHands] = useState(() => { try { return localStorage.getItem(VX_HANDS_KEY) === "1"; } catch { return false; } });
   const [setup, setSetup] = useState(false);
+  const [book, setBook] = useState(false);   // AI 가계부 펼침
   const [cfg, setCfg] = useState(null);
   const recRef = useRef(null), logRef = useRef(null), openRef = useRef(false), handsRef = useRef(hands), ttsRef = useRef(tts), busyRef = useRef(false);
   useEffect(() => { openRef.current = open; }, [open]);
@@ -22415,7 +22459,8 @@ function VoiceAssistant() {
         <button type="button" className={`vx-btn${tts ? " on" : ""}`} onClick={() => setTts(v => !v)} aria-pressed={tts} title="답을 소리로 읽어 주기">소리로 읽기 {tts ? "켬" : "끔"}</button>
         <button type="button" className={`vx-btn${hands ? " on" : ""}`} onClick={() => setHands(v => !v)} aria-pressed={hands} title="답을 읽은 뒤 다시 듣기 — 손 안 대고 계속 묻기">이어서 듣기 {hands ? "켬" : "끔"}</button>
         {turns.length > 0 && <button type="button" className="vx-btn" onClick={reset}>새 대화</button>}
-        <button type="button" className={`vx-btn${setup ? " on" : ""}`} onClick={() => setSetup(v => !v)} aria-expanded={setup}>운전 중(Siri)</button>
+        <button type="button" className={`vx-btn${setup ? " on" : ""}`} onClick={() => { setSetup(v => !v); setBook(false); }} aria-expanded={setup}>운전 중(Siri)</button>
+        <button type="button" className={`vx-btn${book ? " on" : ""}`} onClick={() => { setBook(v => !v); setSetup(false); }} aria-expanded={book}>AI 가계부</button>
       </div>
       {setup && (
         <div style={{ marginTop: 10, padding: "10px 12px", borderRadius: 16, background: "rgba(127,127,127,0.10)", display: "flex", flexDirection: "column", gap: 8, overflowY: "auto", maxHeight: 300 }}>
@@ -22429,7 +22474,7 @@ function VoiceAssistant() {
               <span style={{ fontSize: 12, color: "var(--text3)" }}>오늘 {cfg.today || 0}번 물음 · 하루 {cfg.limit}번까지</span>
             </div>
           ) : <button type="button" className="vx-btn on" onClick={issue} style={{ alignSelf: "flex-start" }}>Siri 주소 만들기</button>}
-          {cfg && !cfg.ai && <span style={{ fontSize: 12, color: "var(--negative-text)" }}>서버에 Claude 키(ANTHROPIC_API_KEY)가 없어 답을 못 합니다.</span>}
+          {cfg && !cfg.ai && <span style={{ fontSize: 12, color: "var(--negative-text)" }}>서버에 클로드 키가 아직 없어 답을 못 합니다.</span>}
           <ol style={{ listStyle: "none", margin: 0, padding: 0, display: "flex", flexDirection: "column", gap: 6 }}>
             {step(1, <>위 「주소 복사」를 누릅니다. 이 주소는 비밀번호와 같아요. 남에게 보내지 마세요.</>)}
             {step(2, <><b>단축어</b> 앱 → 오른쪽 위 <b>+</b> → 맨 위 이름을 <b>회사 비서</b>로 바꿉니다(Siri 에게 부를 이름).</>)}
@@ -22440,6 +22485,7 @@ function VoiceAssistant() {
           </ol>
         </div>
       )}
+      {book && <AiBook/>}
       <div ref={logRef} className="vx-log">
         {turns.length === 0 && !listening && (
           <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: "6px 2px" }}>
@@ -26248,28 +26294,7 @@ function ComboBox({ value, onChange, onPick, groups, placeholder, inputStyle, em
 // 공장·업체 거래명세서(송장)를 찍거나 사진을 고르면 Claude 비전이 품목·사이즈·수량·단가를 읽는다 → 표에서 고친 뒤 등록.
 //  - 이미 「주문완료·운송중」으로 걸려 있는 같은 품목·사이즈는 그 건을 입고완료로 바꾼다(덜 오면 받은 만큼만 나눠 입고).
 //  - 없으면 새 입고완료 행. 비고에 「사이즈 ○ · 명세서 사진」. 단가가 안 적혀 있으면 이 공급처의 마지막 단가 → 공임 단가표에서 채운다.
-//  - 읽기는 서버(/api/intake/ocr, ANTHROPIC_API_KEY)로, 서버에 키가 없으면 견적 탭에 저장된 키로 바로 부른다. 사진은 어디에도 저장하지 않는다.
-const INVOICE_PROMPT_CLIENT = (supplier, names) => `사진은 공장·업체가 보낸 거래명세서(송장·납품서)입니다. ${supplier ? `보낸 곳: ${supplier}. ` : ""}표의 품목을 읽어 JSON 만 출력하세요.
-
-형식:
-{"date":"YYYY-MM-DD 또는 빈 문자열","supplier":"명세서에 적힌 공급자 상호 또는 빈 문자열","items":[{"name":"품목명","size":"사이즈(없으면 빈 문자열)","qty":수량,"unit":"벌·yard·개 등(없으면 빈 문자열)","unitPrice":단가 또는 null,"amount":금액 또는 null}],"total":합계 또는 null,"memo":"읽기 애매한 부분 한 줄(없으면 빈 문자열)"}
-
-규칙:
-- 헤더·합계·소계·부가세 줄은 items 에 넣지 않는다.
-- 사이즈가 가로로 칸칸이(90·95·100… 아래 수량) 적힌 표면, 수량이 있는 사이즈마다 item 을 하나씩 만든다. 수량 0·빈칸은 뺀다.
-- 손글씨 숫자는 자릿수를 주의해서 읽고, 수량×단가=금액이 맞는지 확인한다. 안 맞으면 memo 에 적는다.
-- 숫자는 쉼표·원 없이 숫자로.
-${names && names.length ? `- 품목명은 가능하면 이 목록의 이름으로 맞춘다(같은 물건일 때만): ${names.slice(0, 40).join(" / ")}\n` : ""}- 명세서가 아니거나 표를 못 읽으면 {"items":[],"memo":"이유"} 만 출력한다.
-- JSON 외의 글은 쓰지 않는다.`;
-function parseInvoiceJsonClient(text) {
-  const t = String(text || "").trim().replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/, "");
-  const s = t.indexOf("{"), e = t.lastIndexOf("}");
-  if (s < 0 || e < s) throw new Error("명세서 내용을 읽지 못했습니다");
-  const j = JSON.parse(t.slice(s, e + 1));
-  const num = (v) => { if (v == null || v === "") return null; const n = Number(String(v).replace(/[,\s원]/g, "")); return Number.isFinite(n) ? n : null; };
-  const items = (Array.isArray(j.items) ? j.items : []).map(x => ({ name: String(x && x.name || "").trim(), size: String(x && x.size != null ? x.size : "").trim(), qty: num(x && x.qty), unit: String(x && x.unit || "").trim(), unitPrice: num(x && x.unitPrice), amount: num(x && x.amount) })).filter(x => x.name && x.qty);
-  return { date: /^\d{4}-\d{2}-\d{2}$/.test(String(j.date || "")) ? j.date : "", supplier: String(j.supplier || "").trim(), items, total: num(j.total), memo: String(j.memo || "") };
-}
+//  - 읽기는 서버(/api/intake/ocr, ANTHROPIC_API_KEY)로만 한다. 사진은 어디에도 저장하지 않는다.
 function InvoiceIntakeModal({ onClose, fabricIntakes = [], setFabricIntakes, supplierOptions = [], defaultSupplier = "", laborItems = [], apiKey = "" }) {
   const todayStr = new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10);
   const [photos, setPhotos] = useState([]);          // [{ id, url, dataUrl }]
@@ -26318,10 +26343,7 @@ function InvoiceIntakeModal({ onClose, fabricIntakes = [], setFabricIntakes, sup
       let out = null;
       const r = await fetch("/api/intake/ocr", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ images, supplier, names: knownNames }) }).then(r => r.json()).catch(() => null);
       if (r && r.ok) out = r;
-      else if (r && r.code === "no_key" && apiKey.trim()) {
-        const prompt = INVOICE_PROMPT_CLIENT(supplier, knownNames) + (images.length > 1 ? `\n- 사진 ${images.length}장은 같은 명세서의 여러 쪽이거나 여러 장입니다. 모두 합쳐 items 하나로 만든다.` : "");
-        out = parseInvoiceJsonClient(await claudeText(apiKey, [...images.map(im => ({ type: "image", source: { type: "base64", media_type: im.type, data: im.data } })), { type: "text", text: prompt }]));
-      } else if (r && r.code === "no_key") throw new Error("사진 읽기에는 Claude API 키가 필요해요. 견적 관리 탭에서 API 키를 넣어 주세요.");
+      else if (r && r.code === "no_key") throw new Error("사진 읽기에는 서버의 클로드 키가 필요해요. 아직 넣지 않았어요.");
       else throw new Error((r && r.error) || "서버에 연결하지 못했습니다");
       if (!out.items.length) { setErr(out.memo ? `품목을 읽지 못했어요 — ${out.memo}` : "품목을 읽지 못했어요. 표가 잘 보이게 다시 찍어 주세요."); return; }
       if (out.date && date === todayStr) setDate(out.date);
@@ -26649,17 +26671,13 @@ function PurchaseListView({ fabricIntakes, setFabricIntakes, purchaseOrders = []
   const imgInputRef = useRef(null);
   const parseImageFile = async (file) => {
     if (!file || !file.type.startsWith("image/")) return;
-    if (!apiKey.trim()) {
-      showToast("이미지 인식에는 Claude API 키가 필요합니다.\n\n견적 관리 탭에서 API 키(sk-ant-...)를 먼저 입력해 주세요.\n키가 한 번 저장되면 모든 기기에서 사용됩니다.");
-      return;
-    }
     setImgParsing(true);
     try {
       // 캡쳐는 되도록 원래 크기로 — 모델이 긴 변 2576px까지 그대로 읽는다 (줄이면 촘촘한 표의 숫자가 뭉개진다)
       const dataUrl = await compressImage(file, 2576, 0.9);
       const m = dataUrl.match(/^data:(image\/[a-z+]+);base64,(.+)$/);
       if (!m) throw new Error("이미지 변환 실패");
-      const text = await claudeText(apiKey, [
+      const text = await aiRead("capture", [
         { type: "image", source: { type: "base64", media_type: m[1], data: m[2] } },
         { type: "text", text: "이 이미지는 ERP/엑셀의 거래내역 표 캡쳐입니다. 각 데이터 행을 아래 형식의 탭 구분 텍스트(TSV)로 추출하세요.\n\n형식(한 줄에 한 품목): 품목명\\t수량\\t단가\\t합계\n\n규칙:\n- 헤더 행, 합계/소계 행, 부가세 행은 제외\n- 숫자는 콤마·원 없이 순수 숫자만\n- 합계 컬럼이 이미지에 없으면 수량×단가를 계산해서 넣기\n- 품목명에 사이즈 표기(예: 105, XL)가 별도 컬럼이면 품목명 끝에 붙이지 말고 무시\n- 표가 아니거나 품목을 찾을 수 없으면 정확히 NONE 만 출력\n- 다른 설명 없이 TSV 텍스트만 출력" },
       ]);
@@ -27237,7 +27255,7 @@ function PurchaseListView({ fabricIntakes, setFabricIntakes, purchaseOrders = []
                     <input ref={imgInputRef} type="file" accept="image/*" style={{display:"none"}}
                       onChange={e=>{ const f=e.target.files?.[0]; if(f) parseImageFile(f); }}/>
                     <button onClick={()=>imgInputRef.current?.click()} disabled={imgParsing}
-                      title="ERP 화면을 캡쳐한 이미지를 올리면 AI가 표를 읽어 자동 입력합니다 (Claude API 키 필요)"
+                      title="ERP 화면을 캡쳐한 이미지를 올리면 AI가 표를 읽어 자동 입력합니다"
                       style={{padding:"5px 12px",fontSize:11,fontWeight:600,color:imgParsing?"var(--text3)":"#fff",background:imgParsing?"var(--surface2)":"var(--accent-fill)",border:"none",borderRadius:6,cursor:imgParsing?"wait":"pointer",fontFamily:"inherit",display:"inline-flex",alignItems:"center",gap:5}}>
                       <Icon name="camera" size={12}/>{imgParsing?"이미지 분석 중...":"캡쳐 이미지 인식"}
                     </button>
@@ -29400,7 +29418,6 @@ function App() {
     });
     return st;
   };
-  const [generating, setGenerating] = useState(false);
   const [apiError, setApiError] = useState("");
   const [editingQuote, setEditingQuote] = useState(false);
   const [savedQuotes, setSavedQuotes] = useState(() => load("frw_quote_history", []));
@@ -30459,7 +30476,6 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
   const [poHistorySearch, setPoHistorySearch] = useState("");
   const [poHistorySupFilter, setPoHistorySupFilter] = useState("");
   const [poHistorySort, setPoHistorySort] = useState("date_desc"); // date_desc | date_asc | amount_desc | supplier
-  const [poGenerating, setPoGenerating] = useState(false);
   const [poApiError, setPoApiError] = useState("");
   const [fabricIntakes, setFabricIntakes] = useState(() => load("frw_intakes", []));
   // 공급처별 미지급금(결제원장): { [공급처명]: { openingBalance, openingDate, payments: [{id,date,amount,memo}] } }
@@ -31723,68 +31739,12 @@ ${priceTable}
 *본 견적서는 참고용이며, 최종 계약 시 담당자 확인이 필요합니다.*`;
   };
 
-  const generateQuote = useCallback(async () => {
+  const generateQuote = useCallback(() => {
     const items = getQuotedProducts();
     if (items.length === 0) { setApiError("견적서에 포함된 제품이 없습니다. 원가를 입력하고 '견적 포함'을 체크해주세요."); return; }
-    setGenerating(true); setApiError("");
-    if (!apiKey.trim()) {
-      setQuote(generateTemplate()); setQuoteStamp(stampFromItems(items)); setQuoteTitle(""); setTab("quote"); setQuoteSubTab("current"); setGenerating(false); return;
-    }
-    const today = new Date().toLocaleDateString("ko-KR", { year: "numeric", month: "long", day: "numeric" });
-    const totalSum = items.reduce((s, x) => s + quoteUnit(x.c), 0); // 아래 줄마다 적는 반올림 단가의 합
-
-    // 거래처용: 제품명·단가만 전달 (등급/원가 디테일은 절대 포함 금지)
-    const hasMarketPriceAI = items.some(({ p }) => parseFloat(getMarketPrice(p)) > 0);
-    const showMarketPriceAI = includeMarketPrice && hasMarketPriceAI;
-    const productList = items.map(({ p, c }) => {
-      const mp = parseFloat(getMarketPrice(p));
-      const mpStr = (!isNaN(mp) && mp > 0) ? ` / 시장가 ${Math.round(mp).toLocaleString()}원` : "";
-      return `- ${p.name}: ${quoteUnit(c).toLocaleString()}원${showMarketPriceAI ? mpStr : ""}`;
-    }).join("\n");
-
-    const prompt = `당신은 방염복(FR 워크웨어) 전문 업체의 견적 담당자입니다.
-거래처(고객사)에 발송할 **애플(Apple) 내부 보고서 스타일**의 견적서를 한국어로 작성해주세요.
-
-[작성일] ${today}
-[견적 제품 수] ${items.length}개
-[총 합계] ${Math.round(totalSum).toLocaleString()}원 (부가세 별도)
-
-[견적 제품 (제품명 / 단가)]
-${productList}
-
-[⚠️ 절대 금지 사항 — 거래처용 견적서이므로 노출 금지]
-- 원가, 원단 단가, 공임비, 일반관리비, 마진율, 마진 금액
-- 등급(A/B/C/D), 원가 구성, 비용 분석
-- 내부적인 가격 산정 근거나 디테일
-
-[애플 내부 보고서 스타일 가이드]
-- 영문 헤더 + 한글 본문 (예: "## Overview", "## Quotation")
-- 좌측 정렬, 위계는 H1 → H2 → H3
-- 간결하고 정제된 문장, 군더더기 없는 비즈니스 톤
-- 깔끔한 마크다운 표
-- 굵은 강조는 합계 같은 핵심 수치에만
-- 단락 사이 충분한 여백 (수평선 사용)
-
-[작성 구조]
-1. # 견적서 (Quotation) (메인 타이틀)
-2. 작성일 · 견적번호 · 유효기간 한 줄 정렬
-3. ## Overview — FR 워크웨어 제품 소개 (2~3 문장, 방염 특성 강조)
-4. ## Quotation — ${showMarketPriceAI ? "표 형식 (제품명 / 수량 / 납품 단가 / 시장 소비자가 4컬럼)" : "표 형식 (제품명 / 수량 / 단가 3컬럼만)"}, 합계 강조
-5. ## Terms & Conditions — 납기, 결제, 최소 발주, 품질 보증, 유효 기간
-6. 마크다운 형식 사용`;
-
-    try {
-      const docText = await claudeText(apiKey, prompt, { effort: "low" });
-      // AI 응답에 제품 이미지 자동 부착 (사용자 토글 적용)
-      let aiText = docText;
-      const itemsWithImage = includeImages ? items.filter(({ p }) => p.image && typeof p.image === "string" && p.image.length > 50) : [];
-      if (itemsWithImage.length > 0) {
-        aiText += `\n\n---\n\n## 제품 이미지\n\n${itemsWithImage.map(({ p }) => `![${p.name}](${p.image})`).join("\n\n")}\n`;
-      }
-      setQuote(aiText); setQuoteStamp(stampFromItems(items)); setQuoteTitle(""); setTab("quote"); setQuoteSubTab("current");
-    } catch (e) { setApiError(`오류: ${e.message}`); }
-    finally { setGenerating(false); }
-  }, [apiKey, products, materials, laborItems, includeImages, includeMarketPrice]);
+    setApiError("");
+    setQuote(generateTemplate()); setQuoteStamp(stampFromItems(items)); setQuoteTitle(""); setTab("quote"); setQuoteSubTab("current");
+  }, [products, materials, laborItems, includeImages, includeMarketPrice]);
 
   // ── 발주서 (Purchase Order) ──
   const buildPOMarkdown = (draft) => {
@@ -31830,48 +31790,13 @@ ${draft.memo ? `## 비고\n${draft.memo}\n` : ""}
 *본 발주서는 정식 계약 효력을 가지며, 변경 시 양사 협의 후 서면 확인합니다.*`;
   };
 
-  const generatePO = useCallback(async () => {
+  const generatePO = useCallback(() => {
     if (!poDraft) { setPoApiError("발주서 작성을 먼저 시작해주세요."); return; }
     const items = (poDraft.items || []).filter(it => (it.name || "").trim() && Number(it.qty) > 0);
     if (items.length === 0) { setPoApiError("발주 품목이 없습니다. 품목과 수량을 입력해주세요."); return; }
-    setPoGenerating(true); setPoApiError("");
-    if (!apiKey.trim()) {
-      const md = buildPOMarkdown(poDraft);
-      setPoDraft({ ...poDraft, body: md });
-      setPoGenerating(false);
-      return;
-    }
-    const today = new Date().toLocaleDateString("ko-KR", { year: "numeric", month: "long", day: "numeric" });
-    const sup = poDraft.supplier || {};
-    const subtotal = items.reduce((s, it) => s + (Number(it.qty) || 0) * (Number(it.unitPrice) || 0), 0);
-    const itemsList = items.map(it => `- ${it.name} / ${it.unit || "-"} / 수량 ${it.qty} / 단가 ${Number(it.unitPrice||0).toLocaleString()}원${(it.memo || "").trim() ? ` / 요청사항: ${it.memo.trim()}` : ""}`).join("\n");
-    const prompt = `당신은 방염복(FR 워크웨어) 전문 업체의 구매 담당자입니다.
-공급처(원단/공임 협력사)에 발송할 **정식 발주서**를 한국어로 작성해주세요.
-
-[작성일] ${today}
-[공급처] ${sup.name || "—"} (담당자: ${sup.contact || "—"}, 연락처: ${sup.phone || "—"})
-[납기일] ${poDraft.deliveryDate || "협의"}
-[결제조건] ${poDraft.paymentTerms || sup.paymentTerms || "월말 결제"}
-[공급가액 합계] ${subtotal.toLocaleString()}원 (부가세 별도)
-
-[발주 품목]
-${itemsList}
-
-${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
-
-[작성 가이드]
-- 정중하면서도 공식적인 비즈니스 톤
-- 마크다운 사용 (제목 #, ##, 표 활용)
-- 구조: # 발주서 → 발주번호·작성일·납기일 → ## 공급처 정보 → ## 발주 품목 (표) → 공급가액·부가세·합계 → ## 거래 조건 → ## 비고
-- 표는 (품목 / 규격 / 수량 / 단가 / 금액) 5컬럼 — 요청사항이 있는 품목이 하나라도 있으면 (요청사항) 컬럼을 추가한 6컬럼으로, 각 품목의 요청사항을 반드시 그대로 기재
-- 합계 금액은 굵게 강조
-- 끝에 수평선 + "본 발주서는 정식 계약 효력을 가지며..." 면책 한 줄`;
-    try {
-      const docText = await claudeText(apiKey, prompt, { effort: "low" });
-      setPoDraft({ ...poDraft, body: docText });
-    } catch (e) { setPoApiError(`오류: ${e.message}`); }
-    finally { setPoGenerating(false); }
-  }, [apiKey, poDraft]);
+    setPoApiError("");
+    setPoDraft({ ...poDraft, body: buildPOMarkdown(poDraft) });
+  }, [poDraft]);
 
   // draftOverride: 폼에서 곧바로 저장할 때(수정 저장) setPoDraft 반영을 기다리지 않도록 직접 넘긴다
   const savePOToHistory = (draftOverride) => {
@@ -33750,9 +33675,9 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
                         <span style={{ fontWeight: 700, color: "var(--accent-strong)" }}>{activeProdStamp.fromHistory ? "최근 견적서" : "현재 견적서"}는 '{activeProdStamp.specName}' 기준</span>입니다.
                         지금 보고 있는 <b>'{activeSpec.name}'</b>의 단가를 반영하려면 견적서를 다시 생성하세요.
                       </span>
-                      <button onClick={generateQuote} disabled={generating}
-                        style={{ padding: "7px 14px", borderRadius: 8, border: "none", background: "var(--accent-press)", color: "#fff", fontSize: 12, fontWeight: 600, cursor: generating ? "wait" : "pointer", fontFamily: "inherit", whiteSpace: "nowrap", flexShrink: 0 }}>
-                        {generating ? "생성 중…" : "견적서 다시 생성"}
+                      <button onClick={generateQuote}
+                        style={{ padding: "7px 14px", borderRadius: 8, border: "none", background: "var(--accent-press)", color: "#fff", fontSize: 12, fontWeight: 600, cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap", flexShrink: 0 }}>
+                        견적서 다시 생성
                       </button>
                     </div>
                   )}
@@ -33764,9 +33689,9 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
                         이 제품으로 생성한 견적서 기록이 아직 없습니다. 견적서를 생성하면 그 기준이 된 요척서에
                         <b style={{ color: "var(--positive-text)" }}> ✓ 견적 반영중</b> 표시가 붙습니다.
                       </span>
-                      <button onClick={generateQuote} disabled={generating}
-                        style={{ padding: "7px 14px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--surface)", color: "var(--text1)", fontSize: 12, fontWeight: 600, cursor: generating ? "wait" : "pointer", fontFamily: "inherit", whiteSpace: "nowrap", flexShrink: 0 }}>
-                        {generating ? "생성 중…" : "견적서 생성"}
+                      <button onClick={generateQuote}
+                        style={{ padding: "7px 14px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--surface)", color: "var(--text1)", fontSize: 12, fontWeight: 600, cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap", flexShrink: 0 }}>
+                        견적서 생성
                       </button>
                     </div>
                   )}
@@ -34910,11 +34835,6 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
                   );
                 })()}
 
-                <div style={{ fontSize: 13, color: T.text2, marginBottom: 12 }}>
-                  API 키 없이도 즉시 생성됩니다. 키 입력 시 AI가 더 풍부하게 작성합니다.
-                </div>
-                <input type="password" placeholder="Claude API 키 (선택사항, sk-ant-...)" value={apiKey}
-                  style={{ marginBottom: 10 }} onChange={e => setApiKey(e.target.value)} />
                 {/* 이미지 포함 옵션 */}
                 {(() => {
                   const productsWithImage = products.filter(p => p.include !== false && p.image && typeof p.image === "string" && p.image.length > 50);
@@ -34978,17 +34898,16 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
                     {apiError}
                   </div>
                 )}
-                <button onClick={generateQuote} disabled={generating || baseTotal === 0}
+                <button onClick={generateQuote} disabled={baseTotal === 0}
                   style={{
                     width: "100%", padding: "14px 0", fontSize: 16, border: "none", borderRadius: 999,
-                    background: (generating || baseTotal === 0) ? T.divider : "var(--accent-fill)",
-                    color: (generating || baseTotal === 0) ? T.empty : "#fff",
-                    fontWeight: 600, cursor: (generating || baseTotal === 0) ? "not-allowed" : "pointer",
+                    background: (baseTotal === 0) ? T.divider : "var(--accent-fill)",
+                    color: (baseTotal === 0) ? T.empty : "#fff",
+                    fontWeight: 600, cursor: (baseTotal === 0) ? "not-allowed" : "pointer",
                     fontFamily: "inherit", transition: "background 0.15s",
                   }}>
-                  {generating ? "⏳ 생성 중..." : apiKey.trim() ? <span style={{display:"inline-flex",alignItems:"center",gap:6}}><Icon name="sparkles" size={14}/>AI 견적서 생성</span> : <span style={{display:"inline-flex",alignItems:"center",gap:6}}><Icon name="document" size={14}/>견적서 생성</span>}
+                  <span style={{display:"inline-flex",alignItems:"center",gap:6}}><Icon name="document" size={14}/>견적서 생성</span>
                 </button>
-                <div style={{ fontSize: 11, color: T.empty, marginTop: 8, textAlign: "center" }}>{CLAUDE_MODEL_LABEL} 모델</div>
               </div>
 
             </div>
@@ -36160,8 +36079,8 @@ ${poDraft.memo ? `[추가 메모]\n${poDraft.memo}\n` : ""}
                       <Icon name="save" size={14}/>수정 저장
                     </button>
                   ) : (
-                  <button onClick={generatePO} disabled={poGenerating} className="btn-primary pox-fill">
-                    {poGenerating ? "생성 중..." : (apiKey.trim() ? <><Icon name="bot" size={14}/>AI로 생성</> : <><Icon name="edit" size={14}/>생성</>)}
+                  <button onClick={generatePO} className="btn-primary pox-fill">
+                    <Icon name="edit" size={14}/>생성
                   </button>
                   )}
                 </div>
@@ -45491,11 +45410,11 @@ function LiveMeeting({ onClose, onFinish }) {
     if (fileRef.current) fileRef.current.value = "";
   };
   // ── 요약 ──
-  const summarize = async (final = false) => {
+  const summarize = async (final = false, now = false) => {   // final = 끝낼 때의 최종 정리(클로드), now = 「지금 정리」 버튼(무료 엔진, 짧아도 정리)
     if (aiState.on === false) return null;
     const transcript = liveText(segsRef.current);
     const notesTxt = notesRef.current.map(n => `[${liveFmt(n.t)}] ${n.text}`).join("\n");
-    if (!final && transcript.length - sumLenRef.current < 250) return null;
+    if (!final && !now && transcript.length - sumLenRef.current < 250) return null;
     setAiState(s => ({ ...s, busy: true }));
     try {
       const j = await (await fetch("/api/meeting/summarize", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title: titleRef.current, transcript, notes: notesTxt, final }) })).json();
@@ -45542,7 +45461,7 @@ function LiveMeeting({ onClose, onFinish }) {
       <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
         <b style={{ fontSize: 16 }}>지금까지 요약</b>
         <span style={{ fontSize: 12, color: "var(--text3)" }}>{aiState.on === false ? "자동 요약 꺼짐" : aiState.busy ? "정리하는 중…" : aiState.at ? `${new Date(aiState.at).toTimeString().slice(0, 5)} 정리` : "2분마다 정리해요"}</span>
-        {aiState.on && <button type="button" onClick={() => summarize(true)} disabled={aiState.busy || !segs.length} style={{ marginLeft: "auto", ...btn("var(--surface2)", "var(--text1)", "1px solid var(--border)"), height: 30, fontSize: 12, padding: "0 10px" }}>지금 정리</button>}
+        {aiState.on && <button type="button" onClick={() => summarize(false, true)} disabled={aiState.busy || !segs.length} style={{ marginLeft: "auto", ...btn("var(--surface2)", "var(--text1)", "1px solid var(--border)"), height: 30, fontSize: 12, padding: "0 10px" }}>지금 정리</button>}
       </div>
       {aiState.on === false && <div style={{ fontSize: 13, color: "var(--text2)", lineHeight: 1.6 }}>서버의 요약 기능이 꺼져 있어요. 받아쓰기는 그대로 되고, 끝내면 받아쓰기 전체가 회의록으로 넘어가요.</div>}
       {aiState.err && aiState.on !== false && <div style={{ fontSize: 13, color: "var(--negative-text, var(--negative-text))" }}>{aiState.err}</div>}
@@ -47582,12 +47501,7 @@ function TaxTab({ taxes = [], setTaxes, setTodos, darkMode, apiKey = "" }) {
         setMailImport({ step: "preview", records: byRegex, mailSubject: mail.subject, mailId: mail.id, mailAtts, source: "정규식" });
         return;
       }
-      // 2차: 형식이 달라 못 읽음 → Claude API 키가 있을 때만 AI로 재시도.
-      if (!apiKey.trim()) {
-        setMailImport(null);
-        showToast("이 메일에서 납부 정보를 자동으로 찾지 못했습니다 — [+ 세무 기록 추가]로 직접 입력해주세요");
-        return;
-      }
+      // 2차: 형식이 달라 못 읽음 → 서버의 AI 로 다시 읽는다(키가 없거나 한도를 넘으면 직접 입력 안내).
       setMailImport({ step: "list", mails: [], loading: true, note: "형식이 달라 AI로 다시 읽는 중..." });
       const body = rawText.replace(/\s+/g, " ").slice(0, 6000);
       const prompt = `다음은 세무 관련 이메일입니다. 세금 납부 정보를 추출해 JSON 배열로만 응답하세요.
@@ -47601,7 +47515,9 @@ JSON 외 텍스트 금지.
 
 제목: ${mail.subject}
 본문: ${body}`;
-      const raw = await claudeText(apiKey, prompt, { effort: "low" });
+      let raw;
+      try { raw = await aiRead("taxmail", prompt); }
+      catch (e) { setMailImport(null); showToast(`이 메일에서 납부 정보를 자동으로 찾지 못했습니다 — [+ 세무 기록 추가]로 직접 입력해주세요\n(${e.message})`); return; }
       const m = raw.match(/\[[\s\S]*\]/);
       const parsed = m ? JSON.parse(m[0]) : [];
       if (!Array.isArray(parsed) || parsed.length === 0) { setMailImport(null); showToast("이 메일에서 납부 정보를 찾지 못했습니다"); return; }

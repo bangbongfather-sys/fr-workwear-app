@@ -8,12 +8,12 @@
 // 할 수 있는 일은 「읽기」와 「일정 추가」뿐 — 지우기·고치기 도구는 아예 주지 않는다.
 // Anthropic API 키(ANTHROPIC_API_KEY)는 Cloudflare Secret 에만 있다.
 import { callTool } from "./mcp.js";
+import { aiCall, AI_FEATURES } from "./aibook.js";
 
 const FB_HOST = "njsafety-2ee24-default-rtdb.asia-southeast1.firebasedatabase.app";
 const CFG_PATH = "/frw_voice";          // {token, at, day, count, lastAt}
 const CONV_PATH = "/frw_voice_conv";    // 최근 대화 몇 마디 — 「그럼 지난달은?」 같은 이어 묻기용
 const LOG_PATH = "/frw_voice_log";      // 최근 20번 (질문·답·한 일)
-const DAY_LIMIT = 300;                  // 하루 최대 질문 수(비용 안전장치)
 const CONV_TTL = 15 * 60e3;             // 15분 지나면 새 대화
 const TIME_BUDGET = 40e3;               // 한 질문에 쓰는 최대 시간
 
@@ -47,7 +47,7 @@ const VOICE_TOOLS = [
       "· _entered:YYYY-MM-DD — 그날 이카운트에 「입력한」 전표(전표 날짜와 상관없이)와 직전 입력일",
       "· _ledger:YYYY-MM — 그 달 장부(거래처별 공급가·합계·입금 상태) · _deposits:YYYY-MM — 그 달 통장 입금",
       "· _stock — 완제품 재고(품명·수량·안전재고) · _polist 또는 _polist:<검색어> — 최근 발주",
-      "· _payables:<공급처> — 공급처 미지급 · _hr — 직원·급여 · accounts — 통장 잔액 · taxes — 세금 고지",
+      "· _payables:<공급처> — 공급처 미지급 · accounts — 통장 잔액 · taxes — 세금 고지",
     ].join("\n"),
     input_schema: { type: "object", properties: { section: { type: "string" } }, required: ["section"] },
   },
@@ -96,18 +96,21 @@ const SYSTEM = `당신은 방염복 회사 NJ SAFETY 대표의 음성 비서입�
 - 도구는 꼭 필요한 만큼만(보통 1~2번) 쓰세요. 서로 상관없는 조회는 한 번에 같이 부르세요.
 - 「일정 추가해 줘」「~ 잡아 줘」「~ 기억해 둬(날짜 있음)」면 add_todo 로 넣고, 넣은 날짜·시각·내용을 짧게 되읽어 주세요. 날짜를 안 말했으면 오늘로 넣고 그렇게 말해 주세요. "내일·모레·다음 주 화요일"은 아래 오늘 날짜로 계산하세요.
 - 일정을 지우거나 고치는 일, 돈을 보내거나 장부를 바꾸는 일은 할 수 없습니다. 부탁받으면 "그건 앱에서 직접 해 주세요"라고 하세요.
+- 직원 급여·인사 자료와 법인 도장은 비서에서 볼 수 없습니다. 물으면 "그건 앱의 해당 화면에서 직접 봐 주세요"라고 하세요.
 - 매출은 특별한 말이 없으면 이카운트 판매(_sales, 전표 날짜 기준)로 답하고, "오늘 입력한 매출"을 물으면 _entered 로 답하세요.`;
 
 // get_business_section 중 음성 비서가 불러도 되는 것 — 회사 자료를 읽기만 하고 바깥(웹·AI·이카운트)을 부르지 않는 것.
-// 「_」로 시작하지 않는 일반 섹션 이름(todos·ledgers …)은 mcp.js 가 허용 목록(ALLOWED_SECTIONS)으로 다시 거른다.
+// 직원·급여(_hr)와 법인 도장(companySeal)은 뺀다 — 시리 주소는 로그인 없이 통하므로 새면 남이 들을 수 있다.
+const VOICE_READ_PLAIN = new Set(["clients", "suppliers", "clientAR", "ledgers", "monthlySales", "accounts", "products", "materials", "laborItems", "orders", "purchaseOrders", "fabricIntakes",
+  "bids", "investments", "cashFlows", "scheduledExpenses", "todos", "notes", "recurringSchedules", "stock", "payables", "bankDeposits", "taxes", "meetings", "finance", "salesSlips", "slipMatch"]);
 // 막는 것(예): _write: _intake: _todo_add/update/delete: _planner: _deposit_link: _deposit_add: _deposit_bill_link: _finance_set:
 //   _websales:req·cancel·shot _ecount:sync·refresh·probe·status(로봇을 깨울 수 있음) _meeting:selftest _fetch: _web: _research: _prodimg:
-const VOICE_READ_EXACT = new Set(["_version", "_campus", "_todos", "_sales", "_entered", "_stock", "_polist", "_hr", "_orders", "_banksms", "_deposit_inbox", "_deposit_audit", "_websales", "_ecount:moves", "_cadence", "_prodlist", "_ocr:status"]);
-const VOICE_READ_PREFIX = ["_cal:", "_sales:", "_entered:", "_ledger:", "_deposits:", "_polist:", "_payables:", "_hr:", "_orders:", "_salesum:", "_salesrows:", "_unpaid:", "_banksms:", "_deposit_inbox:", "_cadence:", "_ecount:moves:", "_ledger_history:"];
+const VOICE_READ_EXACT = new Set(["_version", "_campus", "_todos", "_sales", "_entered", "_stock", "_polist", "_orders", "_banksms", "_deposit_inbox", "_deposit_audit", "_websales", "_ecount:moves", "_cadence", "_prodlist", "_ocr:status"]);
+const VOICE_READ_PREFIX = ["_cal:", "_sales:", "_entered:", "_ledger:", "_deposits:", "_polist:", "_payables:", "_orders:", "_salesum:", "_salesrows:", "_unpaid:", "_banksms:", "_deposit_inbox:", "_cadence:", "_ecount:moves:", "_ledger_history:"];
 export function voiceReadable(section) {
   const s = String(section || "");
   if (!s) return false;
-  if (!s.startsWith("_")) return /^[A-Za-z][A-Za-z0-9]{0,40}$/.test(s);
+  if (!s.startsWith("_")) return VOICE_READ_PLAIN.has(s);
   return VOICE_READ_EXACT.has(s) || VOICE_READ_PREFIX.some((p) => s.startsWith(p));
 }
 
@@ -119,7 +122,7 @@ async function runTool(env, name, input, actions) {
     const section = String(a.section || "").trim();
     if (!section) return { text: "section 이 비었습니다.", err: true };
     // 음성 비서는 읽기 + add_todo 만 — 막을 목록이 아니라 「읽기만 하는 것」 허용 목록으로 연다(새 쓰기 경로가 생겨도 저절로 막힌다)
-    if (!voiceReadable(section)) return { text: "음성 비서에서는 읽기만 할 수 있습니다.", err: true };
+    if (!voiceReadable(section)) return { text: "비서에서는 볼 수 없는 자료입니다(급여·인사·법인 도장이거나, 읽기가 아닌 일).", err: true };
     r = await callTool({ name: "get_business_section", arguments: { section } }, env);
   } else if (name === "unpaid_summary") {
     return { text: JSON.stringify(await unpaidSummary(env, a.client)) };
@@ -149,34 +152,16 @@ async function unpaidSummary(env, client) {
   return { 기준: "장부의 「미입금」 행(VAT 포함 합계)", 전체합계: rows.reduce((s, r) => s + r.합계, 0), 거래처수: rows.length, 거래처: rows.slice(0, 25) };
 }
 
-async function claude(env, body) {
-  const r = await fetch("https://api.anthropic.com/v1/messages", {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-api-key": env.ANTHROPIC_API_KEY,
-      "anthropic-version": "2023-06-01",
-      // 안전 검사에 걸려 거절되면 서버가 알아서 다른 모델로 다시 해 준다
-      "anthropic-beta": "server-side-fallback-2026-07-01",
-    },
-    body: JSON.stringify(body),
-  });
-  const d = await r.json().catch(() => null);
-  if (!r.ok) throw new Error((d && d.error && d.error.message) || `Claude 응답 ${r.status}`);
-  return d;
-}
-
 // 질문 하나 처리 → { answer, actions, ms }
 export async function voiceAsk(env, question, { via = "app" } = {}) {
   const t0 = Date.now();
   const q = String(question || "").trim().slice(0, 1000);
   if (!q) return { answer: "질문이 비어 있어요. 다시 말씀해 주세요.", actions: [] };
   if (!env.ANTHROPIC_API_KEY) return { answer: "서버에 Claude 키가 없어서 답할 수 없어요.", actions: [], error: "ANTHROPIC_API_KEY 없음" };
-  // 하루 사용량 안전장치
+  // 하루 횟수·돈 한도는 aibook.js 가 본다. 여기 숫자는 설정 화면에 보여 주는 용도.
   const cfg = (await fbGet(env, CFG_PATH)) || {};
   const today = kstNow().slice(0, 10);
   const count = cfg.day === today ? Number(cfg.count) || 0 : 0;
-  if (count >= DAY_LIMIT) return { answer: "오늘 질문 횟수를 다 썼어요. 내일 다시 물어봐 주세요.", actions: [] };
   await fbPatch(env, CFG_PATH, { day: today, count: count + 1, lastAt: kstNow() });
 
   // 최근 대화(15분 안) — 글자만 이어 붙인다
@@ -190,11 +175,12 @@ export async function voiceAsk(env, question, { via = "app" } = {}) {
   messages.push({ role: "user", content: `${stamp}\n\n${q}` });
 
   const actions = [];
-  let answer = "";
+  let answer = "", failed = "";
   for (let turn = 0; turn < 6; turn++) {
     if (Date.now() - t0 > TIME_BUDGET) { answer = answer || "자료를 찾는 데 시간이 너무 걸려서 멈췄어요. 조금 더 좁혀서 물어봐 주세요."; break; }
-    const d = await claude(env, {
-      model: env.VOICE_MODEL || "claude-opus-5-5",
+    let d;
+    try { d = await aiCall(env, via === "shortcut" ? "siri" : "voice", {
+      model: env.VOICE_MODEL || "claude-sonnet-5-5",
       max_tokens: 4000,
       output_config: { effort: env.VOICE_EFFORT || "low" },
       fallbacks: "default",
@@ -202,10 +188,12 @@ export async function voiceAsk(env, question, { via = "app" } = {}) {
       system: SYSTEM,
       tools: VOICE_TOOLS,
       messages,
-    });
+    }, { beta: "server-side-fallback-2026-07-01", timeoutMs: 45000, count: turn === 0 }); }
+    catch (e) { if (!e || !e.code) throw e; answer = e.message; failed = e.code; break; }
     const content = Array.isArray(d.content) ? d.content : [];
     const said = content.filter((b) => b.type === "text").map((b) => b.text).join("").trim();
     if (d.stop_reason === "refusal") { answer = "그 질문에는 답할 수 없어요."; break; }
+    if (d.stop_reason === "max_tokens") { answer = "답이 너무 길어져서 멈췄어요. 조금 더 좁혀서 물어봐 주세요."; break; }
     if (d.stop_reason !== "tool_use") { answer = said || answer || "답을 만들지 못했어요. 다시 물어봐 주세요."; break; }
     messages.push({ role: "assistant", content });   // 생각 블록 등은 받은 그대로 되돌려 준다
     const uses = content.filter((b) => b.type === "tool_use");
@@ -217,6 +205,7 @@ export async function voiceAsk(env, question, { via = "app" } = {}) {
     if (said) answer = said;
   }
   answer = cleanSpeech(answer);
+  if (failed) return { answer, actions, error: failed, ms: Date.now() - t0 };   // 못 부른 질문은 대화에 이어 붙이지 않는다
   const turns = [...prev, { q, a: answer }].slice(-4);
   const ms = Date.now() - t0;
   try {
@@ -267,7 +256,7 @@ export async function handleVoiceApp(request, env, url) {
   const cfg = (await fbGet(env, CFG_PATH)) || {};
   if (p === "/api/voice/key/status") {
     return json({ enabled: !!cfg.token, token: cfg.token || null, at: cfg.at || null, lastAt: cfg.lastAt || null, today: cfg.day === kstNow().slice(0, 10) ? Number(cfg.count) || 0 : 0,
-      limit: DAY_LIMIT, ai: !!env.ANTHROPIC_API_KEY, log: asList(await fbGet(env, LOG_PATH)).slice(0, 10) });
+      limit: AI_FEATURES.siri.day, ai: !!env.ANTHROPIC_API_KEY, log: asList(await fbGet(env, LOG_PATH)).slice(0, 10) });
   }
   if (p === "/api/voice/key/issue" && request.method === "POST") {
     const token = randomToken(); await fbPatch(env, CFG_PATH, { token, at: kstNow() }); return json({ ok: true, enabled: true, token });
