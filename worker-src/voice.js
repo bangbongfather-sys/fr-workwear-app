@@ -100,13 +100,13 @@ const SYSTEM = `당신은 방염복 회사 NJ SAFETY 대표의 음성 비서입�
 - 매출은 특별한 말이 없으면 이카운트 판매(_sales, 전표 날짜 기준)로 답하고, "오늘 입력한 매출"을 물으면 _entered 로 답하세요.`;
 
 // get_business_section 중 음성 비서가 불러도 되는 것 — 회사 자료를 읽기만 하고 바깥(웹·AI·이카운트)을 부르지 않는 것.
-// 직원·급여(_hr)와 법인 도장(companySeal)은 뺀다 — 시리 주소는 로그인 없이 통하므로 새면 남이 들을 수 있다.
+// 직원·급여(_hr), 급여 이체가 보일 수 있는 은행 문자(_banksms)·정기 지출(scheduledExpenses), 법인 도장(companySeal)은 뺀다 — 시리 주소는 로그인 없이 통하므로 새면 남이 들을 수 있다.
 const VOICE_READ_PLAIN = new Set(["clients", "suppliers", "clientAR", "ledgers", "monthlySales", "accounts", "products", "materials", "laborItems", "orders", "purchaseOrders", "fabricIntakes",
-  "bids", "investments", "cashFlows", "scheduledExpenses", "todos", "notes", "recurringSchedules", "stock", "payables", "bankDeposits", "taxes", "meetings", "finance", "salesSlips", "slipMatch"]);
+  "bids", "investments", "cashFlows", "todos", "notes", "recurringSchedules", "stock", "payables", "bankDeposits", "taxes", "meetings", "finance", "salesSlips", "slipMatch"]);
 // 막는 것(예): _write: _intake: _todo_add/update/delete: _planner: _deposit_link: _deposit_add: _deposit_bill_link: _finance_set:
 //   _websales:req·cancel·shot _ecount:sync·refresh·probe·status(로봇을 깨울 수 있음) _meeting:selftest _fetch: _web: _research: _prodimg:
-const VOICE_READ_EXACT = new Set(["_version", "_campus", "_todos", "_sales", "_entered", "_stock", "_polist", "_orders", "_banksms", "_deposit_inbox", "_deposit_audit", "_websales", "_ecount:moves", "_cadence", "_prodlist", "_ocr:status"]);
-const VOICE_READ_PREFIX = ["_cal:", "_sales:", "_entered:", "_ledger:", "_deposits:", "_polist:", "_payables:", "_orders:", "_salesum:", "_salesrows:", "_unpaid:", "_banksms:", "_deposit_inbox:", "_cadence:", "_ecount:moves:", "_ledger_history:"];
+const VOICE_READ_EXACT = new Set(["_version", "_campus", "_todos", "_sales", "_entered", "_stock", "_polist", "_orders", "_deposit_inbox", "_deposit_audit", "_websales", "_ecount:moves", "_cadence", "_prodlist", "_ocr:status"]);
+const VOICE_READ_PREFIX = ["_cal:", "_sales:", "_entered:", "_ledger:", "_deposits:", "_polist:", "_payables:", "_orders:", "_salesum:", "_salesrows:", "_unpaid:", "_deposit_inbox:", "_cadence:", "_ecount:moves:", "_ledger_history:"];
 export function voiceReadable(section) {
   const s = String(section || "");
   if (!s) return false;
@@ -127,6 +127,8 @@ async function runTool(env, name, input, actions) {
   } else if (name === "unpaid_summary") {
     return { text: JSON.stringify(await unpaidSummary(env, a.client)) };
   } else if (name === "search_purchases" || name === "get_pricing" || name === "get_planner") {
+    // 「__」로 시작하는 값은 mcp.js 의 숨은 길(백업 읽기 등)로 이어진다 — 비서에서는 막는다(도장이 백업으로 새지 않게)
+    if (Object.values(a).some((v) => /^\s*__/.test(typeof v === "string" ? v : JSON.stringify(v ?? "").replace(/^["[{]+/, "")))) return { text: "비서에서는 볼 수 없는 자료입니다.", err: true };
     r = await callTool({ name, arguments: a }, env);
   } else if (name === "add_todo") {
     const args = { date: a.date, text: a.text, memo: a.memo || "", endDate: a.endDate || "", token: `voice-${crypto.randomUUID()}` };
