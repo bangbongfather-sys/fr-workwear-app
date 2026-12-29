@@ -2,12 +2,15 @@
 //
 // 앱(회의록 화면 「회의 녹음」)이 녹음을 12~30초 조각(16kHz 모노 WAV)으로 잘라 보내면,
 // 서버가 Cloudflare Workers AI 의 위스퍼(whisper-large-v3-turbo)로 글로 바꿔 돌려준다 — 따로 가입한 서비스 없이 회사 서버 안에서.
-// 요약은 Claude 키(ANTHROPIC_API_KEY, Secret)가 있으면 Claude 로, 없으면 Workers AI 의 언어 모델로 한다.
+// 요약: 녹음 중 2분마다 하는 중간 정리는 Workers AI 의 언어 모델, 끝낼 때의 최종 정리만 Claude(키가 있을 때)로 한다.
+// Claude 가 안 되면(한도·크레딧 소진·오류) Workers AI 로 이어서 정리한다 — 키를 넣기 전에 되던 요약이 멈추지 않게.
 //  - 녹음·받아쓰기·요약은 서버에 남기지 않는다(하루 사용 횟수만 센다). 녹음은 글로 바꾸자마자 버린다.
 //
 //   GET  /api/meeting/summarize           → { configured, engine }
 //   POST /api/meeting/summarize {title, transcript, notes, final}  → { ok, summary:{...}, engine }
 //   POST /api/meeting/transcribe  (본문 = audio/wav, 머리글 X-Prompt = 앞 문맥)  → { ok, text, segments:[{start,end,text}] }
+
+import { aiCall, aiText as claudeSaid } from "./aibook.js";
 
 const FB_HOST = "njsafety-2ee24-default-rtdb.asia-southeast1.firebasedatabase.app";
 const CFG_PATH = "/frw_meeting_ai";
@@ -32,16 +35,13 @@ const SYSTEM = `당신은 방염 작업복 제조·유통 회사(나정엔터프
 출력은 아래 모양의 JSON 하나만 씁니다(설명·코드 블록 없이):
 {"title":"회의 제목(20자 안)","summary":"핵심 2~4가지를 ' · ' 로 이은 한 줄씩의 요약","decisions":["결정된 것"],"points":["「주제: 내용」 꼴의 주요 논의 — 주제마다 한 줄, 숫자(단가·수량·규격)는 빠짐없이"],"actions":[{"text":"할 일","owner":"담당(없으면 빈칸)","due":"YYYY-MM-DD 또는 빈칸"}],"open":["아직 안 정해진 것·다음에 볼 것"],"attendees":["말에 나온 참석자 이름"]}`;
 
-async function claude(env, body) {
-  const r = await fetch("https://api.anthropic.com/v1/messages", {
-    method: "POST",
-    headers: { "content-type": "application/json", "x-api-key": env.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01" },
-    body: JSON.stringify(body),
-  });
-  const d = await r.json().catch(() => null);
-  if (!r.ok) throw new Error((d && d.error && d.error.message) || `Claude 응답 ${r.status}`);
-  return d;
-}
+// Claude 최종 정리의 답 모양 — 이 틀대로만 오게 한다
+const MEET_SCHEMA = (() => {
+  const str = { type: "string" }, list = { type: "array", items: str };
+  const props = { title: str, summary: str, decisions: list, points: list, open: list, attendees: list,
+    actions: { type: "array", items: { type: "object", additionalProperties: false, required: ["text", "owner", "due"], properties: { text: str, owner: str, due: str } } } };
+  return { type: "object", additionalProperties: false, required: Object.keys(props), properties: props };
+})();
 
 // 응답 글에서 JSON 한 덩어리를 꺼내 모양을 맞춘다 (모르는 칸은 버리고, 길이는 자른다)
 export function meetingShape(text) {
@@ -118,18 +118,26 @@ ${notes || "(없음)"}
 [받아쓰기]
 ${transcript || "(없음)"}`;
   const t0 = Date.now();
-  if (engine === "claude") {
-    const d = await claude(env, {
-      model: env.MEETING_MODEL || "claude-opus-5-5",
-      max_tokens: 4000,
-      system: SYSTEM,
-      messages: [{ role: "user", content: user }],
-    });
-    const text = (d.content || []).filter((c) => c.type === "text").map((c) => c.text).join("");
-    return { ok: true, summary: meetingShape(text), ms: Date.now() - t0, engine };
+  let why = "";
+  if (env.ANTHROPIC_API_KEY && (b.final || !env.AI)) {
+    try {
+      const d = await aiCall(env, "meeting", {
+        model: env.MEETING_MODEL || "claude-opus-5-5",
+        max_tokens: 16000,   // 생각하는 분량도 여기에 들어간다 — 4000이면 긴 회의의 결과가 중간에 끊긴다
+        fallbacks: "default",
+        output_config: { effort: "medium", format: { type: "json_schema", schema: MEET_SCHEMA } },
+        system: SYSTEM,
+        messages: [{ role: "user", content: user }],
+      }, { beta: "server-side-fallback-2026-07-01", timeoutMs: 100000 });
+      if (d.stop_reason !== "end_turn") throw new Error(d.stop_reason === "max_tokens" ? "결과가 너무 길어 끊겼어요" : "클로드가 정리를 끝내지 못했어요");
+      return { ok: true, summary: meetingShape(claudeSaid(d)), ms: Date.now() - t0, engine: "claude" };
+    } catch (e) {
+      why = clip(e && e.message, 160);
+      if (!env.AI) return { ok: false, code: (e && e.code) || "", error: why };
+    }
   }
   const r = await cfChat(env, SYSTEM, user);
-  return { ok: true, summary: meetingShape(r.text), ms: Date.now() - t0, engine, model: r.model, tried: r.tried };
+  return { ok: true, summary: meetingShape(r.text), ms: Date.now() - t0, engine: "workers-ai", model: r.model, tried: r.tried, ...(why ? { claude: why } : {}) };
 }
 
 // ── 받아쓰기 — 녹음 조각(WAV) → 글 ──
@@ -201,7 +209,7 @@ export async function meetingSelfTest(env) {
   // 3) 요약
   try {
     const r = await meetingSummarize(env, { title: "시험", final: true, transcript: "[0:05] 후드티 원단은 340그램으로 낮추고 단가는 39,000원으로 세팅하기로 했습니다.\n[0:40] 공급처에서 다음 주 월요일까지 60인치 폭 가능 여부를 알려 주기로 했어요.\n[1:10] 버프 원단 색상은 아직 못 정했습니다." });
-    out.요약 = r.ok ? { ok: true, 엔진: r.engine, 모델: r.model || "", 건너뛴모델: r.tried || [], ms: r.ms, 결과: r.summary } : r;
+    out.요약 = r.ok ? { ok: true, 엔진: r.engine, 모델: r.model || "", 건너뛴모델: r.tried || [], ...(r.claude ? { 클로드안된이유: r.claude } : {}), ms: r.ms, 결과: r.summary } : r;
   } catch (e) { out.요약 = { ok: false, 오류: clip(e && e.message, 300) }; }
   return out;
 }

@@ -1,4 +1,5 @@
 import { meetingSelfTest } from "./meeting.js";
+import { aiCall, aiUsage } from "./aibook.js";
 import { newsFeed } from "./news.js";
 import { ecountConfigured, ecountStockItems, ecountProbe, buildStockItems, ecountRows } from "./ecount.js";
 import { salesSummary, salesImport, salesCadence } from "./sales.js";
@@ -629,24 +630,31 @@ async function claudeResearch(raw, env) {
   if (!q) return { error: "조사할 내용이 비었습니다." };
   if (!env.ANTHROPIC_API_KEY) return { error: "Claude API 키(ANTHROPIC_API_KEY)가 아직 등록되지 않았습니다. 대표에게 등록을 요청하세요.", query: q };
   const model = env.RESEARCH_MODEL || "claude-sonnet-5-5";
-  const sys = "당신은 나정엔터프라이즈(NJ SAFETY, 산업용 방염작업복 제조·B2B 판매, 거래처는 안전용품 대리점·전기공사 업체)의 리서치 담당입니다. 웹 검색으로 최신 정보를 확인해 한국어로 보고합니다. 형식: 결론 2~3줄 → 핵심 사실(숫자·날짜 포함, 항목마다 출처 번호) → 우리 회사에 주는 시사점 2~3개. 확인 못 한 건 모른다고 적습니다. 1,200자 안쪽.";
+  const sys = "당신은 산업용 방염작업복을 만들어 안전용품 대리점·전기공사 업체에 파는 한국 중소기업의 리서치 담당입니다. 검색어에는 회사 이름·거래처 이름·내부 숫자를 넣지 않습니다. 웹 검색으로 최신 정보를 확인해 한국어로 보고합니다. 형식: 결론 2~3줄 → 핵심 사실(숫자·날짜 포함, 항목마다 출처 번호) → 우리 회사에 주는 시사점 2~3개. 확인 못 한 건 모른다고 적습니다. 1,200자 안쪽.";
   const user = (ctx ? `배경: ${ctx}\n\n` : "") + `조사 요청: ${q}\n오늘: ${kstToday()}`;
-  const body = { model, max_tokens: 1400, system: sys, messages: [{ role: "user", content: user }], tools: [{ type: "web_search_20250305", name: "web_search", max_uses: 5, user_location: { type: "approximate", country: "KR", timezone: "Asia/Seoul" } }] };
+  const body = { model, max_tokens: 8000, output_config: { effort: "medium" }, system: sys, messages: [{ role: "user", content: user }], tools: [{ type: "web_search_20250305", name: "web_search", max_uses: 5, user_location: { type: "approximate", country: "KR", timezone: "Asia/Seoul" } }] };
   try {
-    const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), 85000);
-    const r = await fetch("https://api.anthropic.com/v1/messages", { method: "POST", signal: ctrl.signal, headers: { "content-type": "application/json", "x-api-key": env.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01" }, body: JSON.stringify(body) });
-    clearTimeout(t);
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok) return { error: `Claude API 응답 ${r.status}: ${(j.error && j.error.message) || ""}`.slice(0, 300), query: q };
+    // 검색이 길어지면 pause_turn 으로 잠깐 멈춰 온다 — 받은 것을 그대로 돌려주고 두 번까지 이어 간다
+    const until = Date.now() + 85000, blocks = []; let j = null, u = { input_tokens: 0, output_tokens: 0, server_tool_use: { web_search_requests: 0 } };
+    for (let turn = 0; turn < 3; turn++) {
+      if (turn && Date.now() > until - 5000) break;
+      j = await aiCall(env, "research", body, { timeoutMs: until - Date.now(), count: turn === 0 });
+      blocks.push(...(j.content || []));
+      const x = j.usage || {}; u.input_tokens += x.input_tokens || 0; u.output_tokens += x.output_tokens || 0; u.server_tool_use.web_search_requests += (x.server_tool_use && x.server_tool_use.web_search_requests) || 0;
+      if (j.stop_reason !== "pause_turn") break;
+      body.messages = [...body.messages, { role: "assistant", content: j.content }];
+    }
+    if (j.stop_reason === "refusal") return { error: "AI가 이 조사를 하지 않았습니다. 질문을 바꿔 주세요.", query: q };
+    const cutOff = j.stop_reason === "max_tokens" || j.stop_reason === "pause_turn";
     const text = [], sources = new Map(); let searches = 0;
-    for (const b of j.content || []) {
+    for (const b of blocks) {
       if (b.type === "text") { text.push(b.text); for (const c of b.citations || []) if (c.url && !sources.has(c.url)) sources.set(c.url, String(c.title || "").slice(0, 100)); }
       else if (b.type === "server_tool_use") searches++;
       else if (b.type === "web_search_tool_result" && Array.isArray(b.content)) for (const x of b.content) if (x.url && !sources.has(x.url)) sources.set(x.url, String(x.title || "").slice(0, 100));
     }
-    const u = j.usage || {};
-    return { query: q, model, text: text.join("\n").slice(0, 6000), sources: [...sources].slice(0, 12).map(([url, title]) => ({ title, url })), searches, usage: { input: u.input_tokens, output: u.output_tokens, web_search_requests: u.server_tool_use && u.server_tool_use.web_search_requests } };
-  } catch (e) { return { error: "리서치 실패: " + (e && e.name === "AbortError" ? "시간 초과(85초)" : e && e.message), query: q }; }
+    if (!text.join("").trim()) return { error: "조사가 끝나기 전에 멈췄습니다. 질문을 좁혀 다시 해 주세요.", query: q };
+    return { query: q, model, ...(cutOff ? { 주의: "답이 중간에 끊겼습니다" } : {}), text: text.join("\n").slice(0, 6000), sources: [...sources].slice(0, 12).map(([url, title]) => ({ title, url })), searches, usage: { input: u.input_tokens, output: u.output_tokens, web_search_requests: u.server_tool_use && u.server_tool_use.web_search_requests } };
+  } catch (e) { return { error: "리서치 실패: " + (e && e.message), query: q }; }
 }
 // 공개 웹 페이지 본문 읽기 — HTML에서 글만 남겨 8,000자까지
 async function webRead(url) {
@@ -855,7 +863,7 @@ async function toolGetSection(args, env) {
   // 배포 확인용 마커 — 어떤 커밋이 라이브인지 원격에서 검증 (Claude가 배포 상태 점검에 사용)
   if (section === "_version") {
     // 배포 확인용 — 앱(index.html)만 바뀐 커밋은 자동 배포가 안 걸리는 경우가 있어, 앱을 고칠 때 이 값을 같이 올려 배포를 확실히 한다
-    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-23-fast2", note: "판매 현황: 전표별 품목 보기 · 품목별 매출 추이 탭 · 로봇이 이카운트에서 품목 줄 읽기" }) }] };
+    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-29-aibook1", note: "AI 가계부(쓴 돈·한도·자동 멈춤) · 비서에서 급여·도장 차단 · 회의는 최종 정리만 클로드" }) }] };
   }
   // 뉴스 탭 진단 — "_news:피드" (캐시 사용) · "_news:피드:fresh" (출처를 새로 시도). 어느 출처로 받았는지·실패 이유·첫 기사 제목 몇 개
   if (section.startsWith("_news:")) {
@@ -910,6 +918,8 @@ async function toolGetSection(args, env) {
     if (!x) return errContent("그 번호의 화면 사진이 없습니다.");
     return { content: [{ type: "text", text: x.name }, { type: "image", data: x.data, mimeType: "image/jpeg" }] };
   }
+  // AI 가계부 — 이번 달·오늘 쓴 돈과 기능별 금액, 마지막 오류
+  if (section === "_ai:usage") { try { return textContent(await aiUsage(env)); } catch (e) { return errContent(`AI 가계부를 읽지 못했습니다: ${e && e.message}`); } }
   if (section === "_ocr:status") return textContent({ 서버키: !!env.ANTHROPIC_API_KEY, 모델: env.OCR_MODEL || "claude-sonnet-5-5" });
   // 이카운트 판매현황(엑셀로 올린 것) — "_sales" (최근 30일) / "_sales:7" / "_sales:2026-10-01~2026-10-31"
   // 판매현황 「최신 내역 반영하기」 — 앱 버튼이 연 Claude 대화가 먼저 읽는 작업 안내 ("_sales:guide" 또는 "_sales:guide:YYYY-MM-DD~YYYY-MM-DD")

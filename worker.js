@@ -30,6 +30,7 @@ import { upcomingPays, payLines } from "./worker-src/hr.js";
 import { handleVoicePublic, handleVoiceApp } from "./worker-src/voice.js";
 import { handleMeetingApi, handleMeetingCards, handleMeetingTranscribe } from "./worker-src/meeting.js";
 import { finRead } from "./worker-src/finance.js";
+import { handleAiApi, aiBudgetLine } from "./worker-src/aibook.js";
 import { salesItemsDay, salesProductsMonthly, prodGroupsSet } from "./worker-src/salesitems.js";
 import { websalesPending, websalesPush, websalesRequest, websalesCancel, websalesBrief, websalesGhAuth, websalesAuthNeed, websalesAuthTake, websalesAuthGive, websalesAuthState } from "./worker-src/websales.js";
 import { handleFxApi } from "./worker-src/fx.js";
@@ -263,6 +264,7 @@ const app = {
     }
     // 명세서 사진 읽기 (매입 현황 「명세서 찍어 입고」) — GET: 서버 키 있는지 / POST {images,supplier,names}: 읽은 품목 (로그인 필요)
     // 재무제표(손익계산서) PDF·사진 → 항목 읽기 (경영 대시보드 「실 순이익·종합소득세 예상」, 로그인 필요). 파일은 보관하지 않는다.
+    if (url.pathname.startsWith("/api/ai/")) return handleAiApi(request, env, url);   // AI 가계부(쓴 돈·한도)와 앱의 캡쳐·세무 메일 읽기 (로그인 필요)
     if (url.pathname === "/api/fin/read" && request.method === "POST") {
       let b = {}; try { b = await request.json(); } catch { return new Response(JSON.stringify({ ok: false, error: "본문을 읽지 못했습니다" }), { status: 400, headers: corsHeaders }); }
       return new Response(JSON.stringify(await finRead(env, b)), { headers: corsHeaders });
@@ -1191,8 +1193,9 @@ async function pushBroadcast(env, title, body, url, badge, tag) {
 
 async function sendPushDailyBriefing(env) {
   const text = await buildKakaoBriefing(env);
-  if (!text) return { skip: "오늘·내일 일정 없음" };
-  const lines = text.split("\n").filter(Boolean);
+  const ai = await aiBudgetLine(env);   // AI 비용이 한도의 75%를 넘었을 때만 한 줄
+  if (!text && !ai) return { skip: "오늘·내일 일정 없음" };
+  const lines = [...(text ? text.split("\n").filter(Boolean) : ["NJ SAFETY 아침 브리핑"]), ...(ai ? [ai] : [])];
   // 홈화면 아이콘 배지도 같이 맞춘다 — 앱을 안 열어도 오늘 남은 건수가 보이게
   const data = (await fbGet(env, "/frw.json")) || {};
   const today = new Date(Date.now() + 9 * 3600000).toISOString().slice(0, 10);

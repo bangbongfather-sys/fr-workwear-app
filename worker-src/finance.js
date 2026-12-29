@@ -4,6 +4,8 @@
 // 저장은 앱이 한다(사용자가 숫자를 확인·수정한 뒤). 서버는 읽기만 하고 파일을 보관하지 않는다.
 // Anthropic API 키(ANTHROPIC_API_KEY)는 Cloudflare Secret 에만 있다.
 
+import { aiCall } from "./aibook.js";
+
 const won = { type: "integer", description: "원 단위 정수. 표가 천원·백만원 단위면 원으로 환산. 없으면 0" };
 
 // 구조화 출력 틀 — 응답이 반드시 이 모양의 JSON 으로 온다
@@ -89,23 +91,12 @@ export async function finRead(env, body) {
   ];
   const model = env.FIN_MODEL || "claude-opus-5-5";
   try {
-    const ctrl = new AbortController(); const tm = setTimeout(() => ctrl.abort(), 110000);
-    const r = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST", signal: ctrl.signal,
-      headers: {
-        "content-type": "application/json", "x-api-key": env.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01",
-        // 안전 검사에 걸려 거절되면 서버가 알아서 다른 모델로 다시 해 준다
-        "anthropic-beta": "server-side-fallback-2026-07-01",
-      },
-      body: JSON.stringify({
-        model, max_tokens: 16000, fallbacks: "default",
-        output_config: { effort: env.FIN_EFFORT || "medium", format: { type: "json_schema", schema: FIN_SCHEMA } },
-        messages: [{ role: "user", content }],
-      }),
-    });
-    clearTimeout(tm);
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok) return { ok: false, error: `Claude API 응답 ${r.status}: ${(j.error && j.error.message) || ""}`.slice(0, 300) };
+    // 안전 검사에 걸려 거절되면 서버가 알아서 다른 모델로 다시 해 준다(fallbacks)
+    const j = await aiCall(env, "finance", {
+      model, max_tokens: 16000, fallbacks: "default",
+      output_config: { effort: env.FIN_EFFORT || "medium", format: { type: "json_schema", schema: FIN_SCHEMA } },
+      messages: [{ role: "user", content }],
+    }, { beta: "server-side-fallback-2026-07-01", timeoutMs: 110000 });
     if (j.stop_reason === "refusal") return { ok: false, error: "AI가 이 문서를 읽지 않았습니다(안전 정책). 숫자를 직접 넣어 주세요." };
     if (j.stop_reason === "max_tokens") return { ok: false, error: "문서가 너무 길어 읽다가 끊겼습니다 — 손익계산서가 있는 쪽만 올려 주세요" };
     const text = (j.content || []).filter((b) => b.type === "text").map((b) => b.text).join("");
@@ -114,6 +105,6 @@ export async function finRead(env, body) {
     if (!out.found || !out.revenue) return { ok: false, error: out.memo || "손익계산서를 찾지 못했습니다", data: out };
     return { ok: true, data: out };
   } catch (e) {
-    return { ok: false, error: e && e.name === "AbortError" ? "시간 초과(110초) — 손익계산서가 있는 쪽만 올려 다시 해 주세요" : `읽기 실패: ${e && e.message}` };
+    return { ok: false, error: e && e.code === "timeout" ? "시간 초과(110초) — 손익계산서가 있는 쪽만 올려 다시 해 주세요" : e && e.code ? e.message : `읽기 실패: ${e && e.message}` };
   }
 }
