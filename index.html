@@ -20674,92 +20674,155 @@ function moveRange(k) {
   }
   return [kst(Date.now() - (Number(k) - 1) * 86400e3), today];
 }
-function StockMovesCard({ stamp = "" }) {
-  const [range, setRange] = useState(() => { try { return localStorage.getItem("frw_moves_range") || "7"; } catch { return "7"; } });
-  const [data, setData] = useState(null);
+// ── 재고 현황 「종합」 (시안 A 한눈 판, 2026-12-30) — 큰 숫자 넷 · 날짜별 출고·입고 · 품목군별 재고 · 마이너스 TOP 10 · 재고 변동 · 안전재고 미달 · 품절 예보 ──
+// 출고·입고는 「새로고침 사이에 줄고 늘어난 수량」(서버 /api/ecount/moves) — 판매 외에 샘플·불량·이카운트 수정도 섞일 수 있다.
+const STOCK_CATS = [["춘추복", /춘추복/], ["추동계", /추동계/], ["솜점퍼·솜바지", /솜/], ["후드·플리스", /후드|플리스/], ["버프·마스크·수건", /버프|마스크|수건/], ["티셔츠", /티셔츠/], ["하계 상·하의", /하계/]];
+const stockCatOf = (name) => (STOCK_CATS.find(([, re]) => re.test(name || "")) || ["그 밖"])[0];
+const stockIsGoods = (it) => !/제작건|공임|택배|운임/.test(it.name || "");   // 물건이 아닌 줄(제작건·공임)은 수량 합계·마이너스에서 뺀다
+const stockShort = (name) => stockBaseName(name).replace(/^방염\s+/, "");
+const stockSizeOf = (it) => ((String(it.name || "").match(/\[([^\]]+)\]\s*$/) || [])[1] || (/\//.test(it.code || "") ? String(it.code).split("/").pop() : "") || (it.spec && it.spec !== it.name ? it.spec : "")).replace(/^0(?=\d)/, "");
+function StockSummary({ stock, items, lowSafe, effSafe, deltaCount, onQuick, onList, onShare, onDraftPO }) {
+  const stamp = stock?.updatedAt || "";
+  const [range, setRange] = useState(() => { try { const v = localStorage.getItem("frw_stock_range"); return MOVE_RANGES.some(r => r.k === v) ? v : "30"; } catch { return "30"; } });
+  const [mv, setMv] = useState(null);        // 출고·입고 기록
   const [err, setErr] = useState("");
-  const [all, setAll] = useState(false);
+  const [all, setAll] = useState(false);     // 재고 변동 — 나머지 품목까지
+  const [open, setOpen] = useState("");      // 사이즈를 펼친 품목
+  const [fc, setFc] = useState(null);        // 품절 예보 결과 (아래 카드가 계산해서 올려 준다)
+  const fcRef = useRef(null);
   useEffect(() => {
     let dead = false;
     const [from, to] = moveRange(range);
-    setErr("");
-    fetch(`/api/ecount/moves?from=${from}&to=${to}`, { cache: "no-store" })
-      .then(r => r.json()).then(j => { if (dead) return; if (j.error) { setErr(j.error); setData(null); } else setData(j); })
-      .catch(() => { if (!dead) setErr("불러오지 못했습니다"); });
+    setErr(""); setMv(null); setAll(false); setOpen("");
+    fetch(`/api/ecount/moves?from=${from}&to=${to}`, { cache: "no-store" }).then(r => r.json())
+      .then(j => { if (dead) return; if (!j || j.error) setErr((j && j.error) || "불러오지 못했습니다"); else setMv(j); })
+      .catch(() => { if (!dead) setErr("출고·입고 기록을 불러오지 못했어요"); });
     return () => { dead = true; };
   }, [range, stamp]);
-  const pick = (k) => { setRange(k); setAll(false); try { localStorage.setItem("frw_moves_range", k); } catch {} };
-  const fmt = (n) => Number(n || 0).toLocaleString();
-  const shortAt = (s) => String(s || "").slice(5, 16).replace("-", "/");
-  const rows = data ? (data.products || []).filter(p => p.out > 0) : [];
-  const inOnly = data ? (data.products || []).filter(p => p.out === 0 && p.in > 0) : [];
-  const maxOut = rows.reduce((m, p) => Math.max(m, p.out), 0) || 1;
-  const shown = all ? rows : rows.slice(0, 10);
-  return (
-    <div className="card no-print">
-      <div className="section-header" style={{ flexWrap: "wrap", gap: 8 }}>
-        <span className="section-header-title"><Icon name="truck" size={15} style={{ marginRight: 6, verticalAlign: "-2px" }}/>출고 추정 <span style={{ fontSize: 12, fontWeight: 500, color: "var(--text3)", marginLeft: 4 }}>판매량 짐작용</span></span>
-        <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-          {MOVE_RANGES.map(r => (
-            <button key={r.k} type="button" onClick={() => pick(r.k)}
-              style={{ height: 28, padding: "0 10px", borderRadius: 8, border: "1px solid " + (range === r.k ? "var(--text1)" : "var(--border)"), background: range === r.k ? "var(--text1)" : "transparent", color: range === r.k ? "var(--surface)" : "var(--text2)", fontSize: 12, fontWeight: 600, cursor: "pointer", fontFamily: "inherit" }}>{r.label}</button>
-          ))}
-        </div>
+  const pick = (k) => { setRange(k); try { localStorage.setItem("frw_stock_range", k); } catch {} };
+  const n = (v) => Math.round(Number(v) || 0).toLocaleString("ko-KR");
+  const minusN = (v) => (v < 0 ? "−" : "") + n(Math.abs(v));
+  const goods = items.filter(stockIsGoods);
+  const units = Array.from(new Set(goods.map(x => (x.unit || "").trim().toLowerCase()).filter(Boolean)));
+  const total = goods.reduce((a, x) => a + (Number(x.qty) || 0), 0);
+  const minus = goods.filter(x => x.qty < 0).sort((a, b) => a.qty - b.qty), top = minus.slice(0, 10);
+  const minusEx = items.filter(x => x.qty < 0).length - minus.length;   // 목록에는 보이는데 여기서 뺀 줄
+  const exTxt = minusEx > 0 ? ` · 제작건·공임 ${minusEx}건 제외` : "";
+  const maxMinus = top.length ? -top[0].qty : 1;
+  const catMap = {}; for (const x of goods) { const k = stockCatOf(x.name); catMap[k] = (catMap[k] || 0) + (units.length > 1 ? 1 : Math.max(0, Number(x.qty) || 0)); }
+  const cats = Object.entries(catMap).filter(x => x[1] > 0).sort((a, b) => (a[0] === "그 밖") - (b[0] === "그 밖") || b[1] - a[1]);
+  const maxCat = Math.max(1, ...cats.map(x => x[1]));
+  const label = (MOVE_RANGES.find(r => r.k === range) || {}).label || "";
+  const days = mv && Array.isArray(mv.days) ? mv.days : [];
+  const maxDay = Math.max(1, ...days.map(d => Math.max(d.out, d.in)));
+  const dense = days.length > 7, step = Math.ceil(days.length / 6);
+  const prods = mv ? (mv.products || []).filter(p => p.out > 0 || p.in > 0) : [];
+  const shown = all ? prods : prods.slice(0, 10);
+  const mxO = Math.max(1, ...prods.map(p => p.out)), mxI = Math.max(1, ...prods.map(p => p.in));
+  // 출고·입고 칸 너비를 가장 큰 값의 비율로 나눠, 양쪽 막대가 같은 눈금이 되게 한다. 한쪽이 너무 좁아지면 그만큼 눈금을 넉넉히 잡는다
+  const full = Math.max(mxO, mxI), scO = Math.max(mxO, full * 0.25), scI = Math.max(mxI, full * 0.25);
+  const cols = `minmax(92px, ${Math.round((scO + scI) * 0.32)}fr) 46px minmax(0, ${scO}fr) minmax(0, ${scI}fr) 50px`;
+  const lead = fc ? fc.lead : 21, leadTxt = lead % 7 === 0 ? `${lead / 7}주` : `${lead}일`;
+  const soon = fc && fc.hasData ? fc.rows.filter(r => r.qty > 0 && r.daysLeft <= lead) : [];
+  const md = (d) => `${Number(d.slice(5, 7))}/${Number(d.slice(8, 10))}`;
+  const legend = <span className="ss-leg"><i className="o"/>출고<i className="i"/>입고</span>;
+  const none = err ? err : !mv ? "불러오는 중…" : mv.syncs === 0 ? "이 기간에는 새로고침한 기록이 없어요. 기간을 넓히거나 위에서 새로고침해 주세요." : "";
+  return (<>
+    <div className="ss-kpis">
+      <button type="button" className="card ss-kpi" onClick={() => onList("all")} title="전체 재고 목록 보기">
+        <span className="l">전체 재고</span>
+        <span className="v">{units.length > 1 ? n(goods.length) : n(total)}<small>{units.length > 1 ? "품목" : "개"}</small></span>
+        <span className="s">{units.length > 1 ? "단위가 섞여 있어 품목 수로 보여요" : `${n(goods.length)}품목 합계`}{goods.length < items.length ? " · 제작건·공임 제외" : ""}</span>
+      </button>
+      <button type="button" className="card ss-kpi" onClick={() => onList("minus")} title="마이너스 품목만 목록에서 보기">
+        <span className="l">마이너스 재고</span>
+        <span className={"v" + (minus.length ? " bad" : "")}>{n(minus.length)}<small>품목</small></span>
+        <span className="s">{minus.length ? `합계 ${minusN(minus.reduce((a, x) => a + x.qty, 0))}개${exTxt}` : "모두 0 이상이에요" + exTxt}</span>
+      </button>
+      <button type="button" className="card ss-kpi" onClick={() => { try { fcRef.current.scrollIntoView({ behavior: "smooth", block: "start" }); } catch {} }} title="아래 품절 예보로 가기">
+        <span className="l">{leadTxt} 안에 떨어질 사이즈</span>
+        <span className={"v" + (soon.length ? " bad" : "")}>{!fc || fc.loading ? "…" : fc.hasData ? n(soon.length) : "—"}<small>{fc && fc.hasData && !fc.loading ? "개" : ""}</small></span>
+        <span className="s">{!fc || fc.loading ? "계산하는 중" : !fc.hasData ? "판매 자료가 더 쌓이면 나와요" : soon.length ? soon.slice(0, 2).map(r => `${stockShort(r.name)} ${stockSizeOf(r.it)}`.trim()).join(" · ") + (soon.length > 2 ? ` 외 ${soon.length - 2}개` : "") : "지금 속도로는 없어요"}</span>
+      </button>
+      <div className="card ss-kpi">
+        <span className="l">{label} 출고</span>
+        <span className="v">{mv ? n(mv.totalOut) : err ? "—" : "…"}<small>{mv ? "개" : ""}</small></span>
+        <span className="s">{mv ? `입고 ${n(mv.totalIn)}개` : err || "불러오는 중"}</span>
       </div>
-      {err ? <div style={{ fontSize: 12, color: "var(--negative-text)" }}>{err}</div>
-        : !data ? <div style={{ fontSize: 12, color: "var(--text3)" }}>불러오는 중…</div>
-        : data.syncs === 0 ? (
-          <div style={{ fontSize: 13, color: "var(--text2)", lineHeight: 1.7 }}>
-            이 기간에는 기록이 없어요. 이카운트 <b>↻ 새로고침</b>을 할 때마다 직전 새로고침 이후 <b>줄어든 수량(출고)</b>과 <b>늘어난 수량(입고)</b>이 쌓여요.
-          </div>
-        ) : (
-          <>
-            <div style={{ display: "flex", gap: 18, flexWrap: "wrap", alignItems: "baseline", marginBottom: 12 }}>
-              <span style={{ fontSize: 13, color: "var(--text2)" }}>출고 <b style={{ fontSize: 22, color: "var(--text1)", fontVariantNumeric: "tabular-nums" }}>{fmt(data.totalOut)}</b>개</span>
-              <span style={{ fontSize: 13, color: "var(--text2)" }}>입고 <b style={{ fontSize: 16, color: "var(--positive-text)", fontVariantNumeric: "tabular-nums" }}>{fmt(data.totalIn)}</b>개</span>
-              <span style={{ fontSize: 12, color: "var(--text3)" }}>{data.span ? `${shortAt(data.span.from)} → ${shortAt(data.span.to)}` : ""} · 새로고침 {data.syncs}회</span>
-            </div>
-            {rows.length === 0 ? <div style={{ fontSize: 13, color: "var(--text3)" }}>줄어든 품목이 없어요.</div> : (
-              <div style={{ display: "flex", flexDirection: "column" }}>
-                {shown.map(p => (
-                  <div key={p.name} style={{ padding: "9px 0", borderTop: "1px solid var(--border)" }}>
-                    <div style={{ display: "flex", alignItems: "baseline", gap: 10 }}>
-                      <span style={{ flex: 1, minWidth: 0, fontSize: 13, fontWeight: 600, color: "var(--text1)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={p.name}>{p.name}</span>
-                      {p.in > 0 && <span style={{ fontSize: 12, color: "var(--positive-text)", fontWeight: 600, whiteSpace: "nowrap" }}>+{fmt(p.in)} 입고</span>}
-                      <span style={{ fontSize: 14, fontWeight: 700, color: "var(--text1)", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>{fmt(p.out)}<span style={{ fontSize: 11, fontWeight: 500, color: "var(--text3)", marginLeft: 2 }}>개</span></span>
-                    </div>
-                    <div style={{ height: 4, borderRadius: 2, background: "var(--surface2)", margin: "5px 0 6px" }}>
-                      <div style={{ width: `${Math.max(3, (p.out / maxOut) * 100)}%`, height: "100%", borderRadius: 2, background: "var(--accent)" }}/>
-                    </div>
-                    <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-                      {p.sizes.filter(z => z.out > 0).map(z => (
-                        <span key={z.code} title={`${z.code} · 출고 ${fmt(z.out)}${z.in ? ` · 입고 ${fmt(z.in)}` : ""}${z.qty != null ? ` · 지금 재고 ${fmt(z.qty)}` : ""}`}
-                          style={{ fontSize: 11, padding: "2px 7px", borderRadius: 6, background: "var(--surface2)", color: "var(--text2)", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>
-                          {z.size || z.code} <b style={{ color: "var(--text1)" }}>{fmt(z.out)}</b>
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                ))}
-                {rows.length > 10 && (
-                  <button type="button" onClick={() => setAll(v => !v)} style={{ marginTop: 6, padding: "8px 0", border: "none", background: "transparent", color: "var(--text2)", fontSize: 13, fontWeight: 600, cursor: "pointer", fontFamily: "inherit" }}>
-                    {all ? "접기" : `나머지 ${rows.length - 10}개 품목 더 보기`}
-                  </button>
-                )}
-              </div>
-            )}
-            {inOnly.length > 0 && (
-              <div style={{ marginTop: 8, fontSize: 12, color: "var(--text3)", lineHeight: 1.6 }}>
-                입고만 있는 품목: {inOnly.slice(0, 6).map(p => `${p.name} +${fmt(p.in)}`).join(" · ")}{inOnly.length > 6 ? ` 외 ${inOnly.length - 6}개` : ""}
-              </div>
-            )}
-            <div style={{ marginTop: 10, fontSize: 12, color: "var(--text3)", lineHeight: 1.6 }}>
-              새로고침 사이에 줄어든 수량이라 판매 외에 샘플·불량·이카운트 수정도 섞일 수 있어요. 날짜는 새로고침한 날 기준이에요.
-            </div>
-          </>
-        )}
     </div>
-  );
+    <div className="ss-range no-print" role="group" aria-label="출고·입고 기간">
+      <span>출고·입고 기간</span>
+      {MOVE_RANGES.map(r => <button key={r.k} type="button" className={"st-chip" + (range === r.k ? " on" : "")} aria-pressed={range === r.k} onClick={() => pick(r.k)}>{r.label}</button>)}
+    </div>
+    <div className="ss-grid">
+      <section className="card ss-c">
+        <div className="ss-h"><h3>날짜별 출고·입고</h3>{legend}</div>
+        {none ? <p className="ss-none">{none}</p> : (<>
+          <div className={"ss-days" + (dense ? " dense" : "")}>
+            {days.map((d, k) => (
+              <div key={d.date} className="ss-day" title={`${md(d.date)} · 출고 ${n(d.out)}개 · 입고 ${n(d.in)}개`}>
+                <div className="ss-bars">
+                  {[["o", d.out], ["i", d.in]].map(([c, v]) => <div key={c}>{!dense && v > 0 && <b>{n(v)}</b>}<i className={c} style={{ height: v > 0 ? Math.max(2, Math.round(v / maxDay * 146)) : 0 }}/></div>)}
+                </div>
+                <span>{!dense || k % step === 0 ? md(d.date) : " "}</span>
+              </div>
+            ))}
+          </div>
+          <p className="ss-note">새로고침한 날 기준, 직전 새로고침 뒤 달라진 수량이에요. 샘플·불량·이카운트 수정도 섞일 수 있어요.</p>
+        </>)}
+      </section>
+      <section className="card ss-c">
+        <div className="ss-h"><h3>품목군별 재고</h3><span className="ss-sub">{units.length > 1 ? "품목 수" : "단위 개 · 마이너스는 0으로"}</span></div>
+        <div className="ss-cats">
+          {cats.map(([k, v]) => <div key={k} title={`${k} ${n(v)}${units.length > 1 ? "품목" : "개"}`}><span>{k}</span><div><i className="i" style={{ width: `calc((100% - 60px) * ${(v / maxCat).toFixed(4)})` }}/><b>{n(v)}</b></div></div>)}
+        </div>
+      </section>
+      <section className="card ss-c">
+        <div className="ss-h"><h3>마이너스 재고 TOP 10</h3><span className="ss-sub">전체 {n(minus.length)}품목</span>
+          {minus.length > 0 && <button type="button" className="st-pill no-print" onClick={onShare} title="카톡·문자 등으로 공유"><Icon name="share" size={13}/>공유</button>}</div>
+        {!top.length ? <p className="ss-none">마이너스 재고가 없어요.</p> : (
+          <div className="ss-minus">
+            {top.map(it => (
+              <button key={it.id} type="button" onClick={() => onQuick(it.id)} title={`${it.name} ${it.code || ""} 빠른 보기`}>
+                <span className="nm">{stockShort(it.name)}{it.code ? <small>{it.code}</small> : null}</span><span className="sz">{stockSizeOf(it) || "—"}</span>
+                <span className="br"><i style={{ width: `calc((100% - 46px) * ${(-it.qty / maxMinus).toFixed(4)})` }}/><b>{minusN(it.qty)}</b></span>
+              </button>
+            ))}
+          </div>
+        )}
+      </section>
+      <section className="card ss-c">
+        <div className="ss-h"><h3>재고 변동</h3><span className="ss-sub">{label}</span>{legend}</div>
+        {none ? <p className="ss-none">{none}</p> : !prods.length ? <p className="ss-none">이 기간에 달라진 품목이 없어요.</p> : (
+          <div className="ss-moves">
+            {shown.map(p => {
+              const on = open === p.name, po = (p.out / scO * 100).toFixed(1), pi = (p.in / scI * 100).toFixed(1);
+              return (<React.Fragment key={p.name}>
+                <button type="button" aria-expanded={on} onClick={() => setOpen(on ? "" : p.name)} style={{ gridTemplateColumns: cols }} title={`${p.name} · 출고 ${n(p.out)}개 · 입고 ${n(p.in)}개 — 누르면 사이즈별로 펼쳐요`}>
+                  <span className="nm">{stockShort(p.name)}</span><span/>
+                  <span className="o">{p.out > 0 && <><i className="o" style={{ width: `${po}%` }}/><b style={{ right: `calc(${po}% + 6px)` }}>−{n(p.out)}</b></>}</span>
+                  <span className="n">{p.in > 0 && <><i className="i" style={{ width: `${pi}%` }}/><b style={{ left: `calc(${pi}% + 6px)` }}>+{n(p.in)}</b></>}</span><span/>
+                </button>
+                {on && <div className="ss-sizes">{(p.sizes || []).filter(z => z.out > 0 || z.in > 0).map(z => (
+                  <span key={z.code} title={z.code}>{String(z.size || z.code).replace(/^0(?=\d)/, "")}{z.out > 0 && <b className="o">−{n(z.out)}</b>}{z.in > 0 && <b className="i">+{n(z.in)}</b>}{z.qty != null && <em>지금 {minusN(z.qty)}</em>}</span>
+                ))}</div>}
+              </React.Fragment>);
+            })}
+            {prods.length > 10 && <button type="button" className="ss-more no-print" onClick={() => setAll(v => !v)}>{all ? "접기" : `나머지 ${prods.length - 10}개 품목 더 보기`}</button>}
+          </div>
+        )}
+        {deltaCount && <p className="ss-note">지난 반영({deltaCount.at}) 뒤로 줄어든 품목 {n(deltaCount.down)}개 · 늘어난 품목 {n(deltaCount.up)}개{deltaCount.fresh ? ` · 새 품목 ${n(deltaCount.fresh)}개` : ""} <button type="button" className="ss-link no-print" onClick={() => onList("down")}>줄어든 품목 보기</button></p>}
+      </section>
+    </div>
+    {lowSafe.length > 0 && (
+      <section className="card ss-c">
+        <div className="ss-h"><h3>안전재고 미달</h3><span className="ss-sub">발주 검토 {n(lowSafe.length)}건</span>
+          <button type="button" className="st-pill no-print" onClick={() => onList("low")}>목록에서 보기</button></div>
+        <div className="ss-sizes" style={{ padding: 0 }}>{lowSafe.slice(0, 12).map(it => <span key={it.id}>{stockShort(it.name)} {stockSizeOf(it)}<b className="o">{n(it.qty)}</b><em>안전 {n(effSafe(it))}</em></span>)}</div>
+      </section>
+    )}
+    <div ref={fcRef} style={{ scrollMarginTop: 90 }}><StockoutForecastCard items={items} stamp={stamp} effSafe={effSafe} onDraftPO={onDraftPO} onResult={setFc}/></div>
+  </>);
 }
 
 // ── 품절 예보 — 사이즈별 「지금 속도면 언제 떨어지나」 + 발주서 초안 ──
@@ -20821,7 +20884,7 @@ const FC_LEVEL = {
   lead:  { label: "입고 전 품절",    color: "#F59E0B", bg: "rgba(254,152,0,0.12)" },
   watch: { label: "곧 바닥",         color: "#F59E0B", bg: "rgba(201,162,39,0.12)" },
 };
-function StockoutForecastCard({ items, stamp = "", effSafe, onDraftPO }) {
+function StockoutForecastCard({ items, stamp = "", effSafe, onDraftPO, onResult }) {
   const [cfg, setCfg] = useState(() => { try { return { ...FC_DEFAULT, ...(JSON.parse(localStorage.getItem(FC_CFG_KEY) || "{}")) }; } catch { return FC_DEFAULT; } });
   const [src, setSrc] = useState({ sales: null, moves: null, loading: true, err: "" });
   const [pick, setPick] = useState(null);        // null = 기본(빨강·주황 자동 선택), 아니면 Set(코드)
@@ -20840,6 +20903,7 @@ function StockoutForecastCard({ items, stamp = "", effSafe, onDraftPO }) {
     return () => { dead = true; };
   }, [cfg.win, stamp, today]);
   const fc = React.useMemo(() => stockoutForecast(items, src.sales, src.moves, cfg, today, effSafe), [items, src, cfg, today]);
+  useEffect(() => { onResult && onResult({ rows: fc.rows, hasData: fc.hasData, loading: src.loading, lead: cfg.lead }); }, [fc, src.loading, cfg.lead]);   // 「종합」 위쪽 숫자가 같은 계산을 쓴다
   const keyOf = (r) => r.code || r.name;
   const picked = pick || new Set(fc.rows.filter(r => r.level === "out" || r.level === "soon" || r.level === "lead").map(keyOf));
   const togglePick = (r) => { const n = new Set(picked); const k = keyOf(r); n.has(k) ? n.delete(k) : n.add(k); setPick(n); };
@@ -24468,6 +24532,61 @@ function SalesTab({ pendingFile = null, clearPending, darkMode = false, clientsD
 
 // ── 재고 현황 화면 모양 (테마 D) — 요약 카드 두 장 · 필터 칩 줄 · 빠른 보기. 이름은 모두 st- ──
 const STOCK_CSS = `
+:root { --ss-o: #D9622B; --ss-i: #2F6FB5; }
+body.dark, body.glass { --ss-o: #E07A45; --ss-i: #6FAAF0; }
+.ss-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); gap: 12px; }
+.ss-kpi { display: flex; flex-direction: column; align-items: flex-start; justify-content: flex-start; gap: 4px; min-width: 0; text-align: left; font-family: inherit; color: var(--text1); word-break: keep-all; }
+button.ss-kpi { cursor: pointer; }
+.ss-kpi .l { font-size: 13px; font-weight: 600; color: var(--text2); }
+.ss-kpi .v { font-size: clamp(25px, 2.6vw, 32px); font-weight: 700; line-height: 1.2; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+.ss-kpi .v small { margin-left: 3px; font-size: 14px; font-weight: 600; letter-spacing: 0; }
+.ss-kpi .v.bad { color: var(--negative-text); }
+.ss-kpi .s { font-size: 12px; line-height: 1.5; color: var(--text3); font-variant-numeric: tabular-nums; }
+.ss-range { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.ss-range > span { margin-right: 4px; font-size: 13px; font-weight: 600; color: var(--text2); }
+.ss-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(400px, 100%), 1fr)); gap: 16px; }
+.ss-c { display: flex; flex-direction: column; gap: 14px; min-width: 0; margin: 0; }
+.ss-h { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-height: 32px; }
+.ss-h h3 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -0.01em; color: var(--text1); }
+.ss-h > :last-child:not(h3) { margin-left: auto; }
+.ss-sub { font-size: 13px; color: var(--text3); }
+.ss-leg { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text2); }
+.ss-leg i { width: 10px; height: 10px; border-radius: 3px; } .ss-leg i.i { margin-left: 8px; }
+.ss-c i.o { background: var(--ss-o); } .ss-c i.i { background: var(--ss-i); }
+.ss-none { margin: 0; padding: 14px 0; font-size: 13px; line-height: 1.7; color: var(--text3); }
+.ss-note { margin: auto 0 0; font-size: 12px; line-height: 1.6; color: var(--text3); }
+.ss-link { padding: 0; border: 0; background: none; font: inherit; font-weight: 600; color: var(--accent-strong); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.ss-days { display: flex; gap: clamp(3px, 1.4vw, 22px); }
+.ss-days.dense { gap: clamp(1px, 0.3vw, 5px); } .ss-days.dense .ss-bars { gap: 1px; } .ss-days.dense .ss-day > span { overflow: visible; width: 0; align-self: center; display: flex; justify-content: center; }
+.ss-day { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 7px; }
+.ss-day > span { text-align: center; font-size: 12px; color: var(--text2); white-space: nowrap; }
+.ss-bars { display: flex; justify-content: center; gap: 2px; height: 170px; border-bottom: 1px solid var(--border); }
+.ss-bars > div { flex: 1; max-width: 34px; min-width: 0; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; gap: 4px; }
+.ss-bars b { font-size: clamp(10px, 2.9vw, 12px); font-weight: 600; color: var(--text2); font-variant-numeric: tabular-nums; }
+.ss-bars i { width: 100%; border-radius: 4px 4px 0 0; }
+.ss-cats { display: flex; flex-direction: column; gap: 11px; }
+.ss-cats > div { display: grid; grid-template-columns: 118px minmax(0, 1fr); gap: 10px; align-items: center; font-size: 14px; color: var(--text1); }
+.ss-cats > div > div { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.ss-cats i { flex-shrink: 0; min-width: 2px; height: 16px; border-radius: 0 4px 4px 0; }
+.ss-cats b { font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.ss-minus { display: flex; flex-direction: column; }
+.ss-minus > button { display: grid; grid-template-columns: minmax(0, 5fr) minmax(36px, 1.2fr) minmax(0, 4fr); gap: 8px; align-items: center; min-height: 40px; padding: 5px 0; border: 0; border-top: 1px solid var(--divider); background: none; font-family: inherit; font-size: 14px; color: var(--text1); text-align: left; cursor: pointer; }
+.ss-minus .nm { min-width: 0; font-weight: 500; line-height: 1.3; word-break: keep-all; } .ss-minus .nm small { margin-left: 6px; font-size: 11px; font-weight: 400; color: var(--text3); white-space: nowrap; }
+.ss-minus .sz { color: var(--text2); font-variant-numeric: tabular-nums; }
+.ss-minus .br { display: flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; }
+.ss-minus .br i { flex-shrink: 0; min-width: 3px; height: 10px; border-radius: 3px; background: var(--negative); }
+.ss-minus .br b { min-width: 38px; text-align: right; font-weight: 700; color: var(--negative-text); font-variant-numeric: tabular-nums; }
+.ss-moves { display: flex; flex-direction: column; }
+.ss-moves > button:not(.ss-more) { display: grid; align-items: center; min-height: 36px; padding: 0; border: 0; border-radius: 8px; background: none; font-family: inherit; font-size: 14px; color: var(--text1); text-align: left; cursor: pointer; }
+.ss-moves > button:hover, .ss-minus > button:hover { background: var(--surface2); }
+.ss-moves .nm { font-weight: 500; line-height: 1.25; word-break: keep-all; overflow-wrap: anywhere; }
+.ss-moves span.o, .ss-moves span.n { position: relative; display: block; height: 36px; } .ss-moves span.n { box-shadow: inset 1px 0 0 var(--border); }
+.ss-moves > button span > i { position: absolute; top: 10px; height: 16px; min-width: 2px; } .ss-moves i.o { right: 0; border-radius: 4px 0 0 4px; } .ss-moves i.i { left: 0; border-radius: 0 4px 4px 0; }
+.ss-moves > button span > b { position: absolute; top: 9px; font-size: 13px; line-height: 18px; font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.ss-sizes { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 0 10px; }
+.ss-sizes > span { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 8px; background: var(--surface2); font-size: 12px; color: var(--text2); font-variant-numeric: tabular-nums; }
+.ss-sizes b { font-weight: 700; color: var(--text1); } .ss-sizes em { font-style: normal; color: var(--text3); }
+.ss-more { padding: 10px 0; border: 0; background: none; font-family: inherit; font-size: 13px; font-weight: 600; color: var(--text2); cursor: pointer; }
 .st-sum { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: 12px; }
 .st-sum-c { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .st-lab { font-size: 13px; font-weight: 500; color: var(--text2); }
@@ -24533,9 +24652,15 @@ function StockTab({ stock, setStock, materials = [], darkMode, focusSearch = nul
   const items = stock?.items || [];
   const [search, setSearch] = useViewState("stock.search", "");
   const listRef = useRef(null); // 전체 재고 카드 — 통합검색 진입 시 스크롤 목적지
+  const upRef = useRef(null);   // 엑셀 업로드 카드 — 파일을 놓으면 미리보기가 여기 뜬다
+  const subKey = pane === "side" ? "frw_stock_subtab_side" : "frw_stock_subtab";   // 서브창은 따로 기억
+  const [sub, setSub] = useState(() => { try { return localStorage.getItem(subKey) === "list" ? "list" : "summary"; } catch { return "summary"; } });   // 종합 | 전체 재고
+  const pickSub = (id) => { setSub(id); try { localStorage.setItem(subKey, id); } catch {} };
+  useSbSub("stock", sub, pickSub); // 사이드바 하위 탭과 연결
   // 통합 검색에서 재고 결과 클릭 → 검색어 미리 채우고 목록으로 스크롤
   useEffect(() => {
     if (focusSearch == null) return;
+    setSub("list"); setStFilter("all");
     setSearch(focusSearch);
     if (clearFocusSearch) clearFocusSearch();
     setTimeout(() => { try { listRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }); } catch {} }, 150);
@@ -24571,7 +24696,7 @@ function StockTab({ stock, setStock, materials = [], darkMode, focusSearch = nul
 
   // ── 집계 ──
   const minus = items.filter(it => it.qty < 0).sort((a, b) => a.qty - b.qty);
-  const minusTop = minus.slice(0, 10);
+  const minusGoods = minus.filter(stockIsGoods), minusTop = minusGoods.slice(0, 10);   // 공유 이미지·종합 화면 — 제작건·공임은 뺀다
   const lowSafe = items.filter(it => { const s = effSafe(it); return it.qty >= 0 && s > 0 && it.qty < s; })
     .sort((a, b) => (a.qty / effSafe(a)) - (b.qty / effSafe(b)));
   const totalValue = items.reduce((s, it) => s + (it.qty > 0 ? it.qty * priceOf(it) : 0), 0);
@@ -24625,6 +24750,7 @@ function StockTab({ stock, setStock, materials = [], darkMode, focusSearch = nul
   const toggleCat = (c) => setCollapsedCats(prev => { const n = new Set(prev); n.has(c) ? n.delete(c) : n.add(c); return n; });
 
   // ── 엑셀 업로드 ──
+  const showUpload = () => { setSub("list"); setTimeout(() => { try { upRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }); } catch {} }, 120); };
   const handleFile = async (file) => {
     if (!file) return;
     setParseErr("");
@@ -24641,9 +24767,11 @@ function StockTab({ stock, setStock, materials = [], darkMode, focusSearch = nul
       const parsed = stockParseWorkbook(ab);
       if (parsed.length === 0) throw new Error("데이터 행이 없습니다");
       setPreview({ items: parsed, fileName: file.name });
+      showUpload();
     } catch (e) {
       setParseErr(e.message || String(e));
       setPreview(null);
+      showUpload();
     } finally {
       if (fileRef.current) fileRef.current.value = "";
     }
@@ -24663,7 +24791,7 @@ function StockTab({ stock, setStock, materials = [], darkMode, focusSearch = nul
       const files = Array.from(e.dataTransfer.files || []);
       const f = files.find(x => /\.(xlsx|xls|csv)$/i.test(x.name || ""));
       if (f) handleFileRef.current?.(f);
-      else if (files.length) setParseErr("엑셀 파일(.xlsx/.xls/.csv)만 업로드할 수 있습니다: " + (files[0].name || ""));
+      else if (files.length) { setParseErr("엑셀 파일(.xlsx/.xls/.csv)만 업로드할 수 있습니다: " + (files[0].name || "")); showUpload(); }
     };
     if (pane !== "side") {   // 서브창은 창 전체 끌어 놓기를 안 받는다
       window.addEventListener("dragover", onDragOver);
@@ -24804,13 +24932,13 @@ function StockTab({ stock, setStock, materials = [], darkMode, focusSearch = nul
   // ── 마이너스 TOP 10 공유 — 표를 이미지(PNG)로 렌더해 카톡/문자 공유 시트로 전송.
   // 텍스트 표는 카톡·문자에서 정렬이 깨지므로, 흰 배경 표 이미지를 만들어 파일 공유한다.
   const shareMinus = async () => {
-    if (minus.length === 0) return;
+    if (minusTop.length === 0) return;
     const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
     const node = document.createElement("div");
     node.style.cssText = "position:fixed;left:-10000px;top:0;width:560px;background:#ffffff;color:#191F28;font-family:'Pretendard Variable',Pretendard,-apple-system,sans-serif;padding:26px;";
     node.innerHTML =
       `<div style="font-size:19px;font-weight:800;margin-bottom:3px;color:#191F28;">📦 마이너스 재고 TOP ${minusTop.length}</div>` +
-      `<div style="font-size:12px;color:#8B95A1;margin-bottom:14px;">NJ SAFETY · 기준 ${esc(stock.updatedAt || "-")}${minus.length > 10 ? ` · 전체 ${minus.length}건 중 상위 10` : ""}</div>` +
+      `<div style="font-size:12px;color:#8B95A1;margin-bottom:14px;">NJ SAFETY · 기준 ${esc(stock.updatedAt || "-")}${minusGoods.length > 10 ? ` · 전체 ${minusGoods.length}건 중 상위 10` : ""}</div>` +
       `<table style="width:100%;border-collapse:collapse;font-size:13px;">` +
       `<thead><tr style="background:#F2F4F6;">` +
       `<th style="padding:9px 8px;border:1px solid #E5E8EB;text-align:center;width:34px;color:#4E5968;">#</th>` +
@@ -24857,9 +24985,9 @@ function StockTab({ stock, setStock, materials = [], darkMode, focusSearch = nul
 
   const fmtQty = (it) => `${it.qty.toLocaleString()}${it.unit ? " " + it.unit : ""}`;
 
-  // 엑셀 업로드 카드 — 재고가 비었으면 위, 있으면 맨 아래에 둔다(자주 보는 표를 위로)
+  // 엑셀 업로드 카드 — 「전체 재고」 목록 아래에 둔다(자주 보는 표를 위로)
   const uploadCard = (
-      <div className="card">
+      <div className="card" ref={upRef}>
         <div className="section-header">
           <span className="section-header-title"><Icon name="inbox" size={15} style={{ marginRight: 6, verticalAlign: "-2px" }}/>이카운트 재고 엑셀 업로드</span>
           <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
@@ -24928,8 +25056,23 @@ function StockTab({ stock, setStock, materials = [], darkMode, focusSearch = nul
           </div>
         </div>
       )}
+      <div className="no-print subtab-strip" style={{ display: "flex", gap: 4, padding: 4, background: "var(--surface2)", borderRadius: 12, width: "fit-content" }}>
+        {[["summary", "종합", "dashboard"], ["list", "전체 재고", "layers"]].map(([id, label, ic]) => (
+          <button key={id} type="button" aria-pressed={sub === id} onClick={() => pickSub(id)}
+            style={{ padding: "10px 18px", border: "none", borderRadius: 8, cursor: "pointer", fontWeight: 600, fontSize: 13, fontFamily: "inherit", display: "inline-flex", alignItems: "center", gap: 8,
+              background: sub === id ? "var(--surface)" : "transparent", color: sub === id ? "var(--accent-strong)" : "var(--text2)", boxShadow: sub === id ? "0 1px 3px rgba(0,0,0,0.08)" : "none", transition: "all 0.18s" }}>
+            <Icon name={ic} size={15}/>{label}
+          </button>
+        ))}
+      </div>
       <EcountSyncBar stamp={stock?.updatedAt || ""}/>
       <style>{STOCK_CSS}</style>
+      {sub === "summary" && (items.length > 0
+        ? <StockSummary stock={stock} items={items} lowSafe={lowSafe} effSafe={effSafe} onQuick={setQuick} onShare={shareMinus} onDraftPO={onDraftPO}
+            deltaCount={prevSnap ? { at: (prevSnap.updatedAt || "이전").slice(5, 16).replace("-", "/"), down: consumed.length, up: restocked.length, fresh: newCount } : null}
+            onList={(f) => { setSearch(""); setStFilter(f); pickSub("list"); setTimeout(() => { try { listRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }); } catch {} }, 120); }}/>
+        : <div className="card" style={{ textAlign: "center", padding: "40px 24px", color: "var(--text3)", fontSize: 14, lineHeight: 1.8 }}>아직 재고 자료가 없어요. 위에서 새로고침하거나 <button type="button" className="ss-link" onClick={showUpload}>엑셀을 올려 주세요</button></div>)}
+      {sub === "list" && (<>
       {/* 요약 카드 두 장 — 왼쪽 전체 품목 수, 오른쪽 재고 상태별 색 막대 (참고: Deel 자산 화면) */}
       <div className="st-sum">
         <div className="card st-sum-c">
@@ -25016,7 +25159,7 @@ function StockTab({ stock, setStock, materials = [], darkMode, focusSearch = nul
         )}
         {items.length === 0 ? (
           <div style={{ textAlign: "center", padding: "40px 24px", color: "var(--text3)", fontSize: 14, lineHeight: 1.8 }}>
-            재고 데이터가 없습니다.<br/>위에서 이카운트 재고 엑셀을 업로드하세요.
+            재고 데이터가 없습니다.<br/>아래에서 이카운트 재고 엑셀을 올려 주세요.
           </div>
         ) : (
           <div style={{ overflowX: "auto" }}>
@@ -25034,7 +25177,7 @@ function StockTab({ stock, setStock, materials = [], darkMode, focusSearch = nul
                 <th style={{ textAlign: "right", padding: "7px 8px" }} title="지난 엑셀 업로드 대비 수량 변화 (▼감소=소진, ▲증가=입고)">증감</th>
                 <th style={{ textAlign: "right", padding: "7px 8px" }} title="단가표에 같은 이름이 있으면 수량×단가로 추정">평가액</th>
                 <th style={{ textAlign: "right", padding: "7px 8px", width: 90 }} title="이 수량 아래로 내려가면 '안전재고 미달' 경보">안전재고</th>
-                <th style={{ width: 1, padding: "7px 8px" }}><span style={{ position: "absolute", width: 1, height: 1, overflow: "hidden", clip: "rect(0 0 0 0)" }}>빠른 보기</span></th>
+                <th style={{ width: 1, padding: "7px 8px", position: "relative" }}><span style={{ position: "absolute", width: 1, height: 1, overflow: "hidden", clip: "rect(0 0 0 0)" }}>빠른 보기</span></th>
               </tr></thead>
               {(() => {
                 const itemRow = (it, thickTop) => {
@@ -25118,93 +25261,8 @@ function StockTab({ stock, setStock, materials = [], darkMode, focusSearch = nul
           </div>
         )}
       </div>
-      <StockMovesCard stamp={stock?.updatedAt || ""}/>
-      {items.length > 0 && <StockoutForecastCard items={items} stamp={stock?.updatedAt || ""} effSafe={effSafe} onDraftPO={onDraftPO}/>}
-
-      {/* 엑셀 업로드 — 재고가 비었을 때는 여기(위), 있으면 맨 아래 */}
-      {items.length === 0 && uploadCard}
-      {/* 마이너스 재고 TOP 10 */}
-      {minus.length > 0 && (
-        <div className="card">
-          <div className="section-header">
-            <span className="section-header-title" style={{ color: "var(--negative-text)" }}>마이너스 재고 TOP 10 <span className="section-sub">— 전체 {minus.length}건</span></span>
-            <button onClick={shareMinus} title="카톡·문자 등으로 공유"
-              style={{ padding: "7px 14px", fontSize: 12, fontWeight: 600, borderRadius: 8, border: "1.5px solid rgba(240,68,82,0.4)", background: "transparent", color: "var(--negative-text)", cursor: "pointer", fontFamily: "inherit", display: "inline-flex", alignItems: "center", gap: 5 }}>
-              <Icon name="share" size={13}/>공유
-            </button>
-          </div>
-          <div style={{ overflowX: "auto" }}>
-            <table style={{ width: "100%", fontSize: 13, fontVariantNumeric: "tabular-nums" }}>
-              <thead><tr style={{ color: "var(--text3)", fontSize: 11 }}>
-                <th style={{ textAlign: "left", padding: "6px 8px", width: 30 }}>#</th>
-                <th style={{ textAlign: "left", padding: "6px 8px" }}>품목명</th>
-                <th style={{ textAlign: "left", padding: "6px 8px" }}>규격</th>
-                <th style={{ textAlign: "right", padding: "6px 8px" }}>재고수량</th>
-              </tr></thead>
-              <tbody>
-                {minusTop.map((it, i) => (
-                  <tr key={it.id} style={{ borderTop: "1px solid var(--divider)" }}>
-                    <td style={{ padding: "8px", color: "var(--text3)", fontWeight: 600 }}>{i + 1}</td>
-                    <td style={{ padding: "8px", fontWeight: 600, color: "var(--text1)" }}>{it.name}</td>
-                    <td style={{ padding: "8px", color: "var(--text2)", fontSize: 12 }}>{it.spec || "—"}</td>
-                    <td style={{ padding: "8px", textAlign: "right", fontWeight: 700, color: "var(--negative-text)" }}>{fmtQty(it)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-
-      {/* 안전재고 미달 */}
-      {lowSafe.length > 0 && (
-        <div className="card">
-          <div className="section-header">
-            <span className="section-header-title" style={{ color: "var(--warning-text)" }}>안전재고 미달 <span className="section-sub">— 발주 검토 {lowSafe.length}건</span></span>
-          </div>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-            {lowSafe.slice(0, 12).map(it => (
-              <div key={it.id} style={{ padding: "7px 12px", borderRadius: 12, border: "1px solid rgba(255,149,0,0.3)", background: "rgba(255,149,0,0.06)", fontSize: 12, display: "flex", alignItems: "center", gap: 8 }}>
-                <span style={{ fontWeight: 600, color: "var(--text1)" }}>{it.name}</span>
-                <span style={{ fontVariantNumeric: "tabular-nums", fontWeight: 700, color: "var(--warning-text)" }}>{fmtQty(it)}</span>
-                <span style={{ fontSize: 11, color: "var(--text3)" }}>/ 안전 {effSafe(it).toLocaleString()}{(parseFloat(it.safeQty) > 0 ? "" : " (단가표)")}</span>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* 지난 업로드 대비 변동 — 소진 속도 파악 */}
-      {prevSnap && items.length > 0 && (
-        <div className="card">
-          <div className="section-header">
-            <span className="section-header-title">재고 변동 <span className="section-sub">— 지난 업로드({(prevSnap.updatedAt || "이전").slice(0, 16)}) 대비</span></span>
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              <span className="info-pill">감소 {consumed.length}개</span>
-              <span className="info-pill">증가 {restocked.length}개</span>
-              {newCount > 0 && <span className="info-pill">신규 {newCount}개</span>}
-            </div>
-          </div>
-          {consumed.length === 0 ? (
-            <div style={{ fontSize: 13, color: "var(--text3)", padding: "6px 0" }}>지난 업로드 이후 감소한 품목이 없습니다.</div>
-          ) : (
-            <>
-              <div style={{ fontSize: 11, fontWeight: 600, color: "var(--text3)", textTransform: "uppercase", letterSpacing: 0.4, marginBottom: 8 }}>소진 TOP {Math.min(consumed.length, 8)} — 빠르게 빠지는 품목</div>
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-                {consumed.slice(0, 8).map(({ it, d }) => (
-                  <div key={it.id} style={{ display: "flex", alignItems: "center", gap: 8, padding: "7px 12px", borderRadius: 12, border: "1px solid rgba(255,149,0,0.3)", background: "rgba(255,149,0,0.06)", fontSize: 12 }}>
-                    <span style={{ fontWeight: 600, color: "var(--text1)", maxWidth: 220, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{it.name}{it.spec && it.spec !== it.name ? ` (${it.spec})` : ""}</span>
-                    <span style={{ fontVariantNumeric: "tabular-nums", fontWeight: 700, color: "var(--warning-text)" }}>▼{Math.abs(d).toLocaleString()}{it.unit || ""}</span>
-                    <span style={{ fontSize: 11, color: "var(--text3)", fontVariantNumeric: "tabular-nums" }}>→ 현재 {it.qty.toLocaleString()}</span>
-                  </div>
-                ))}
-              </div>
-            </>
-          )}
-        </div>
-      )}
-
-      {items.length > 0 && uploadCard}
+      {uploadCard}
+      </>)}
       {/* 빠른 보기 — 표 오른쪽 단추로 연다. 보기만 하고, 고르기는 같은 togglePick */}
       {quick && (() => {
         const it = items.find(x => x.id === quick);
@@ -25239,7 +25297,7 @@ function StockTab({ stock, setStock, materials = [], darkMode, focusSearch = nul
             </div>
             <div className="st-pf">
               <button className="st-pill" onClick={() => setQuick(null)}>닫기</button>
-              <button className={"st-pill" + (picked.has(it.id) ? "" : " fill")} onClick={() => togglePick(it.id)}>{picked.has(it.id) ? "공유 선택에서 빼기" : "공유할 품목으로 선택"}</button>
+              <button className={"st-pill" + (picked.has(it.id) ? "" : " fill")} onClick={() => { togglePick(it.id); if (sub === "summary" && !picked.has(it.id)) { setQuick(null); setSearch(""); setStFilter("all"); pickSub("list"); setTimeout(() => { try { listRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }); } catch {} }, 120); } }}>{picked.has(it.id) ? "공유 선택에서 빼기" : "공유할 품목으로 선택"}</button>
             </div>
           </aside>
         </>);
@@ -29014,6 +29072,8 @@ const SB_SUBS = {
               items: [["builder", "제품 선택 & 생성"], ["current", "견적서 작성"], ["history", "견적 이력"]] },
   purchase: { order: "frw_po_subtab_order", read: () => { try { const v = sessionStorage.getItem("frw_view:po.sub"); return v ? JSON.parse(v) : "history"; } catch { return "history"; } },
               items: [["current", "발주서 작성"], ["history", "발주 이력"]] },
+  stock:    { read: () => { try { return localStorage.getItem("frw_stock_subtab") || "summary"; } catch { return "summary"; } },
+              items: [["summary", "종합"], ["list", "전체 재고"]] },
   sales:    { order: "frw_sales_subtab_order", read: () => { try { return localStorage.getItem("frw_sales_subtab") || "summary"; } catch { return "summary"; } },
               items: [["summary", "요약"], ["calendar", "달력"], ["clients", "거래처"], ["slips", "전표"], ["products", "품목"], ["radar", "재주문"]] },
   ledger:   { order: "frw_ledger_subtab_order", read: () => load("frw_ledger_subtab", "monthly"),
