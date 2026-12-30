@@ -22393,15 +22393,25 @@ function VoiceAssistant() {
   const [hands, setHands] = useState(() => { try { return localStorage.getItem(VX_HANDS_KEY) === "1"; } catch { return false; } });
   const [setup, setSetup] = useState(false);
   const [book, setBook] = useState(false);   // AI 가계부 펼침
+  const [speaking, setSpeaking] = useState(false);   // 지금 답을 소리로 읽는 중
+  const spkRef = useRef(0);   // 읽기 번호 — 멈춘 뒤에 옛 읽기의 「끝남」 신호가 와도 무시한다
+  const hush = () => { spkRef.current++; setSpeaking(false); try { window.speechSynthesis && window.speechSynthesis.cancel(); } catch {} };
+  const again = () => { if (openRef.current && handsRef.current) setTimeout(() => openRef.current && !busyRef.current && listen(), 350); };   // 「이어서 듣기」가 켜져 있으면 다시 듣는다
+  const stopSay = () => { const was = speaking; hush(); if (was) again(); };   // 읽기만 멈춘 것 — 이어서 듣기는 그대로
+  const say = (text, after) => { const id = ++spkRef.current; setSpeaking(true); vxSpeak(text, () => { if (id !== spkRef.current) return; setSpeaking(false); after && after(); }); };
   const [cfg, setCfg] = useState(null);
   const recRef = useRef(null), logRef = useRef(null), openRef = useRef(false), handsRef = useRef(hands), ttsRef = useRef(tts), busyRef = useRef(false);
   useEffect(() => { openRef.current = open; }, [open]);
   useEffect(() => { handsRef.current = hands; try { localStorage.setItem(VX_HANDS_KEY, hands ? "1" : "0"); } catch {} }, [hands]);
-  useEffect(() => { ttsRef.current = tts; try { localStorage.setItem(VX_TTS_KEY, tts ? "1" : "0"); } catch {} if (!tts) try { window.speechSynthesis && window.speechSynthesis.cancel(); } catch {} }, [tts]);
+  useEffect(() => { ttsRef.current = tts; try { localStorage.setItem(VX_TTS_KEY, tts ? "1" : "0"); } catch {} if (!tts) stopSay(); }, [tts]);
   useEffect(() => { if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight; }, [turns, busy, interim]);
   const stopListen = () => { try { recRef.current && recRef.current.abort(); } catch {} recRef.current = null; setListening(false); setInterim(""); };
   const ask = async (text) => {
     const q = String(text || "").trim(); if (!q || busyRef.current) return;
+    hush();
+    // 「소리 꺼 줘」「읽어 주지 마」「음성 켜 줘」 — 서버에 묻지 않고 이 기기에서 바로
+    const snd = q.length <= 20 && /^(소리|음성|목소리|읽어\s*주)/.test(q) ? (/(꺼|끄|하지\s*마|주지\s*마|그만)/.test(q) ? "off" : /(켜|키)/.test(q) ? "on" : "") : "";
+    if (snd) { setDraft(""); setInterim(""); setTts(snd === "on"); setTurns(t => [...t, { q, a: snd === "on" ? "이제 답을 소리로도 읽어 드릴게요." : "소리를 껐어요. 이제 글로만 답할게요.", actions: [] }]); if (snd === "on") say("이제 답을 소리로도 읽어 드릴게요.", again); else again(); return; }
     busyRef.current = true; setBusy(true); setDraft(""); setInterim("");
     setTurns(t => [...t, { q, a: null }]);
     let r;
@@ -22412,14 +22422,16 @@ function VoiceAssistant() {
     setTurns(t => t.map((x, i) => (i === t.length - 1 ? { ...x, a, actions: (r && r.actions) || [], err: !!(r && (r.error || r.err)) } : x)));
     busyRef.current = false; setBusy(false);
     if (r && Array.isArray(r.actions) && r.actions.some(x => x.kind === "todo")) { try { window.dispatchEvent(new CustomEvent("frw-sync-now")); } catch {} }
-    const again = () => { if (openRef.current && handsRef.current) setTimeout(() => openRef.current && listen(), 350); };
-    if (ttsRef.current) vxSpeak(a, again); else again();
+    // 판매 현황·재고 최신화를 맡겼으면 — 이 기기가 지켜보다가 인증번호 창과 끝남 알림을 띄운다
+    const rb = r && Array.isArray(r.actions) && r.actions.find(x => x.kind === "robot" && x.atMs);
+    if (rb) { try { localStorage.setItem(SALES_ROBOT_WAIT, String(rb.atMs)); } catch {} try { window.dispatchEvent(new CustomEvent("frw-sales-robot")); } catch {} }
+    if (ttsRef.current && openRef.current) say(a, again); else again();
   };
   const listen = () => {
     const SR = vxSR();
     if (!SR) { showToast("이 브라우저는 말로 받아쓰기를 지원하지 않아요 — 글로 써 주세요 (아이폰은 Safari, PC는 크롬)"); return; }
     if (recRef.current) { stopListen(); return; }
-    try { window.speechSynthesis && window.speechSynthesis.cancel(); } catch {}
+    hush();
     const rec = new SR(); rec.lang = "ko-KR"; rec.interimResults = true; rec.continuous = false; rec.maxAlternatives = 1;
     let final = "";
     rec.onresult = (e) => {
@@ -22442,9 +22454,9 @@ function VoiceAssistant() {
     window.addEventListener("frw-voice", on);
     return () => window.removeEventListener("frw-voice", on);
   }, []);
-  const close = () => { stopListen(); try { window.speechSynthesis && window.speechSynthesis.cancel(); } catch {} setOpen(false); };
+  const close = () => { stopListen(); hush(); setOpen(false); };
   useEffect(() => { if (!open) return; const k = (e) => { if (e.key === "Escape") close(); }; window.addEventListener("keydown", k); return () => window.removeEventListener("keydown", k); }, [open]);
-  const reset = () => { stopListen(); try { window.speechSynthesis && window.speechSynthesis.cancel(); } catch {} setTurns([]); fetch("/api/voice/reset", { method: "POST" }).catch(() => {}); };
+  const reset = () => { stopListen(); hush(); setTurns([]); fetch("/api/voice/reset", { method: "POST" }).catch(() => {}); };
   const loadCfg = () => fetch("/api/voice/key/status", { cache: "no-store" }).then(r => r.ok ? r.json() : null).then(j => setCfg(j || { enabled: false })).catch(() => setCfg({ enabled: false }));
   useEffect(() => { if (setup && !cfg) loadCfg(); }, [setup]);
   const hookUrl = cfg && cfg.token ? `${location.origin}/api/voice/ask/${cfg.token}` : "";
@@ -22462,7 +22474,7 @@ function VoiceAssistant() {
       <span style={{ fontSize: 13, color: "var(--text2)", lineHeight: 1.6 }}>{body}</span>
     </li>
   );
-  const EX = ["이번 달 매출 얼마야?", "오늘 일정 알려 줘", "미수금 제일 많은 곳은?", "내일 오후 3시 거래처 미팅 일정 추가해 줘"];
+  const EX = ["이번 달 매출 얼마야?", "오늘 일정 알려 줘", "미수금 제일 많은 곳은?", "판매현황 최신화해", "내일 오후 3시 거래처 미팅 일정 추가해 줘"];
   return ReactDOM.createPortal(
     <div className="vx-float" role="dialog" aria-label="말로 묻는 회사 비서">
       <button type="button" className="vx-x" onClick={close} aria-label="닫기">✕</button>
@@ -22471,7 +22483,7 @@ function VoiceAssistant() {
         <span style={{ fontSize: 12, color: "var(--text3)" }}>말로 묻고 답 듣기</span>
       </div>
       <div style={{ display: "flex", gap: 6, marginTop: 8, flexWrap: "wrap" }}>
-        <button type="button" className={`vx-btn${tts ? " on" : ""}`} onClick={() => setTts(v => !v)} aria-pressed={tts} title="답을 소리로 읽어 주기">소리로 읽기 {tts ? "켬" : "끔"}</button>
+        <button type="button" className={`vx-btn${tts ? " on" : ""}`} onClick={() => setTts(v => !v)} aria-pressed={tts} title={tts ? "누르면 소리를 끄고 글로만 답해요" : "누르면 답을 소리로 읽어 줘요"}>{tts ? "소리 켜짐 · 누르면 끔" : "소리 꺼짐 · 누르면 켬"}</button>
         <button type="button" className={`vx-btn${hands ? " on" : ""}`} onClick={() => setHands(v => !v)} aria-pressed={hands} title="답을 읽은 뒤 다시 듣기 — 손 안 대고 계속 묻기">이어서 듣기 {hands ? "켬" : "끔"}</button>
         {turns.length > 0 && <button type="button" className="vx-btn" onClick={reset}>새 대화</button>}
         <button type="button" className={`vx-btn${setup ? " on" : ""}`} onClick={() => { setSetup(v => !v); setBook(false); }} aria-expanded={setup}>운전 중(Siri)</button>
@@ -22517,13 +22529,17 @@ function VoiceAssistant() {
                 {(t.actions || []).filter(x => x.kind === "todo").map((x, k) => (
                   <div key={k} style={{ marginTop: 6, fontSize: 12, fontWeight: 600, color: "var(--positive-text)" }}>✓ 일정에 넣음 · {x.date} {x.text}</div>
                 ))}
-                {tts && i === turns.length - 1 && <button type="button" className="vx-btn" onClick={() => vxSpeak(t.a)} style={{ height: 26, marginTop: 6, display: "block", fontSize: 12 }}>다시 듣기</button>}
+                {(t.actions || []).filter(x => x.kind === "robot").map((x, k) => (
+                  <div key={k} style={{ marginTop: 6, fontSize: 12, fontWeight: 600, color: "var(--positive-text)" }}>✓ 이카운트 로봇에게 맡김{x.from ? ` · ${robotMd(x.from)}~${robotMd(x.to)}` : ""}</div>
+                ))}
+                {tts && !speaking && i === turns.length - 1 && <button type="button" className="vx-btn" onClick={() => say(t.a)} style={{ height: 26, marginTop: 6, display: "block", fontSize: 12 }}>다시 듣기</button>}
               </div>
             )}
           </React.Fragment>
         ))}
         {listening && <div className="vx-q" style={{ opacity: 0.75 }}>{interim || "듣고 있어요…"}</div>}
       </div>
+      {speaking && <button type="button" className="vx-btn on" onClick={stopSay} style={{ alignSelf: "center", height: 38, padding: "0 18px", marginBottom: 8, flexShrink: 0 }}>읽기 멈추기</button>}
       <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
         <form onSubmit={e => { e.preventDefault(); ask(draft); }} style={{ flex: 1, minWidth: 0, display: "flex" }}>
           <input className="vx-in" value={draft} onChange={e => setDraft(e.target.value)} placeholder={busy ? "답을 찾는 중…" : "글로 묻기 — Enter"} aria-label="글로 묻기" disabled={busy} enterKeyHint="send"/>
