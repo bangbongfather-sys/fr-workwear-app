@@ -2,7 +2,7 @@
 // 이카운트 OpenAPI 에 판매 「조회」가 없어서, 앱 재고 탭에 판매현황 엑셀을 끌어다 놓으면 앱이 읽어 여기로 보낸다.
 //   /frw_sales/<YYYY-MM-DD> = [ { d, c(거래처), code, name, spec, qty, price, supply(공급가), vat, total(합계), wh(창고), slip?, no? } ]
 //   두 가지 엑셀을 받는다: 품목 줄(수량 있음) / 「판매조회」 전표 목록(slip:true — 전표당 금액합계만, 품목별 수량 없음)
-//   /frw_sales_meta        = { imports: [ { at, fileName, from, to, count, qty, total } ] }  (최근 30회)
+//   /frw_sales_meta        = { imports: [ { at, fileName, from, to, count, qty, total } ](최근 30회), ranges: [ { from, to } ](들어온 기간 전부 — 30회가 지나도 남는다) }
 // 같은 기간을 다시 올리면 그 기간의 날짜들을 통째로 바꾼다 → 중복 없이 몇 번이고 다시 올려도 된다.
 
 const FB_HOST = "njsafety-2ee24-default-rtdb.asia-southeast1.firebasedatabase.app";   // mcp.js·worker.js 와 같게
@@ -14,6 +14,32 @@ const str = (v, max = 80) => String(v ?? "").trim().slice(0, max);
 const url = (path, S, q = "") => `https://${FB_HOST}${path}.json?${q ? q + "&" : ""}auth=${encodeURIComponent(S)}`;
 const addDay = (d, k) => { const t = new Date(d + "T00:00:00Z"); t.setUTCDate(t.getUTCDate() + k); return t.toISOString().slice(0, 10); };
 const kstNow = () => new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 16).replace("T", " ");
+
+// 겹치거나 맞닿은 기간을 하나로 잇는다
+function mergeRanges(list) {
+  const out = [];
+  for (const x of (list || []).filter((i) => i && DAY.test(i.from || "") && DAY.test(i.to || "") && i.from <= i.to).sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0))) {
+    const l = out[out.length - 1];
+    if (l && x.from <= addDay(l.to, 1)) { if (x.to > l.to) l.to = x.to; } else out.push({ from: x.from, to: x.to });
+  }
+  return out;
+}
+const arr = (v) => (Array.isArray(v) ? v : v && typeof v === "object" ? Object.values(v) : []);
+const metaRanges = (meta) => [...arr(meta && meta.ranges), ...arr(meta && meta.imports)];
+// from~to 가운데 자료가 들어온 기간. 예전에는 최근 30회 기록만 남겨서, 그보다 앞서 올린 달은 매출이 있는데도 「엑셀 없음」으로 보였다(2026-12-30).
+// 이미 밀려난 기록은 되살릴 수 없어서, 한 달 넘게 지난 날은 판매가 있는 날들로 미루어 잇는다(빈 날이 10일 넘게 이어지면 잇지 않는다).
+export function coveredSpans(meta, from, to, saleDays, today = kstNow().slice(0, 10)) {
+  const old = addDay(today, -31), GAP = 10, guess = [];
+  const days = (saleDays || []).filter((d) => DAY.test(d) && d <= old).sort();
+  for (const d of days) { const l = guess[guess.length - 1]; if (l && d <= addDay(l.to, GAP)) l.to = d; else guess.push({ from: d, to: d }); }
+  if (guess.length) {
+    const a = guess[0], z = guess[guess.length - 1];
+    if (a.from <= addDay(from, 5)) a.from = from;                       // 1월 1일처럼 달 첫머리가 쉬는 날인 때
+    if (to <= old && z.to >= addDay(to, -5)) z.to = to;
+  }
+  return mergeRanges([...metaRanges(meta), ...guess]).filter((i) => i.to >= from && i.from <= to)
+    .map((i) => ({ from: i.from < from ? from : i.from, to: i.to > to ? to : i.to }));
+}
 
 export async function salesImport(env, body) {
   const S = env.FIREBASE_DB_SECRET;
@@ -45,7 +71,8 @@ export async function salesImport(env, body) {
   try {
     const m = await (await fetch(url(META_PATH, S))).json();
     const imports = (m && Array.isArray(m.imports) ? m.imports : []).concat(entry).slice(-30);
-    await fetch(url(META_PATH, S), { method: "PUT", body: JSON.stringify({ imports }) });
+    const ranges = mergeRanges([...metaRanges(m), entry]);
+    await fetch(url(META_PATH, S), { method: "PUT", body: JSON.stringify({ imports, ranges }) });
   } catch {}
   return { ok: true, ...entry };
 }
@@ -110,9 +137,7 @@ export async function salesSummary(env, from, to, { top = 80 } = {}) {
     .sort((a, b) => b.qty - a.qty || b.total - a.total);
   const clientList = [...clients.values()].sort((a, b) => b.total - a.total || b.qty - a.qty);
   // 이 기간 중 엑셀로 들어온 범위 (빈 날이 「판매 없음」인지 「아직 안 올림」인지 구분용)
-  const covered = (meta && Array.isArray(meta.imports) ? meta.imports : [])
-    .filter((i) => i && i.to >= from && i.from <= to)
-    .map((i) => ({ from: i.from < from ? from : i.from, to: i.to > to ? to : i.to, at: i.at, fileName: i.fileName }));
+  const covered = coveredSpans(meta, from, to, Object.keys(byDay));
   const imports = meta && Array.isArray(meta.imports) ? meta.imports : [];
   const lastImport = imports.length ? imports[imports.length - 1] : null;
   return { from, to, totals: tot, products: products.slice(0, top), productCount: products.length, clients: clientList.slice(0, 200), clientCount: clientList.length, days, slips, slipsTruncated: tot.count > SLIP_CAP, covered, lastImport, imports: imports.slice(-10).reverse() };
@@ -139,7 +164,7 @@ export async function salesCadence(env, from, to) {
   }
   const imports = meta && Array.isArray(meta.imports) ? meta.imports : [];
   const coveredTo = imports.reduce((a, i) => (i && i.to > a ? i.to : a), "");
-  const coveredFrom = imports.reduce((a, i) => (i && i.from && (!a || i.from < a) ? i.from : a), "");
+  const coveredFrom = metaRanges(meta).reduce((a, i) => (i && i.from && (!a || i.from < a) ? i.from : a), "");
   const clients = [...cl.entries()].map(([name, m]) => ({ name, d: [...m.entries()].map(([d, t]) => [d, Math.round(t)]) }));
   return { from, to, coveredFrom, coveredTo, clients };
 }
@@ -169,8 +194,7 @@ export async function salesMonthly(env, from, to) {
     }
   }
   for (const c of Object.keys(cl)) for (const ym of Object.keys(cl[c])) cl[c][ym][0] = Math.round(cl[c][ym][0]);
-  const covered = (meta && Array.isArray(meta.imports) ? meta.imports : []).filter((i) => i && i.from && i.to && i.to >= from && i.from <= to)
-    .map((i) => ({ from: i.from < from ? from : i.from, to: i.to > to ? to : i.to }));
+  const covered = coveredSpans(meta, from, to, Object.keys(byDay));
   return { from, to, covered, clients: cl };
 }
 
