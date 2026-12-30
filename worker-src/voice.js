@@ -7,7 +7,8 @@
 //  - 관리(로그인): /api/voice/key/status · issue · disable
 // 할 수 있는 일은 「읽기」와 「일정 추가」뿐 — 지우기·고치기 도구는 아예 주지 않는다.
 // Anthropic API 키(ANTHROPIC_API_KEY)는 Cloudflare Secret 에만 있다.
-import { callTool } from "./mcp.js";
+import { callTool, ecountRequest, ecountStatus } from "./mcp.js";
+import { websalesRequest, websalesBrief } from "./websales.js";
 import { aiCall, AI_FEATURES } from "./aibook.js";
 
 const FB_HOST = "njsafety-2ee24-default-rtdb.asia-southeast1.firebasedatabase.app";
@@ -85,6 +86,16 @@ const VOICE_TOOLS = [
       required: ["date", "text"],
     },
   },
+  {
+    name: "refresh_data",
+    description: "이카운트에서 새 자료를 가져오라고 로봇에게 맡깁니다(이카운트는 읽기만 함). what: sales = 판매 현황(지난달 1일~다음 달 말일), stock = 재고, both = 둘 다. 「판매현황 최신화해」「판매 내역 새로 가져와」「재고 새로고침」처럼 시킬 때만 부르세요. 맡기기만 하고 바로 돌아오며, 실제 반영은 몇 분 뒤입니다.",
+    input_schema: { type: "object", properties: { what: { type: "string", enum: ["sales", "stock", "both"] } }, required: ["what"] },
+  },
+  {
+    name: "refresh_status",
+    description: "이카운트 로봇이 지금 무엇을 하는지, 마지막으로 언제 가져왔고 잘 됐는지. 「다 됐어?」「언제 최신화했어?」에 씁니다.",
+    input_schema: { type: "object", properties: {} },
+  },
 ];
 
 const SYSTEM = `당신은 방염복 회사 NJ SAFETY 대표의 음성 비서입니다. 대표는 운전 중이거나 손을 쓸 수 없는 상황에서 말로 묻습니다.
@@ -95,6 +106,7 @@ const SYSTEM = `당신은 방염복 회사 NJ SAFETY 대표의 음성 비서입�
 - 자료가 필요하면 도구로 찾아본 뒤 답하세요. 짐작으로 숫자를 지어내지 마세요. 찾을 수 없으면 솔직히 "앱에 자료가 없어요"라고 하세요.
 - 도구는 꼭 필요한 만큼만(보통 1~2번) 쓰세요. 서로 상관없는 조회는 한 번에 같이 부르세요.
 - 「일정 추가해 줘」「~ 잡아 줘」「~ 기억해 둬(날짜 있음)」면 add_todo 로 넣고, 넣은 날짜·시각·내용을 짧게 되읽어 주세요. 날짜를 안 말했으면 오늘로 넣고 그렇게 말해 주세요. "내일·모레·다음 주 화요일"은 아래 오늘 날짜로 계산하세요.
+- 「판매현황 최신화해」「재고 새로고침」이면 되묻지 말고 refresh_data 를 부르고, 결과에 적힌 대로 짧게 알려 주세요. 맡긴 것이지 끝난 것이 아니니 "최신화했어요"라고 하지 마세요. 앞에서 이미 부탁했더라도 다시 시키면 다시 부르세요.
 - 일정을 지우거나 고치는 일, 돈을 보내거나 장부를 바꾸는 일은 할 수 없습니다. 부탁받으면 "그건 앱에서 직접 해 주세요"라고 하세요.
 - 직원 급여·인사 자료와 법인 도장은 비서에서 볼 수 없습니다. 물으면 "그건 앱의 해당 화면에서 직접 봐 주세요"라고 하세요.
 - 매출은 특별한 말이 없으면 이카운트 판매(_sales, 전표 날짜 기준)로 답하고, "오늘 입력한 매출"을 물으면 _entered 로 답하세요.`;
@@ -105,7 +117,7 @@ const VOICE_READ_PLAIN = new Set(["clients", "suppliers", "clientAR", "ledgers",
   "bids", "investments", "cashFlows", "todos", "notes", "recurringSchedules", "stock", "payables", "bankDeposits", "taxes", "meetings", "finance", "salesSlips", "slipMatch"]);
 // 막는 것(예): _write: _intake: _todo_add/update/delete: _planner: _deposit_link: _deposit_add: _deposit_bill_link: _finance_set:
 //   _websales:req·cancel·shot _ecount:sync·refresh·probe·status(로봇을 깨울 수 있음) _meeting:selftest _fetch: _web: _research: _prodimg:
-const VOICE_READ_EXACT = new Set(["_version", "_campus", "_todos", "_sales", "_entered", "_stock", "_polist", "_orders", "_deposit_inbox", "_deposit_audit", "_websales", "_ecount:moves", "_cadence", "_prodlist", "_ocr:status"]);
+const VOICE_READ_EXACT = new Set(["_version", "_campus", "_todos", "_sales", "_entered", "_stock", "_polist", "_orders", "_deposit_inbox", "_deposit_audit", "_ecount:moves", "_cadence", "_prodlist", "_ocr:status"]);
 const VOICE_READ_PREFIX = ["_cal:", "_sales:", "_entered:", "_ledger:", "_deposits:", "_polist:", "_payables:", "_orders:", "_salesum:", "_salesrows:", "_unpaid:", "_deposit_inbox:", "_cadence:", "_ecount:moves:", "_ledger_history:"];
 export function voiceReadable(section) {
   const s = String(section || "");
@@ -115,13 +127,13 @@ export function voiceReadable(section) {
 }
 
 // 도구 실행 — 결과는 글자로, 너무 길면 자른다(빠르게·싸게)
-async function runTool(env, name, input, actions) {
+async function runTool(env, name, input, actions, via) {
   const a = input && typeof input === "object" ? input : {};
   let r;
   if (name === "read_data") {
     const section = String(a.section || "").trim();
     if (!section) return { text: "section 이 비었습니다.", err: true };
-    // 음성 비서는 읽기 + add_todo 만 — 막을 목록이 아니라 「읽기만 하는 것」 허용 목록으로 연다(새 쓰기 경로가 생겨도 저절로 막힌다)
+    // 음성 비서는 읽기 + add_todo + refresh_data(로봇 깨우기) 만 — 막을 목록이 아니라 「읽기만 하는 것」 허용 목록으로 연다(새 쓰기 경로가 생겨도 저절로 막힌다)
     if (!voiceReadable(section)) return { text: "비서에서는 볼 수 없는 자료입니다(급여·인사·법인 도장이거나, 읽기가 아닌 일).", err: true };
     r = await callTool({ name: "get_business_section", arguments: { section } }, env);
   } else if (name === "unpaid_summary") {
@@ -134,11 +146,46 @@ async function runTool(env, name, input, actions) {
     const args = { date: a.date, text: a.text, memo: a.memo || "", endDate: a.endDate || "", token: `voice-${crypto.randomUUID()}` };
     r = await callTool({ name: "add_todo", arguments: args }, env);
     if (!r.isError) actions.push({ kind: "todo", date: String(a.date || ""), text: String(a.text || "") });
+  } else if (name === "refresh_data") {
+    return refreshData(env, a.what, actions, via);
+  } else if (name === "refresh_status") {
+    return { text: JSON.stringify(await refreshStatus(env)) };
   } else {
     return { text: `알 수 없는 도구: ${name}`, err: true };
   }
   const t = asList(r && r.content).filter((c) => c.type === "text").map((c) => c.text).join("\n");
   return { text: t.length > 14000 ? t.slice(0, 14000) + " …(잘림 — 더 좁혀서 다시 찾으세요)" : t || "(빈 결과)", err: !!(r && r.isError) };
+}
+
+// 이카운트 최신화 — 판매 현황 화면의 「최신 내역 반영하기」와 같은 요청을 건다(기간도 같게: 지난달 1일 ~ 다음 달 말일).
+// 시리(로그인 없는 주소)로는 안 된다 — 문자 인증번호를 넣을 화면이 없고, 주소가 새면 남이 대표님께 인증 문자를 보내게 할 수 있다.
+async function refreshData(env, what, actions, via) {
+  if (via !== "app") return { text: "시리로는 할 수 없습니다. 앱의 회사 비서나 판매 현황 화면에서 시켜 달라고 안내하세요.", err: true };
+  if (!["sales", "stock", "both"].includes(what)) return { text: "what 은 sales · stock · both 입니다.", err: true };
+  const [y, m] = kstNow().slice(0, 7).split("-").map(Number), ymd = (mo, d) => new Date(Date.UTC(y, mo, d)).toISOString().slice(0, 10);
+  const from = ymd(m - 2, 1), to = ymd(m + 1, 0);
+  const r = what === "stock" ? await ecountRequest(env, "voice") : await websalesRequest(env, { mode: "import", from, to, by: "voice" });
+  if (!r || r.ok === false) return { text: `맡기지 못했습니다: ${(r && (r.error || r.message)) || "이유를 알 수 없음"}`, err: true };
+  // 재고만 가져오는 중이면 판매는 걸리지 않는다(websalesRequest 는 하던 재고 요청을 그대로 돌려준다) — 맡긴 척하지 않는다
+  if (what !== "stock" && r.already && r.req && r.req.mode !== "import") return { text: "지금 로봇이 재고를 가져오는 중이라 판매 현황은 아직 맡기지 못했습니다. 2~3분 뒤 다시 시켜 달라고 안내하세요.", err: true };
+  let stockNote = "";
+  if (what === "both") { const s = await websalesRequest(env, { mode: "stock", by: "voice" }).catch(() => null); if (!s || !s.ok) stockNote = "재고는 함께 맡기지 못함"; }
+  const req = r.req || {}, robot = what !== "stock" || !!r.robot;
+  if (robot && req.atMs) actions.push({ kind: "robot", what, atMs: Number(req.atMs), from: req.from || "", to: req.to || "" });   // 앱이 이 번호로 인증번호 창·끝남 알림을 띄운다
+  const b = robot ? await websalesBrief(env).catch(() => null) : null;
+  const ghOk = !!(b && b.gh && b.gh.on && b.req && b.req.gh && b.req.gh.ok), mac = !!(b && b.mac && b.mac.alive), sms = ghOk && !mac;
+  const asleep = robot && b && b.req && !b.req.claimed && !ghOk && !mac;   // 걸기는 했지만 가져갈 로봇이 없다
+  return { text: JSON.stringify({
+    결과: r.already ? "이미 가져오는 중" : robot || r.queued ? "로봇에게 맡김(아직 반영 전)" : "바로 가져옴", 무엇: what, ...(what !== "stock" ? { 기간: `${req.from || from}~${req.to || to}` } : {}), ...(stockNote ? { 주의: stockNote } : {}),
+    ...(asleep ? { 문제: `요청은 걸었지만 로봇을 깨우지 못했습니다${b.req.gh && b.req.gh.error ? ` (${b.req.gh.error})` : ""}. 사무실 맥을 켜야 시작됩니다` } : robot ? { 걸리는시간: "3~4분", 인증: sms ? "문자로 인증번호가 오면 화면에 뜨는 창에 넣어야 진행됨" : "인증번호를 물으면 화면에 창이 뜸", 끝나면: "앱이 화면에 알려 줌" } : { 안내: r.message || "" }),
+  }) };
+}
+async function refreshStatus(env) {
+  const [b, ec] = await Promise.all([websalesBrief(env), ecountStatus(env).catch(() => null)]), q = b.req, l = b.last, st = l && l.stock, it = l && l.items;
+  const rows = !l ? 0 : l.mode === "stock" ? (st && st.items) || 0 : l.mode === "items" ? (it && it.slips) || 0 : l.count != null ? l.count : l.rows;
+  return { 지금: !q ? "하는 일 없음" : q.auth && q.auth.state === "need" ? "문자 인증번호를 기다리는 중" : q.claimed ? "이카운트에서 가져오는 중" : `시작을 기다리는 중${q.gh && q.gh.error ? ` (로봇을 깨우지 못함: ${q.gh.error})` : ""}`,
+    마지막실행: l ? { 언제: l.at, 종류: { import: "판매 현황", stock: "재고", items: "전표별 품목" }[l.mode] || l.mode, 성공: !!l.ok, 건수: rows, 오류: l.error || "", ...(l.mode === "import" && st ? { 함께가져온재고: st.ok ? `${st.items || 0}개 품목 성공` : `실패 — ${st.error || "이유를 알 수 없음"}` } : {}) } : "기록 없음",
+    재고: ec ? { 마지막반영: ec.last || null, 중계컴퓨터대기: ec.request || null } : "확인하지 못함" };
 }
 
 async function unpaidSummary(env, client) {
@@ -200,7 +247,7 @@ export async function voiceAsk(env, question, { via = "app" } = {}) {
     messages.push({ role: "assistant", content });   // 생각 블록 등은 받은 그대로 되돌려 준다
     const uses = content.filter((b) => b.type === "tool_use");
     const results = await Promise.all(uses.map(async (u) => {
-      try { const r = await runTool(env, u.name, u.input, actions); return { type: "tool_result", tool_use_id: u.id, content: r.text, ...(r.err ? { is_error: true } : {}) }; }
+      try { const r = await runTool(env, u.name, u.input, actions, via); return { type: "tool_result", tool_use_id: u.id, content: r.text, ...(r.err ? { is_error: true } : {}) }; }
       catch (e) { return { type: "tool_result", tool_use_id: u.id, content: `오류: ${e?.message || e}`, is_error: true }; }
     }));
     messages.push({ role: "user", content: results });
