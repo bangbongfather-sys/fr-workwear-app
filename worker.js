@@ -262,7 +262,7 @@ const app = {
       try { return new Response(JSON.stringify(await websalesPush(env, b, dev, { onStock })), { headers: corsHeaders }); }
       catch (e) { return new Response(JSON.stringify({ ok: false, error: `서버 처리 실패: ${e?.message ?? e}` }), { status: 500, headers: corsHeaders }); }
     }
-    // 명세서 사진 읽기 (매입 현황 「명세서 찍어 입고」) — GET: 서버 키 있는지 / POST {images,supplier,names}: 읽은 품목 (로그인 필요)
+    // 송장 사진·PDF 읽기 (매입 현황 「송장 사진 입고」) — GET: 서버 키 있는지 / POST {images,supplier,names}: 읽은 품목 (로그인 필요)
     // 재무제표(손익계산서) PDF·사진 → 항목 읽기 (경영 대시보드 「실 순이익·종합소득세 예상」, 로그인 필요). 파일은 보관하지 않는다.
     if (url.pathname.startsWith("/api/ai/")) return handleAiApi(request, env, url);   // AI 가계부(쓴 돈·한도)와 앱의 캡쳐·세무 메일 읽기 (로그인 필요)
     if (url.pathname === "/api/fin/read" && request.method === "POST") {
