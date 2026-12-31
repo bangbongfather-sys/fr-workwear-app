@@ -25965,7 +25965,7 @@ function PayablesView({ supplier, fabricIntakes, setFabricIntakes, payables, set
   const payRows = payList.map(p => ({ kind: "pay", date: p.date || "", label: p.memo || "입금", amount: parseFloat(p.amount) || 0, id: p.id }));
 
   const persist = (patch) => setPayables(prev => {
-    // 이 화면이 모르는 칸(공임 정산 settles · 맡긴 원단 fab)은 그대로 둔다 — 옛 형식 entries 만 뺀다
+    // 이 화면이 모르는 칸은 그대로 둔다 — 옛 형식 entries 만 뺀다
     const { entries, cfExcludeBefore, ...c } = (prev || {})[supplier] || {};
     return { ...(prev || {}), [supplier]: { ...c, openingBalance: c.openingBalance ?? "", openingDate: c.openingDate ?? "", payments: c.payments || [], manualBuys: c.manualBuys || [], ...patch } };
   });
@@ -26250,12 +26250,25 @@ function PayablesView({ supplier, fabricIntakes, setFabricIntakes, payables, set
 //   결제액 = (공임 + 부가세 붙는 추가금 − 부가세 전 차감) × 1.1 + 부가세 없는 추가금 − 부가세 뒤 차감
 // 확정하면 그때 들어간 입고 줄 번호를 함께 남긴다 — 한 번 정산한 줄은 다음 정산에 다시 세지 않고,
 //   나중에 늦게 넣은 줄·고친 줄은 화면이 알려 준다. 매입 현황의 숫자는 여기서 바꾸지 않는다.
-// 저장 위치: payables[공급처].settles(확정한 정산) · payables[공급처].fab(공장에 맡긴 원단)
+// 저장 위치: payables.__labor[공급처] = { settles(확정한 정산), fab(공장에 맡긴 원단), since(정산을 처음 시작한 날) }
+//   공급처 칸(payables[공급처])에 넣지 않는다 — 새로고침하지 않은 옛 화면은 그 칸을 네 가지만 남기고 다시 쓰기 때문에 정산 기록이 지워진다.
+const LAB_KEY = "__labor";
+const labStore = (payables) => ((payables || {})[LAB_KEY] && typeof payables[LAB_KEY] === "object" ? payables[LAB_KEY] : {});
+// 이미 정산한 줄은 어느 공급처 이름으로 정산했든 뺀다 — 비슷한 이름의 탭이 둘이어도 두 번 보내지 않게
+const labUsed = (payables) => { const m = new Map(); Object.entries(labStore(payables)).forEach(([sup, c]) => labArr(c && c.settles).forEach(s => labArr(s.ids).forEach(id => m.set(String(id), sup)))); return m; };
+const labFabId = (f) => ({ ...f, base: labArr(f.base).map(b => ({ ...b, id: String(b.matId) })), maps: labArr(f.maps).map(b => ({ ...b, id: b.labor })) });
+function labMerge(dst, src) {
+  if (!dst || !src) return dst || src;
+  const a = labFabId(src.fab || {}), b = labFabId(dst.fab || {}), by = (k) => [...a[k].filter(x => !b[k].some(y => y.id === x.id)), ...b[k]];
+  return { ...src, ...dst, since: [dst.since, src.since].filter(Boolean).sort()[0] || "", settles: [...labArr(src.settles), ...labArr(dst.settles)], fab: { ...a, ...b, base: by("base"), maps: by("maps"), moves: [...labArr(a.moves), ...labArr(b.moves)], skip: [...labArr(a.skip), ...labArr(b.skip)] } };
+}
 const labBase = (n) => { const t = String(n || "").trim(), m = t.match(/^(.*?(?:임가공|공임))/); return m && m[1].length > 2 && !/^공임비?$/.test(m[1]) ? m[1] : t; };
 const labIs = (r) => /임가공|공임/.test(String((r && r.materialName) || ""));
 const labMine = (intakes, supplier) => (intakes || []).filter(r => r && payablesNameMatch(r.supplier, supplier));
 const labDone = (r) => INV_DONE.includes(r.status) || r.status === "반품";
-const labQty = (r) => (r.status === "반품" ? -1 : 1) * Math.abs(invNum(r.qty));
+const labQty = (r) => r.status === "반품" ? -Math.abs(invNum(r.qty)) : invNum(r.qty);   // 마이너스로 적은 반품도 뺀다(미지급 정산과 같게)
+// 실제로 받은 날 — 주문으로 미리 적어 둔 줄은 매입일이 주문한 날이라 받은 날과 다르다
+const labGot = (r) => [r.date || "", r.receivedAt || ""].sort()[1];
 const labAmt = (r) => Math.round(labQty(r) * invNum(r.unitPrice));
 const labSum = (rows) => rows.reduce((a, r) => a + labAmt(r), 0);
 const labArr = (v) => Array.isArray(v) ? v.filter(Boolean) : v && typeof v === "object" ? Object.values(v).filter(Boolean) : [];
@@ -26271,15 +26284,14 @@ function labGroups(rows) {
   rows.forEach(r => { const name = labBase(r.materialName) || "(품목명 없음)", price = invNum(r.unitPrice), k = name + "|" + price; const o = g[k] || (g[k] = { name, price, qty: 0, amount: 0, lines: 0 }); o.qty += labQty(r); o.amount += labAmt(r); o.lines++; });
   return Object.values(g).sort((a, b) => b.amount - a.amount);
 }
-// 정산에 들어갈 줄 고르기 — 이미 확정한 정산에 들어간 줄은 뺀다
-function labPick(mine, settles, from, to) {
-  const used = new Set(settles.flatMap(s => labArr(s.ids).map(String)));
-  const first = settles.reduce((a, s) => !a || (s.from || "") < a ? s.from || "" : a, "");
-  const inRange = (r) => (r.date || "") >= from && (r.date || "") <= to;
+// 정산에 들어갈 줄 고르기 — 이미 확정한 정산에 들어간 줄(used)은 뺀다.
+//   late = 시작일보다 앞선 날짜인데 아직 정산 안 한 줄. 정산을 처음 시작한 날(since)부터 찾고, 그 전에 주문했어도 뒤에 받았으면 넣는다.
+function labPick(mine, used, since, from, to) {
+  const inRange = (r) => (r.date || "") >= from && (r.date || "") <= to, free = (r) => labDone(r) && !used.has(String(r.id)), start = since && since < from ? since : from;
   return {
-    rows: mine.filter(r => labDone(r) && inRange(r) && !used.has(String(r.id))).sort((a, b) => String(a.date).localeCompare(String(b.date))),
+    rows: mine.filter(r => free(r) && inRange(r)).sort((a, b) => String(a.date).localeCompare(String(b.date))),
     usedN: mine.filter(r => labDone(r) && inRange(r) && used.has(String(r.id))).length,
-    late: first ? mine.filter(r => labDone(r) && (r.date || "") >= first && (r.date || "") < from && !used.has(String(r.id))) : [],
+    late: mine.filter(r => free(r) && (r.date || "") < from && labGot(r) >= start && labGot(r) <= to),
     wait: mine.filter(r => !labDone(r) && inRange(r)),
   };
 }
@@ -26291,6 +26303,7 @@ function labChecks(rows, mine) {
   const tag = (r) => `${String(r.date || "").slice(5).replace("-", "/")} ${labBase(r.materialName)}${invSizeOf(r) ? " " + invSizeOf(r) : ""} ${invNum(r.qty).toLocaleString()}벌`;
   rows.forEach(r => {
     const n = labBase(r.materialName), p = invNum(r.unitPrice), k = [r.date, n, invSizeOf(r), invNum(r.qty), r.status].join("|");
+    if (labQty(r) < 0) out.push(`${tag(r)} — 반품이라 뺐어요`);
     if (!(p > 0)) out.push(`${tag(r)} — 단가가 비었어요`);
     else if (last[n] && last[n] !== p) out.push(`${tag(r)} — 단가 ${p.toLocaleString()}원, 지난번은 ${last[n].toLocaleString()}원`);
     if (seen[k]) out.push(`${tag(r)} — 같은 날 똑같은 줄이 또 있어요`);
@@ -26321,42 +26334,52 @@ function labFabric({ mine, fab, products, laborItems, since }) {
   const row = (m) => by[m] || (by[m] = { matId: m, base: base[m] || null, sent: 0, used: 0, recent: 0, top: {} });
   Object.keys(base).forEach(row);
   mine.filter(r => labDone(r) && labIs(r)).forEach(r => {
-    const n = labBase(r.materialName), q = labQty(r), set = maps.find(x => x.labor === n);
+    const n = labBase(r.materialName), q = labQty(r), got = labGot(r), set = maps.find(x => x.labor === n);
     const key = set ? set.spec : names[n] !== undefined ? names[n].key : labGuess(n, products, laborItems);
     if (names[n] === undefined) names[n] = { key: specs.some(x => x.key === key) ? key : "", auto: !set, last: "" };
-    if ((r.date || "") > names[n].last) names[n].last = r.date || "";
+    if (got > names[n].last) names[n].last = got;
     const sp = specs.find(x => x.key === names[n].key); if (!sp) return;
     labArr(sp.s.fabrics).forEach(f => {
       const y = invNum(f.qty), m = String(f.matId || ""); if (!m || !(y > 0)) return;
-      if ((r.date || "") < since && !base[m]) return;
+      if (got < since && !base[m]) return;
       const o = row(m);
-      if (base[m] && (r.date || "") > base[m].date) o.used += q * y * loss;
-      if ((r.date || "") >= since) { o.recent += q * y * loss; const t = o.top[n] || (o.top[n] = { y, q: 0 }); t.q += q; }
+      if (base[m] && got > base[m].date) o.used += q * y * loss;
+      if (got >= since) { o.recent += q * y * loss; const t = o.top[n] || (o.top[n] = { y, q: 0 }); t.q += q; }
     });
   });
-  labArr(fab.moves).forEach(v => { const m = String(v.matId), o = row(m); if (o.base && (v.date || "") > o.base.date) o.sent += invNum(v.qty); });
+  labArr(fab.moves).forEach(v => { const m = String(v.matId), o = row(m); if (o.base && ((v.date || "") > o.base.date || (v.add && v.date === o.base.date))) o.sent += invNum(v.qty); });
   const rows = Object.values(by).map(o => { const t = Object.entries(o.top).sort((a, b) => b[1].q * b[1].y - a[1].q * a[1].y)[0]; return { ...o, left: o.base ? invNum(o.base.qty) + o.sent - o.used : null, topName: t ? t[0] : "", topY: t ? t[1].y : 0 }; }).sort((a, b) => b.recent - a.recent);
   return { rows, names: Object.entries(names).map(([name, v]) => ({ name, ...v })).filter(x => x.last >= since || Object.keys(base).some(m => x.last > base[m].date)) };
 }
 const labCode = (s) => { const m = String(s || "").toUpperCase().match(/[A-Z]{2,3}\d{5,8}/); return m ? m[0] : ""; };
 
 function LaborSettleView({ supplier, fabricIntakes, payables, setPayables, products = [], laborItems = [], materials = [] }) {
-  const cfg = (payables || {})[supplier] || {}, settles = labArr(cfg.settles).slice().sort((a, b) => String(b.to || "").localeCompare(String(a.to || ""))), fab = cfg.fab || {};
+  const cfg = labStore(payables)[supplier] || {}, settles = labArr(cfg.settles).slice().sort((a, b) => String(b.to || "").localeCompare(String(a.to || ""))), fab = cfg.fab || {};
   const today = kstTodayYmd(), won = (n) => Math.round(n).toLocaleString(), yd = (n) => (Math.round(n * 10) / 10).toLocaleString();
   const mine = React.useMemo(() => labMine(fabricIntakes, supplier), [fabricIntakes, supplier]);
-  const persist = (fn) => setPayables(prev => { const c = (prev || {})[supplier] || {}; return { ...(prev || {}), [supplier]: { openingBalance: "", openingDate: "", payments: [], manualBuys: [], ...c, ...fn(c) } }; });
+  const used = React.useMemo(() => labUsed(payables), [payables]);
+  const persist = (fn) => setPayables(prev => { const L = labStore(prev), c = L[supplier] || {}; return { ...(prev || {}), [LAB_KEY]: { ...L, [supplier]: { ...c, ...fn(c) } } }; });
   const fresh = () => {
     const last = settles[0];
     const d = new Date(today + "T00:00Z"); d.setUTCDate(1); d.setUTCMonth(d.getUTCMonth() - (Number(today.slice(8)) <= 12 ? 1 : 0));
     const from = last ? labNextDay(last.to) : d.toISOString().slice(0, 10);
-    const names = last ? labArr(last.extras).map(x => ({ name: x.name, kind: x.kind })) : [{ name: "창고료", kind: "taxed" }, { name: "차감액", kind: "cut" }];
+    const names = last && labArr(last.extras).length ? labArr(last.extras).map(x => ({ name: x.name, kind: x.kind })) : [{ name: "창고료", kind: "taxed" }, { name: "차감액", kind: "cut" }];
     return { from, to: from > today ? from : today, extras: names.map(x => ({ id: uid(), ...x, amount: "" })), vat: last ? last.vat !== false : true, claim: "", late: false };
   };
   const draftKey = "frw_labor_draft", draftOf = () => { const d = (load(draftKey, {}) || {})[supplier]; return d && d.from && d.to && !(settles[0] && d.from <= settles[0].to) ? { ...fresh(), ...d, extras: labArr(d.extras) } : fresh(); };
   const [d, setD] = useState(draftOf);
   const put = (patch) => setD(x => { const n = { ...x, ...patch }; save(draftKey, { ...(load(draftKey, {}) || {}), [supplier]: n }); return n; });
+  // 다른 기기에서 확정한 정산이 늦게 도착하면 — 옛 초안의 창고료·차감액이 다음 정산에 또 붙지 않게 새로 시작한다
+  const lastKey = settles[0] ? settles[0].id + "|" + settles[0].to : "";
+  useEffect(() => {
+    if (!settles[0]) return;
+    const all = load(draftKey, {}) || {}, mineDraft = all[supplier];
+    if (mineDraft && d.from > settles[0].to) return;
+    if (mineDraft) { delete all[supplier]; save(draftKey, all); showToast("확정한 정산이 있어서 그다음 날부터 새로 시작해요"); }
+    setD(fresh());
+  }, [lastKey]);
   const [openLines, setOpenLines] = useState(false), [openId, setOpenId] = useState(null), [showChecks, setShowChecks] = useState(false);
-  const pick = labPick(mine, settles, d.from, d.to), rows = d.late ? [...pick.late, ...pick.rows] : pick.rows;
+  const pick = labPick(mine, used, cfg.since || "", d.from, d.to), rows = d.late ? [...pick.late, ...pick.rows] : pick.rows;
   const labor = labSum(rows), sum = labTotal(labor, d.extras, d.vat), groups = labGroups(rows), checks = labChecks(rows, mine);
   const claim = invNum(String(d.claim).replace(/[^\d.-]/g, "")), gap = claim ? Math.round(claim - sum.total) : 0;
   // 차이가 한 줄 금액과 똑같으면 그 줄이 범인일 가능성이 크다
@@ -26368,10 +26391,12 @@ function LaborSettleView({ supplier, fabricIntakes, payables, setPayables, produ
     if (!d.from || !d.to || d.from > d.to) { showToast("기간을 확인해 주세요"); return; }
     if (!rows.length) { showToast("이 기간에 정산할 입고가 없어요"); return; }
     if (settles.some(s => d.from <= s.to && d.to >= s.from) && !window.confirm("이미 확정한 정산과 기간이 겹쳐요. 그때 들어간 줄은 빼고 계산했어요. 계속할까요?")) return;
-    const ask = [gap ? `· 공장이 청구한 돈과 ${won(Math.abs(gap))}원 달라요` : "", checks.length ? `· 확인할 줄이 ${checks.length}개 있어요` : "", !d.late && pick.late.length ? `· 지난 정산에서 빠진 입고 ${pick.late.length}줄은 넣지 않았어요` : ""].filter(Boolean);
+    const ask = [gap ? `· 공장이 청구한 돈과 ${won(Math.abs(gap))}원 달라요` : "", checks.length ? `· 확인할 줄이 ${checks.length}개 있어요` : "", !d.late && pick.late.length ? `· 아직 정산하지 않은 앞 날짜 입고 ${pick.late.length}줄은 넣지 않았어요` : ""].filter(Boolean);
     if (!window.confirm(`${d.from} ~ ${d.to}\n보낼 돈 ${won(sum.total)}원으로 확정할까요?${ask.length ? "\n\n" + ask.join("\n") : ""}`)) return;
     const s = { id: uid(), from: d.from, to: d.to, ids: rows.map(r => String(r.id)), groups, labor, extras: d.extras.filter(x => invNum(x.amount)).map(x => ({ id: x.id, name: x.name || "", kind: x.kind, amount: Math.round(Math.abs(invNum(x.amount))) })), vat: !!d.vat, supply: sum.supply, tax: sum.tax, total: sum.total, claim: claim || 0, at: new Date().toISOString(), paidDate: "" };
-    persist(c => ({ settles: [...labArr(c.settles), s] }));
+    // 그사이 같은 줄이 다른 정산에 들어갔으면 넣지 않는다
+    if (rows.some(r => used.has(String(r.id)))) { showToast("이미 정산한 줄이 있어요. 화면을 다시 열어 주세요"); return; }
+    persist(c => { const ids = new Set(s.ids); return labArr(c.settles).some(x => labArr(x.ids).some(id => ids.has(String(id)))) ? {} : { settles: [...labArr(c.settles), s], since: [c.since, s.from].filter(Boolean).sort()[0] }; });
     const all = load(draftKey, {}) || {}; delete all[supplier]; save(draftKey, all);
     const from = labNextDay(s.to);
     setD({ from, to: from > today ? from : today, extras: s.extras.length ? s.extras.map(x => ({ id: uid(), name: x.name, kind: x.kind, amount: "" })) : d.extras.map(x => ({ ...x, id: uid(), amount: "" })), vat: s.vat, claim: "", late: false });
@@ -26379,7 +26404,14 @@ function LaborSettleView({ supplier, fabricIntakes, payables, setPayables, produ
     showToast(`공임 정산을 확정했어요 — ${won(s.total)}원`, "success");
   };
   const patchSettle = (id, patch) => persist(c => ({ settles: labArr(c.settles).map(s => s.id === id ? { ...s, ...patch } : s) }));
-  const dropSettle = (s) => { if (window.confirm(`${s.from} ~ ${s.to} 정산 확정을 취소할까요?\n들어갔던 입고 줄은 다시 「아직 정산 안 함」이 됩니다. 매입 현황은 그대로예요.`)) persist(c => ({ settles: labArr(c.settles).filter(x => x.id !== s.id) })); };
+  const dropSettle = (s) => {
+    if (!window.confirm(`${s.from} ~ ${s.to} 정산 확정을 취소할까요?\n그 기간과 추가금을 위 「이번 공임 정산」으로 되돌려요. 매입 현황은 그대로예요.`)) return;
+    persist(c => ({ settles: labArr(c.settles).filter(x => x.id !== s.id) }));
+    // 되돌리지 않으면 취소한 기간의 공임이 다음 정산에서 조용히 빠진다
+    put({ from: s.from, to: s.to, vat: s.vat !== false, claim: s.claim ? String(s.claim) : "", late: labArr(s.ids).some(id => mine.some(r => String(r.id) === String(id) && (r.date || "") < s.from)), extras: labArr(s.extras).map(x => ({ ...x, amount: String(x.amount) })) });
+  };
+  const twin = (s) => { const ids = new Set(labArr(s.ids).map(String)); return Object.entries(labStore(payables)).flatMap(([sup, c]) => labArr(c && c.settles).filter(x => !(x.id === s.id && sup === supplier)).map(x => ({ sup, x, n: labArr(x.ids).filter(id => ids.has(String(id))).length }))).filter(o => o.n)[0]; };
+  const markPaid = (s) => { const o = twin(s); if (o && !window.confirm(`${o.x.from} ~ ${o.x.to} 정산과 ${o.n}줄이 겹쳐요. 이미 보낸 돈이 아닌지 확인하셨나요?`)) return; patchSettle(s.id, { paidDate: today }); };
   const partsOf = (s) => [["공임", s.labor], ...labArr(s.extras).filter(x => x.kind === "taxed" || x.kind === "cutv").filter(x => invNum(x.amount)).map(x => [x.name || "추가", (x.kind === "cutv" ? -1 : 1) * Math.abs(invNum(x.amount))]), ["부가세", s.tax], ...labArr(s.extras).filter(x => x.kind === "plain" || x.kind === "cut").filter(x => invNum(x.amount)).map(x => [x.name || "추가", (x.kind === "cut" ? -1 : 1) * Math.abs(invNum(x.amount))])];
   const copy = (s) => {
     const t = [`[NJ SAFETY] ${supplier} 공임 정산`, `기간 ${s.from} ~ ${s.to}`, "", ...labArr(s.groups).map(g => `${g.name} ${g.qty.toLocaleString()}벌 × ${won(g.price)} = ${won(g.amount)}원`), "", ...partsOf(s).map(([k, v]) => `${k} ${won(v)}원`), `보낼 돈 ${won(s.total)}원`].join("\n");
@@ -26399,21 +26431,27 @@ function LaborSettleView({ supplier, fabricIntakes, payables, setPayables, produ
   const since = React.useMemo(() => { const x = new Date(today + "T00:00Z"); x.setUTCDate(x.getUTCDate() - 120); return x.toISOString().slice(0, 10); }, [today]);
   const F = React.useMemo(() => labFabric({ mine, fab, products, laborItems, since }), [mine, fab, products, laborItems, since]);
   const matOf = (id) => (materials || []).find(m => String(m.id) === String(id)), specs = labSpecs(products);
-  const setFab = (fn) => persist(c => ({ fab: { ...(c.fab || {}), ...fn(c.fab || {}) } }));
+  const setFab = (fn) => persist(c => ({ fab: labFabId({ ...(c.fab || {}), ...fn(c.fab || {}) }) })), baseOf = (m) => labArr(fab.base).find(b => String(b.matId) === String(m));
   const [measure, setMeasure] = useState({}), [mv, setMv] = useState({ matId: "", date: today, qty: "" }), [showFab, setShowFab] = useState(false), [toMat, setToMat] = useState({});
   const saveBase = (m) => {
     const x = measure[m] || {}, date = x.date || today;
     if (x.qty === undefined || String(x.qty).trim() === "" || !(invNum(x.qty) >= 0)) { showToast("잰 양을 야드로 넣어 주세요"); return; }
     if (date > today) { showToast("잰 날이 오늘보다 뒤예요"); return; }
-    setFab(f => ({ base: [...labArr(f.base).filter(b => String(b.matId) !== m), { matId: m, date, qty: invNum(x.qty) }] }));
+    setFab(f => ({ base: [...labArr(f.base).filter(b => String(b.matId) !== m), { matId: m, date, qty: invNum(x.qty) }], moves: labArr(f.moves).map(v => String(v.matId) === m && v.add ? { ...v, add: false } : v) }));
     setMeasure(y => { const n = { ...y }; delete n[m]; return n; }); showToast("잰 양을 기준으로 잡았어요", "success");
   };
   const minBase = labArr(fab.base).reduce((a, b) => !a || b.date < a ? b.date : a, "");
-  const buys = minBase ? (fabricIntakes || []).filter(r => r && INV_DONE.includes(r.status) && !payablesNameMatch(r.supplier, supplier) && (r.date || "") > minBase && (/^(yard|yd|야드|마)/i.test(r.unit || "") || (labCode(r.materialName) && (materials || []).some(m => labCode(m.name) === labCode(r.materialName)))))
-    .filter(r => !labArr(fab.moves).some(v => String(v.src) === String(r.id)) && !labArr(fab.skip).map(String).includes(String(r.id))) : [];
+  const buys = !minBase ? [] : (fabricIntakes || []).filter(r => r && INV_DONE.includes(r.status) && !payablesNameMatch(r.supplier, supplier) && (r.date || "") >= minBase && (/^(yard|yd|야드|마)/i.test(r.unit || "") || (labCode(r.materialName) && (materials || []).some(m => labCode(m.name) === labCode(r.materialName)))))
+    .filter(r => !labArr(fab.moves).some(v => String(v.src) === String(r.id)) && !labArr(fab.skip).some(x => String(x.id) === String(r.id)));
   const guessMat = (r) => { const n = labCode(r.materialName), c = (materials || []).filter(m => (n && labCode(m.name) === n) || invFlat(m.name) === invFlat(r.materialName)).filter(m => F.rows.some(x => x.matId === String(m.id))); return c.length === 1 ? String(c[0].id) : ""; };
-  const send = (r) => { const m = toMat[r.id] || guessMat(r); if (!m) { showToast("어느 원단인지 골라 주세요"); return; } setFab(f => ({ moves: [...labArr(f.moves), { id: uid(), matId: m, date: r.date, qty: invNum(r.qty), src: String(r.id) }] })); };
-  const addMove = () => { if (!mv.matId || !mv.date || !invNum(mv.qty)) { showToast("원단·날짜·양을 넣어 주세요"); return; } setFab(f => ({ moves: [...labArr(f.moves), { id: uid(), matId: mv.matId, date: mv.date, qty: invNum(mv.qty) }] })); setMv({ ...mv, qty: "" }); };
+  const send = (r) => { const m = toMat[r.id] || guessMat(r); if (!m) { showToast("어느 원단인지 골라 주세요"); return; }
+    if (!baseOf(m)) { showToast("그 원단은 아직 잰 양이 없어요. 먼저 재서 넣어 주세요"); return; }
+    if (r.date < baseOf(m).date) { showToast("그 원단을 잰 날보다 먼저 산 것이라 잰 양에 들어 있어요. 「아니요」를 눌러 주세요"); return; }
+    setFab(f => ({ moves: [...labArr(f.moves), { id: uid(), matId: m, date: r.date, qty: invNum(r.qty), src: String(r.id), add: r.date === baseOf(m).date }] })); };
+  const addMove = () => { if (!mv.matId || !mv.date || !invNum(mv.qty)) { showToast("원단·날짜·양을 넣어 주세요"); return; } const bs = baseOf(mv.matId);
+    if (bs && mv.date < bs.date) { showToast("잰 날보다 앞선 날짜예요. 잰 양에 이미 들어 있어요"); return; }
+    if (bs && mv.date === bs.date && !window.confirm("원단을 잰 날과 같은 날이에요.\n재고 난 뒤에 보낸 원단이면 「확인」을 눌러 더하고, 잰 양에 이미 들어 있으면 「취소」를 누르세요.")) return;
+    setFab(f => ({ moves: [...labArr(f.moves), { id: uid(), matId: mv.matId, date: mv.date, qty: invNum(mv.qty), add: !!bs && mv.date === bs.date }] })); setMv({ ...mv, qty: "" }); };
   const unmapped = F.names.filter(n => !n.key);
 
   const h = { fontSize: 15, fontWeight: 700, color: "var(--text1)" }, sub = { fontSize: 12, color: "var(--text3)", lineHeight: 1.5 };
@@ -26437,7 +26475,7 @@ function LaborSettleView({ supplier, fabricIntakes, payables, setPayables, produ
         {d.from > d.to && <div className="inv-warn">시작일이 마지막 날보다 뒤예요.</div>}
         {pick.usedN > 0 && <div className="inv-warn">이 기간의 {pick.usedN}줄은 이미 확정한 정산에 들어 있어서 뺐어요.</div>}
         {pick.wait.length > 0 && <div className="inv-warn">아직 입고완료가 아닌 줄 {pick.wait.length}개는 넣지 않았어요.</div>}
-        {pick.late.length > 0 && <label className="inv-warn" style={{ display: "flex", gap: 8, alignItems: "center", cursor: "pointer" }}><input type="checkbox" checked={!!d.late} onChange={e => put({ late: e.target.checked })} style={{ width: 18, height: 18, flexShrink: 0 }}/><span>지난 정산 뒤에 늦게 들어온 입고 {pick.late.length}줄, {won(labSum(pick.late))}원이 있어요. 이번에 함께 넣기</span></label>}
+        {pick.late.length > 0 && <label className="inv-warn" style={{ display: "flex", gap: 8, alignItems: "center", cursor: "pointer" }}><input type="checkbox" checked={!!d.late} onChange={e => put({ late: e.target.checked })} style={{ width: 18, height: 18, flexShrink: 0 }}/><span>시작일보다 앞선 날짜인데 아직 정산하지 않은 입고 {pick.late.length}줄, {won(labSum(pick.late))}원이 있어요. 이번에 함께 넣기</span></label>}
         {rows.length ? <>
           {table(groups)}
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -26482,12 +26520,13 @@ function LaborSettleView({ supplier, fabricIntakes, payables, setPayables, produ
               <span style={{ fontSize: 13, color: "var(--text2)" }}>{s.from} ~ {s.to}<span style={{ marginLeft: 8, fontWeight: 600, color: s.paidDate ? "var(--positive-text)" : "var(--warning-text)" }}>{s.paidDate ? `송금 ${s.paidDate}` : "송금 전"}</span></span>
               <b style={{ fontSize: 15, color: "var(--text1)", fontVariantNumeric: "tabular-nums" }}>{won(s.total)}원</b>
             </button>
+            {twin(s) && <div className="inv-warn">{twin(s).sup !== supplier ? `「${twin(s).sup}」의 ` : ""}{twin(s).x.from} ~ {twin(s).x.to} 정산과 {twin(s).n}줄이 겹쳐요. 하나를 확정 취소해 주세요.</div>}
             {diff !== 0 && <div className="inv-warn">확정한 뒤 매입 현황의 줄이 바뀌었어요. 지금 공임은 {won(labSum(now))}원으로 확정 때보다 {won(Math.abs(diff))}원 {diff > 0 ? "많아요" : "적어요"}.</div>}
             {on && <div style={{ display: "flex", flexDirection: "column", gap: 8, paddingTop: 8 }}>
               {table(s.groups)}
               <div>{partsOf(s).map(([k, v], i) => line(k + "\u200b".repeat(i), v))}{line("보낼 돈", s.total, true)}</div>
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-                {s.paidDate ? <><label style={{ ...sub, display: "inline-flex", gap: 6, alignItems: "center" }}>송금한 날<input type="date" value={s.paidDate} onChange={e => e.target.value && patchSettle(s.id, { paidDate: e.target.value })}/></label><button type="button" style={btn} onClick={() => patchSettle(s.id, { paidDate: "" })}>송금 전으로</button></> : <button type="button" className="btn-primary" style={{ minHeight: 36, padding: "0 16px" }} onClick={() => patchSettle(s.id, { paidDate: today })}>송금했어요</button>}
+                {s.paidDate ? <><label style={{ ...sub, display: "inline-flex", gap: 6, alignItems: "center" }}>송금한 날<input type="date" value={s.paidDate} onChange={e => e.target.value && patchSettle(s.id, { paidDate: e.target.value })}/></label><button type="button" style={btn} onClick={() => patchSettle(s.id, { paidDate: "" })}>송금 전으로</button></> : <button type="button" className="btn-primary" style={{ minHeight: 36, padding: "0 16px" }} onClick={() => markPaid(s)}>송금했어요</button>}
                 <button type="button" style={btn} onClick={() => copy(s)}>카톡용 복사</button>
                 <button type="button" style={btn} onClick={() => print(s, now)}>인쇄</button>
                 {!s.paidDate && <button type="button" style={{ ...btn, color: "var(--negative-text)" }} onClick={() => dropSettle(s)}>확정 취소</button>}
@@ -26519,7 +26558,7 @@ function LaborSettleView({ supplier, fabricIntakes, payables, setPayables, produ
         {buys.length > 0 && <div className="inv-warn" style={{ display: "flex", flexDirection: "column", gap: 8 }}><b>잰 날 뒤에 산 원단 {buys.length}건. 공장으로 보냈나요?</b>{buys.slice(0, 12).map(r => <div key={r.id} style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
           <span style={{ flex: "1 1 200px" }}>{r.date} {r.materialName} {invNum(r.qty).toLocaleString()}yd</span>
           <select value={toMat[r.id] || guessMat(r)} onChange={e => setToMat({ ...toMat, [r.id]: e.target.value })} aria-label="어느 원단인지" style={{ flex: "1 1 160px", minWidth: 0 }}><option value="">어느 원단인지 고르기</option>{F.rows.map(o => <option key={o.matId} value={o.matId}>{(matOf(o.matId) || {}).name || o.matId}</option>)}</select>
-          <button type="button" style={btn} onClick={() => send(r)}>보냈어요</button><button type="button" style={btn} onClick={() => setFab(f => ({ skip: [...labArr(f.skip), String(r.id)] }))}>아니요</button>
+          <button type="button" style={btn} onClick={() => send(r)}>보냈어요</button><button type="button" style={btn} onClick={() => setFab(f => ({ skip: [...labArr(f.skip), { id: String(r.id) }] }))}>아니요</button>
         </div>)}</div>}
         <button type="button" style={{ ...btn, alignSelf: "flex-start" }} aria-expanded={showFab} onClick={() => setShowFab(v => !v)}>자세히 {showFab ? "접기" : "(요척서 고르기 · 보낸 원단 · 재단 손실)"}</button>
         {showFab && <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -27505,10 +27544,10 @@ function InvoiceIntakeModal({ onClose, onDone, fabricIntakes = [], setFabricInta
     const { next, receipts, count } = invApply(fabricIntakes, lines, opt);
     // 공장이면 아직 정산 안 한 공임이 얼마나 쌓였는지 함께 알린다 (지난 정산이 있을 때만 시작점을 안다)
     const labText = (() => {
-      const key = Object.keys(payables || {}).find(k => payablesNameMatch(k, supplier.trim()) && labArr(payables[k].settles).length); if (!key) return "";
+      const L = labStore(payables), key = Object.keys(L).find(k => payablesNameMatch(k, supplier.trim()) && labArr(L[k].settles).length); if (!key) return "";
       const mine = labMine(next, supplier.trim()); if (!mine.some(labIs)) return "";
-      const st = labArr(payables[key].settles), end = st.reduce((a, s) => s.to > a ? s.to : a, "");
-      return ` · 이번 공임 누계 ${labSum(labPick(mine, st, labNextDay(end), "9999-12-31").rows).toLocaleString()}원`;
+      const from = labNextDay(labArr(L[key].settles).reduce((a, s) => s.to > a ? s.to : a, "")), got = labPick(mine, labUsed(payables), L[key].since || "", from, "9999-12-31");
+      return ` · 이번 공임 누계 ${labSum([...got.late, ...got.rows]).toLocaleString()}원`;
     })();
     setFabricIntakes(prev => invApply(prev, lines, opt).next);
     if (receipts.length && setPurchaseOrders) setPurchaseOrders(prev => prev.map(p => {
@@ -31560,8 +31599,6 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
     const cat = (k) => [...(Array.isArray(dst[k]) ? dst[k] : []), ...(Array.isArray(src[k]) ? src[k] : [])];
     const merged = { ...src, ...dst, payments: cat("payments"), manualBuys: cat("manualBuys") };
     if (Array.isArray(dst.entries) || Array.isArray(src.entries)) merged.entries = cat("entries");
-    if (dst.settles || src.settles) merged.settles = cat("settles");   // 공임 정산도 이어 붙인다
-    if (dst.fab && src.fab) merged.fab = { ...src.fab, ...dst.fab, moves: [...labArr(src.fab.moves), ...labArr(dst.fab.moves)], base: [...labArr(src.fab.base).filter(b => !labArr(dst.fab.base).some(x => String(x.matId) === String(b.matId))), ...labArr(dst.fab.base)], maps: [...labArr(src.fab.maps).filter(b => !labArr(dst.fab.maps).some(x => x.labor === b.labor)), ...labArr(dst.fab.maps)], skip: [...labArr(src.fab.skip), ...labArr(dst.fab.skip)] };
     const lost = [];
     if (!hasOpen(dst) && hasOpen(src)) { merged.openingBalance = src.openingBalance ?? ""; merged.openingDate = src.openingDate ?? ""; }
     else if (hasOpen(dst) && hasOpen(src) && ((parseFloat(dst.openingBalance) || 0) !== (parseFloat(src.openingBalance) || 0) || (dst.openingDate || "") !== (src.openingDate || "")))
@@ -31591,7 +31628,9 @@ ${sizes.map(([sz, q]) => `| 반사 전사 — 하계 방염 남방(핀체크 배
     setFabricIntakes(prev => (prev || []).map(r =>
       ((r.supplier || "").trim() === f) ? { ...r, supplier: t } : r));
     setPayables(prev => {
-      const cur = prev || {};
+      let cur = prev || {};
+      const L = labStore(cur);
+      if (L[f]) { const { [f]: moved, ...rest } = L; cur = { ...cur, [LAB_KEY]: { ...rest, [t]: labMerge(rest[t], moved) } }; }   // 공임 정산도 새 이름으로
       if (!cur[f]) return cur;
       const next = { ...cur };
       const src = next[f];

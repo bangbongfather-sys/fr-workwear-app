@@ -864,7 +864,7 @@ async function toolGetSection(args, env) {
   // 배포 확인용 마커 — 어떤 커밋이 라이브인지 원격에서 검증 (Claude가 배포 상태 점검에 사용)
   if (section === "_version") {
     // 배포 확인용 — 앱(index.html)만 바뀐 커밋은 자동 배포가 안 걸리는 경우가 있어, 앱을 고칠 때 이 값을 같이 올려 배포를 확실히 한다
-    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-31-labor1", note: "AI 가계부(쓴 돈·한도·자동 멈춤) · 비서에서 급여·도장 차단 · 회의는 최종 정리만 클로드" }) }] };
+    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-31-labor2", note: "AI 가계부(쓴 돈·한도·자동 멈춤) · 비서에서 급여·도장 차단 · 회의는 최종 정리만 클로드" }) }] };
   }
   // 뉴스 탭 진단 — "_news:피드" (캐시 사용) · "_news:피드:fresh" (출처를 새로 시도). 어느 출처로 받았는지·실패 이유·첫 기사 제목 몇 개
   if (section.startsWith("_news:")) {
@@ -2764,7 +2764,7 @@ async function toolOrders(a, env) {
 // ── 공급처 미지급 정산 (회사앱 매입 → 거래처 탭 → 미지급 정산과 같은 규칙) ──
 // payables = { [공급처명(fbEsc)]: { openingBalance, openingDate, payments:[{id,date,amount,memo}], manualBuys:[…] } }
 function payKeyOf(P, supplier) {
-  const keys = Object.keys(P || {});
+  const keys = Object.keys(P || {}).filter((k) => k !== "__labor");   // __labor = 공임 정산 기록(공급처 이름이 아님)
   const exact = keys.find((k) => fbUnesc(k) === supplier);
   if (exact) return exact;
   const hits = keys.filter((k) => payMatch(fbUnesc(k), supplier));
@@ -2773,7 +2773,7 @@ function payKeyOf(P, supplier) {
 async function payablesOf(env, supplierRaw) {
   const supplier = String(supplierRaw || "").trim();
   const [P, I] = await Promise.all([fbGet("/frw/payables", env.FIREBASE_DB_SECRET), fbGet("/frw/fabricIntakes", env.FIREBASE_DB_SECRET)]);
-  if (!supplier) return { 공급처목록: Object.keys(P || {}).map(fbUnesc) };
+  if (!supplier) return { 공급처목록: Object.keys(P || {}).filter((k) => k !== "__labor").map(fbUnesc) };
   const key = payKeyOf(P, supplier);
   if (key && key.many) return { 오류: "여러 공급처가 맞습니다. 정확한 이름을 넣어 주세요.", 후보: key.many };
   if (!key) { const cand = Object.keys(P || {}).map(fbUnesc).filter((n) => payNorm(n).includes(payNorm(supplier))); if (cand.length) return { 오류: "미지급 원장 공급처 이름을 정확히 넣어 주세요.", 후보: cand }; }
