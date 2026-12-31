@@ -1,3 +1,4 @@
+import { weatherHours } from "./weather.js";
 import { meetingSelfTest } from "./meeting.js";
 import { aiCall, aiUsage } from "./aibook.js";
 import { newsFeed } from "./news.js";
@@ -864,7 +865,7 @@ async function toolGetSection(args, env) {
   // 배포 확인용 마커 — 어떤 커밋이 라이브인지 원격에서 검증 (Claude가 배포 상태 점검에 사용)
   if (section === "_version") {
     // 배포 확인용 — 앱(index.html)만 바뀐 커밋은 자동 배포가 안 걸리는 경우가 있어, 앱을 고칠 때 이 값을 같이 올려 배포를 확실히 한다
-    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-31-month1", note: "AI 가계부(쓴 돈·한도·자동 멈춤) · 비서에서 급여·도장 차단 · 회의는 최종 정리만 클로드" }) }] };
+    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-31-day1", note: "AI 가계부(쓴 돈·한도·자동 멈춤) · 비서에서 급여·도장 차단 · 회의는 최종 정리만 클로드" }) }] };
   }
   // 뉴스 탭 진단 — "_news:피드" (캐시 사용) · "_news:피드:fresh" (출처를 새로 시도). 어느 출처로 받았는지·실패 이유·첫 기사 제목 몇 개
   if (section.startsWith("_news:")) {
@@ -1039,6 +1040,8 @@ async function toolGetSection(args, env) {
   if (section.startsWith("_unpaid:")) return compact(await unpaidOf(env, section.slice(8)));
   // 공급처 미지급 정산(결제원장) — 매입 현황 자동 집계(VAT 포함) + 수동 매입 − 지급 = 미지급잔액
   if (section.startsWith("_payables:")) return compact(await payablesOf(env, section.slice(10)));
+  // 하루 풍경 날씨 점검 — 앞으로 6시간
+  if (section === "_weather") { const r = await weatherHours(37.57, 126.98); return compact(r.ok ? { ...r, hours: r.hours.slice(0, 6) } : r); }
   // 매입 입고 내역의 날짜 메모 읽기(「10월분 결제 …」) — _date_memos 또는 _date_memos:<공급처 일부>
   if (section === "_date_memos" || section.startsWith("_date_memos:")) {
     const q = payNorm(section.slice(12)), M = (await fbGet("/frw/purchaseDateMemos", env.FIREBASE_DB_SECRET)) || {};
