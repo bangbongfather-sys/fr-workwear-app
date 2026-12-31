@@ -1584,6 +1584,7 @@
     body.glass .vx-pet .vp-hi { background: #26221e; border-color: rgba(255,255,255,.18); }
     @keyframes vpHi { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
     /* 그 자리에 다른 것이 떠 있으면 위로 비켜 선다 */
+    body:has(.frw-dep-float) .vx-pet.vx-pet.moved { bottom: clamp(136px, var(--pb), calc(100vh - 104px)); }
     body:has(.frw-dep-float) .vx-pet:not(.moved), body:has(.slip-pickbar:not(.in-side)) .vx-pet:not(.moved), body:has(.side-min-pill) .vx-pet:not(.moved) { margin-bottom: 64px; }
     .vp-av { flex-shrink: 0; width: 56px; margin: 0 6px 2px 6px; }
     .vp-pick { display: flex; gap: 8px; margin-top: 10px; padding: 10px; border-radius: 16px; background: rgba(127,127,127,0.10); flex-shrink: 0; }
@@ -11859,7 +11860,7 @@ const depLinkLabel = (link, short) => { const l = link || {}, sl = Array.isArray
 // 고르는 값을 부모(BankDepositsView)가 들고 있으면 한 글자 칠 때마다 입금 수백 줄이
 // 통째로 다시 그려져 화면이 몇백 ms씩 멈춘다. 그래서 값은 이 컴포넌트가 자기 안에서만
 // 들고 있고, 부모에는 「입금완료 처리」를 누르는 순간에만 넘긴다.
-function DepositProcessPanel({ dep, initialClient, initialLink, clientNames, unpaidOf, defaultLinkFor, fmt, onComplete, onSaveClient }) {
+function DepositProcessPanel({ span = 6, dep, initialClient, initialLink, clientNames, unpaidOf, defaultLinkFor, fmt, onComplete, onSaveClient }) {
   const [client, setClient] = React.useState(initialClient || "");
   const [link, setLink] = React.useState(initialLink || "none");
   const [memo, setMemo] = React.useState("");
@@ -11867,7 +11868,7 @@ function DepositProcessPanel({ dep, initialClient, initialLink, clientNames, unp
   const combo = ups.some(u => Math.round(u.total) === Math.round(dep.amount)) ? null : depBillCombo(ups, dep.amount);
   const many = depExactTarget(ups, dep.amount).many;
   return (
-    <td colSpan={6} style={{ padding: "12px 16px", borderTop: "1px solid var(--divider)" }}>
+    <td colSpan={span} style={{ padding: "12px 16px", borderTop: "1px solid var(--divider)" }}>
       <div style={{ display: "flex", gap: 10, alignItems: "flex-end", flexWrap: "wrap", maxWidth: "calc(100vw - 96px)" }}>
         <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
           <label style={{ fontSize: 12, fontWeight: 500, color: "var(--text3)" }}>거래처</label>
@@ -12879,7 +12880,7 @@ function applyARSettle({ name, row, picks, mode, date, grp, entries: curEntries 
   const ties = curEntries.filter(e => e.type === "입금" && !picks.some(p => p.id === e.id && p.take > 0) && (arSlipMonths(e) || new Map()).has(row.ym)).map(e => e.id);
   // name — 닫을 때의 거래처 이름(미수금 원장 키). 되돌릴 때 이 이름의 원장으로 돌려놓는다(그 사이 이름이 바뀌어도 두 번 잡히지 않게)
   const settle = { at: Date.now(), name: key, mode: short > 0 ? mode : "exact", used, short, note,
-    parts: picks.filter(p => p.take > 0).map(p => { const e = curEntries.find(x => x.id === p.id) || {}; return { entryId: p.id, take: p.take, desc: e.desc || "", date: e.date || "", ...(e.forYm ? { forYm: e.forYm } : {}), ...(cutOf(e, p.take).length ? { slips: cutOf(e, p.take) } : {}) }; }),
+    parts: picks.filter(p => p.take > 0).map(p => { const e = curEntries.find(x => x.id === p.id) || {}; return { entryId: p.id, take: p.take, desc: e.desc || "", date: e.date || "", ...(e.forYm ? { forYm: e.forYm } : {}), ...(e.memo ? { memo: e.memo } : {}), ...(cutOf(e, p.take).length ? { slips: cutOf(e, p.take) } : {}) }; }),
     ...(ties.length ? { ties } : {}), ...(grp ? { grp } : {}),
     ...(carryId != null ? { carryId } : {}) };
   setLedgers(prev => {
@@ -13017,7 +13018,7 @@ function revertLedgerSettle({ name, ym, row }, { setLedgers, setClientAR, setBan
     parts.forEach(p => {
       const i = entries.findIndex(e => e.id === p.entryId && e.type === "입금");
       if (i >= 0) entries[i] = { ...entries[i], amount: Math.round(Math.abs(parseFloat(entries[i].amount) || 0)) + p.take, desc: String(entries[i].desc || "").replace(/ \(나머지\)$/, ""), ...(p.slips ? { slips: slipJoin(entries[i].slips, p.slips) } : {}) };
-      else entries.push({ id: p.entryId, type: "입금", desc: p.desc || "입금", amount: p.take, date: p.date || "", ...(p.forYm ? { forYm: p.forYm } : {}), ...(p.slips ? { slips: p.slips } : {}) });
+      else entries.push({ id: p.entryId, type: "입금", desc: p.desc || "입금", amount: p.take, date: p.date || "", ...(p.forYm ? { forYm: p.forYm } : {}), ...(p.memo ? { memo: p.memo } : {}), ...(p.slips ? { slips: p.slips } : {}) });
     });
     if (st.carryId != null) entries = entries.filter(e => e.id !== st.carryId);
     return { ...prev, [key]: { ...cur, entries } };
@@ -13281,6 +13282,13 @@ function slipText(ps, all) {
   const t = runs.map(([a, b]) => a === b ? slipMd(a) : `${slipMd(a)}~${slipMd(b)}`).filter((x, i, l) => l.indexOf(x) === i);
   return `${t.slice(0, 8).join("·")}${t.length > 8 ? " 외" : ""} 전표 ${ps.length}장`;
 }
+// 원장에 남길 전표 내용 — 한 장에 한 줄: 「11/3 전표 #6 · 품목 · 금액」. 일부만 받았으면 받은 금액도 적는다
+function slipMemoText(ps, all) {
+  const by = new Map((all || []).map(s => [slipKeyOf(s), s])), W = (n) => Math.round(Number(n) || 0).toLocaleString(), L = (ps || []).map(p => { const s = by.get(slipKeyOf(p)) || {}, no = slipNoOf(p.no), o = Math.round(Number(p.o) || 0);
+    return `${slipMd(p.d)} 전표${no ? ` #${no}` : ""}${s.name ? ` · ${String(s.name).trim().slice(0, 60)}` : ""} · ${o !== p.t ? `${W(o)}원 중 ${W(p.t)}원` : `${W(p.t)}원`}`; });
+  let out = "", i = 0; for (; i < L.length && (out + "\n" + L[i]).length <= 460; i++) out += (out ? "\n" : "") + L[i];
+  return out + (i < L.length ? `\n외 ${L.length - i}장` : "");
+}
 // 처리 — 입금을 전표와 함께 원장에 적고(입금내역은 처리완료), 그 달 청구를 1원까지 다 받았으면 장부도 닫는다. 세 묶음이 한 번에 바뀐다.
 // jobs: [{ name, deps, pieces: Map(입금 id → 조각), all, memo }]. real 을 빈 함수로 주면 「미리 보기」(무엇이 닫히는지)만 된다.
 function applySlipPay(jobs, state, real) {
@@ -13294,10 +13302,10 @@ function applySlipPay(jobs, state, real) {
       const ps = j.pieces.get(dep.id) || [], tail = `${slipText(ps, j.all)}${j.memo ? ` · ${String(j.memo).replace(/—/g, "-")}` : ""}`;
       if (dep.ar != null) { fixOf.set(dep.ar, { ps, tail }); return; }      // 이미 원장에 있는 입금 — 새로 적지 않고 전표만 붙인다
       while (taken.has(nid)) nid++; taken.add(nid);
-      rows.push({ id: nid, type: "입금", desc: `은행입금 (${String(dep.name || "").replace(/—/g, "-")}) — ${tail}`, amount: dep.amount, date: dep.date, slips: ps });
+      rows.push({ id: nid, type: "입금", desc: `은행입금 (${String(dep.name || "").replace(/—/g, "-")}) — ${tail}`, amount: dep.amount, date: dep.date, ...(ps.length ? { memo: slipMemoText(ps, j.all) } : {}), slips: ps });
       linkOf.set(dep.id, { kind: "ar", entryId: nid, slips: ps });
     });
-    set.setClientAR(prev => { const cur = prev[key] || { entries: [] }; return { ...prev, [key]: { ...cur, entries: [...(cur.entries || []).map(e => { const f = fixOf.get(e.id); if (!f || e.type !== "입금") return e; const { forYm, ...o } = e; return { ...o, desc: `${String(e.desc || "입금").replace(/—/g, "-")} — ${f.tail}`, slips: f.ps }; }), ...rows] } }; });
+    set.setClientAR(prev => { const cur = prev[key] || { entries: [] }; return { ...prev, [key]: { ...cur, entries: [...(cur.entries || []).map(e => { const f = fixOf.get(e.id); if (!f || e.type !== "입금") return e; const { forYm, ...o } = e; return { ...o, desc: `${String(e.desc || "입금").replace(/—/g, "-")} — ${f.tail}`, ...(f.ps.length ? { memo: [String(e.memo || "").trim(), slipMemoText(f.ps, j.all)].filter(Boolean).join("\n").slice(0, 500) } : {}), slips: f.ps }; }), ...rows] } }; });
     set.setBankDeposits(prev => ({ ...(prev || {}),
       items: (((prev || {}).items) || []).map(x => linkOf.has(x.id) && x.status === "pending" ? { ...x, status: "done", client: key, link: linkOf.get(x.id), doneAt: now, ...(j.memo ? { memo: depMemoJoin(x.memo, j.memo) } : {}) }
         : x.status === "done" && x.link && x.link.kind === "ar" && fixOf.has(x.link.entryId) ? { ...x, link: { ...x.link, slips: fixOf.get(x.link.entryId).ps } } : x),
@@ -13862,6 +13870,7 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
         <b style={{ color: "var(--text1)", fontVariantNumeric: "tabular-nums" }}>{slipText(t.slip.slips, t.slip.all)}</b>
         <span style={{ padding: "2px 7px", borderRadius: 999, background: "var(--positive-bg)", color: "var(--positive-text)", fontSize: 11, fontWeight: 700, whiteSpace: "nowrap" }}>✓ 전표와 딱 맞음</span>
       </span>
+      <span style={{ fontSize: 11, color: "var(--text3)" }}>확인하면 전표 내용을 적어 미수금 원장으로 넘겨요</span>
       {slipLink(dep, "전표 보기")}
     </span>
   ) : t.slipOn && !t.exact ? (
@@ -14252,6 +14261,14 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
         if (!window.confirm(`입금 ${fmt(amt)}원이 ${tg[0].ym} 청구 ${fmt(total)}원보다 ${fmt(total - amt)}원 적습니다.\n\n· 청구는 「미입금」으로 둡니다 (덜 받은 청구를 닫지 않습니다)\n· 이 입금은 미수금 원장에 「입금」으로 적어 미수금에서 뺍니다\n· 나머지가 들어와 합이 맞으면 그때 청구를 닫을 수 있습니다\n\n계속할까요?`)) return;
         pickLink = "ar"; tg = [];
       }
+    }
+    // 미수금 원장에 적는 입금인데 딱 맞는 전표가 하나뿐이면 전표 내용까지 함께 적는다
+    const sg = pickLink === "ar" && !mark ? slipSug.get(dep.id) : null;
+    if (sg && sg.slips && sg.name === name) {
+      const c = applySlipPay([{ name, deps: [curDep], pieces: slipPieces([curDep], sg.slips), all: sg.all, memo }], { ledgers, clientAR }, { setLedgers, setClientAR, setBankDeposits }).closed;
+      setOpenId(null); markJustDone([dep.id]);
+      showToast(`${fmt(dep.amount)}원 → "${name}" ${slipText(sg.slips, sg.all)} 받음 · 전표 내용을 미수금 원장에 적었습니다${c.length ? ` · ${c.map(x => x.ym).join(", ")} 장부도 입금완료` : ""}`, "success");
+      return;
     }
     if (tg.length) {
       setLedgers(prev => {
@@ -14728,7 +14745,8 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
       }
       return s && s.slips ? bySlip : ask;                          // 딱 맞는 전표가 하나가 아니면 저절로 처리하지 않는다
     }
-    return s && s.slips && !t.exact ? { ...t, hint: s } : t;
+    // 표시를 켜지 않은 거래처도 딱 맞는 전표가 하나뿐이면, 「확인」이 미수금 원장에 전표 내용까지 함께 적는다
+    return s && s.slips && !t.exact ? { client: t.client, link: "slip", slip: s, exact: null, near: null, many: 0 } : t;
   };
   const targetBase = (dep, clientName) => {
     const client = (clientName || "").trim();
@@ -14823,7 +14841,7 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
     if (!doneIds.length) { showToast("처리하지 않았습니다 — 붙일 청구가 이미 닫혔거나 금액이 바뀌었습니다. 다시 확인해 주세요"); return; }
     lastDoneRef.current = dep.id;
     markJustDone(doneIds);
-    showToast(`${fmt(dep.amount)}원 → "${t.client}" ${t.slip ? `${slipText(t.slip.slips, t.slip.all)} 받음${slipClosed.current.length ? ` · ${slipClosed.current.map(c => c.ym).join(", ")} 장부도 입금완료` : ""}` : "입금완료"}`, "success");
+    showToast(`${fmt(dep.amount)}원 → "${t.client}" ${t.slip ? `${slipText(t.slip.slips, t.slip.all)} 받음 · 전표 내용을 미수금 원장에 적었습니다${slipClosed.current.length ? ` · ${slipClosed.current.map(c => c.ym).join(", ")} 장부도 입금완료` : ""}` : "입금완료"}`, "success");
   };
   const undoLast = () => {
     const id = lastDoneRef.current;
@@ -15510,14 +15528,14 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
           </div>
         ) : (
           <div style={{ overflowX: "auto" }}>
-            <table className={"table-plain lg-dep" + (depNarrow ? " dep-narrow" : "")} style={{ width: "100%", minWidth: depNarrow ? 0 : 940, borderCollapse: "collapse", fontSize: 13 }}>
+            <table className={"table-plain lg-dep" + (depNarrow ? " dep-narrow" : "")} style={{ width: "100%", minWidth: depNarrow ? 0 : 940, tableLayout: depNarrow ? "fixed" : "auto", borderCollapse: "collapse", fontSize: 13 }}>
               {depNarrow ? (
                 <colgroup>
-                  <col style={{ width: 34 }} />
+                  <col style={{ width: 28 }} />
                   <col />
-                  <col style={{ width: 100 }} />
+                  <col style={{ width: 96 }} />
                   <col style={{ width: "33%" }} />
-                  <col style={{ width: 84 }} />
+                  <col style={{ width: 80 }} />
                 </colgroup>
               ) : (
               <colgroup>
@@ -15570,7 +15588,7 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
                                     title={peekName ? `${peekName} 매출·입금 내역 바로 보기` : "이 이름으로 거래처 내역 찾아보기"}
                                     style={{ fontWeight: 500, color: "var(--text1)", cursor: "pointer", display: "inline-flex", alignItems: "center", gap: 4, borderBottom: "1px dashed var(--border)" }}>
                                     {dep.name}
-                                    <Icon name="eye" size={12} style={{ color: "var(--text3)", flexShrink: 0 }}/>
+                                    {!depNarrow && <Icon name="eye" size={12} style={{ color: "var(--text3)", flexShrink: 0 }}/>}
                                   </div>
                                 );
                               })()}
@@ -15594,7 +15612,7 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
                                     </span>
                                   )}
                                   {strayOf(dep) ? <span data-stray-dep style={{ fontSize: 12, color: "var(--negative-text)", fontWeight: 700 }}>→ {dep.client} · {strayText(strayOf(dep))}</span>
-                                  : <span style={{ fontSize: 11, color: "var(--positive-text)", fontWeight: 500 }}>
+                                  : depNarrow ? null : <span style={{ fontSize: 11, color: "var(--positive-text)", fontWeight: 500 }}>
                                     → {dep.client} · {depLinkLabel(dep.link, true)}
                                   </span>}
                                 </div>
@@ -15614,8 +15632,8 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
                                 <td style={{ padding: "10px 12px", color: "var(--text3)", fontSize: 12 }}>
                                   {strayOf(dep) ? <span style={{ color: "var(--negative-text)", fontWeight: 600 }}>{strayText(strayOf(dep))}</span> : depLinkLabel(dep.link)}
                                 </td></>}
-                                <td style={{ padding: "8px 12px", textAlign: "center", whiteSpace: "nowrap" }}>
-                                  {(() => { const st = strayOf(dep); return st && st.row && st.row.status === "미입금" ? <button type="button" data-stray-fix onClick={() => fixStrayBill(st.ym, st.row, bankDeposits, setLedgers)} className="lg-btn lg-sm" style={{ marginRight: 6, fontWeight: 700, color: "var(--negative-text)" }}>장부 맞추기</button> : null; })()}
+                                <td style={{ padding: depNarrow ? "8px 6px 8px 0" : "8px 12px", textAlign: "center", whiteSpace: "nowrap" }}>
+                                  {(() => { const st = strayOf(dep); return st && st.row && st.row.status === "미입금" ? <button type="button" data-stray-fix onClick={() => fixStrayBill(st.ym, st.row, bankDeposits, setLedgers)} className="lg-btn lg-sm" style={{ ...(depNarrow ? { marginBottom: 6, whiteSpace: "normal" } : { marginRight: 6 }), fontWeight: 700, color: "var(--negative-text)" }}>장부 맞추기</button> : null; })()}
                                   <button onClick={() => undoDeposit(dep)} title="처리 되돌리기"
                                     className="lg-btn lg-sm" style={{ fontWeight: fresh ? 700 : 500 }}>되돌리기</button>
                                 </td>
@@ -15624,11 +15642,11 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
                               <>
                                 <td className={depNarrow ? "allow-wrap" : undefined} style={{ padding: "10px 12px" }}>
                                   <button onClick={() => isOpen ? setOpenId(null) : openProcess(dep)} title="눌러서 바꾸기"
-                                    style={{ display: "inline-flex", alignItems: "center", gap: 5, maxWidth: "100%", height: 40, minHeight: 0, boxSizing: "border-box", padding: "0 10px", borderRadius: 8, cursor: "pointer", fontFamily: "inherit", fontSize: 13, fontWeight: 600,
+                                    style={{ display: "inline-flex", alignItems: "center", gap: 5, maxWidth: "100%", ...(depNarrow ? { minHeight: 40, height: "auto", textAlign: "left" } : { height: 40, minHeight: 0 }), boxSizing: "border-box", padding: depNarrow ? "6px 8px" : "0 10px", borderRadius: 8, cursor: "pointer", fontFamily: "inherit", fontSize: 13, fontWeight: 600,
                                       border: "none", boxShadow: t.client ? "none" : "inset 0 0 0 1px var(--border)",
                                       background: t.client ? "var(--accent-tonal)" : "var(--surface)",
                                       color: t.client ? "var(--accent-strong)" : "var(--text2)" }}>
-                                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{t.client || "거래처 고르기"}</span>
+                                    <span style={depNarrow ? { whiteSpace: "normal", overflowWrap: "anywhere", lineHeight: 1.3 } : { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{t.client || "거래처 고르기"}</span>
                                     <Icon name="chevronRight" size={12} style={{ flexShrink: 0, transform: "rotate(90deg)" }}/>
                                   </button>
                                 {depNarrow ? <div style={{ fontSize: 12, marginTop: 5, lineHeight: 1.45 }}>{depLinkInfo(t, dep)}</div> : null}
@@ -15636,8 +15654,8 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
                                 {depNarrow ? null : <td style={{ padding: "10px 12px", fontSize: 12 }}>
                                   {depLinkInfo(t, dep)}
                                 </td>}
-                                <td style={{ padding: "8px 12px", textAlign: "center", whiteSpace: "nowrap" }}>
-                                  <span style={{ display: "inline-flex", gap: 4, alignItems: "center" }}>
+                                <td style={{ padding: depNarrow ? "8px 6px 8px 0" : "8px 12px", textAlign: "center", whiteSpace: "nowrap" }}>
+                                  <span style={{ display: "inline-flex", flexDirection: depNarrow ? "column" : "row", gap: 4, alignItems: "center" }}>
                                     <button onClick={() => confirmOne(dep)} disabled={!t.client} title={t.many ? "금액이 맞는 청구가 여러 개 — 눌러서 직접 고르기" : t.slip ? "이 전표들을 받은 것으로 적습니다" : t.slipOn && !t.exact ? "전표를 고르는 창 열기" : t.exact ? "청구액과 일치 — 그 달 장부를 입금완료로" : "미수금 원장에 입금으로 기록"}
                                       className={((t.exact || t.slip) && t.client ? "btn-primary " : "") + "lg-btn lg-sm"}>{t.slipOn && !t.exact && !t.slip ? "고르기" : "확인"}</button>
                                     <button onClick={() => removeDeposit(dep)} title="행 삭제" aria-label="행 삭제" className="lg-ico lg-del" style={{ width: 32 }}><Icon name="close" size={14}/></button>
@@ -15648,7 +15666,7 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
                           </tr>
                           {isOpen && !isDone && (
                             <tr className="lg-dep-open">
-                              <DepositProcessPanel key={dep.id} dep={dep}
+                              <DepositProcessPanel key={dep.id} dep={dep} span={depNarrow ? 5 : 6}
                                 clientNames={clientNames}
                                 initialClient={sugMap[dep.id] || ""}
                                 initialLink={sugMap[dep.id] ? defaultLinkFor(sugMap[dep.id], dep.amount) : "none"}
@@ -16934,6 +16952,10 @@ function LedgerTab({ ledgers, setLedgers, clientAR = {}, setClientAR, yearlyReve
         .lg-root table.lg-dep > thead > tr > th { background: transparent; text-transform: none; letter-spacing: 0; font-size: 12px; font-weight: 500; color: var(--text3); border-bottom: 1px solid var(--divider); }
         .lg-root table.lg-dep > tbody > tr > td { border-bottom: 0; background: transparent; }
         .lg-root table.lg-dep > tbody > tr:hover > td { background: transparent; }
+        .lg-root table.lg-dep.dep-narrow > tbody > tr > td:not([colspan]) { padding-left: 5px !important; padding-right: 5px !important; }   /* 접은 화면 — 오른쪽 단추가 잘리지 않게 */
+        .lg-root table.lg-dep.dep-narrow > tbody > tr > td:first-child:not([colspan]) { padding-left: 4px !important; padding-right: 2px !important; }
+        .lg-root table.lg-dep.dep-narrow > tbody > tr > td.allow-wrap { overflow-wrap: anywhere; }
+        .lg-root table.lg-dep.dep-narrow .lg-btn.lg-sm { padding: 0 10px; }
         .lg-root table.lg-dep > tbody > tr.lg-dep-open { background: var(--row-bg); }
         .lg-root table.lg-dep .lg-btn.lg-sm { padding: 0 12px; }
         .lg-seg.lg-seg2 > button { gap: 6px; }
@@ -17910,7 +17932,8 @@ function ARDetailView({ ledgers, setLedgers, clientAR, setClientAR, darkMode, fo
       if (!cur) return prev;
       const { memo: m1, ...rest0 } = editArDraft; let rest1 = rest0;
       if (reslip) { const { slips, slipRest, ...o } = rest0; rest1 = { ...o, desc: String(o.desc || "").replace(/ — [^—]*전표[^—]*$/, "") }; }
-      const nextE = { ...rest1, amount: parseFloat(editArDraft.amount), ...(String(m1 || "").trim() ? { memo: String(m1).trim().slice(0, 500) } : {}) };
+      const m2 = reslip && String(m1 || "") === String(orig.memo || "") ? String(m1 || "").split("\n").filter(x => !/^\d+\/\d+ 전표( #\S+)? · .*원$|^외 \d+장$/.test(x)).join("\n") : m1;   // 저절로 적은 전표 줄은 같이 뗀다
+      const nextE = { ...rest1, amount: parseFloat(editArDraft.amount), ...(String(m2 || "").trim() ? { memo: String(m2).trim().slice(0, 500) } : {}) };
       return { ...prev, [name]: { ...cur, entries: (cur.entries||[]).map(a => a.id === editArId ? nextE : a) } };
     });
     cancelEditAR();
