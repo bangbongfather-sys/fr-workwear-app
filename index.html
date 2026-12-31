@@ -26260,7 +26260,7 @@ const labFabId = (f) => ({ ...f, base: labArr(f.base).map(b => ({ ...b, id: Stri
 function labMerge(dst, src) {
   if (!dst || !src) return dst || src;
   const a = labFabId(src.fab || {}), b = labFabId(dst.fab || {}), by = (k) => [...a[k].filter(x => !b[k].some(y => y.id === x.id)), ...b[k]];
-  return { ...src, ...dst, since: [dst.since, src.since].filter(Boolean).sort()[0] || "", settles: [...labArr(src.settles), ...labArr(dst.settles)], fab: { ...a, ...b, base: by("base"), maps: by("maps"), moves: [...labArr(a.moves), ...labArr(b.moves)], skip: [...labArr(a.skip), ...labArr(b.skip)] } };
+  return { ...src, ...dst, since: [dst.since, src.since].filter(Boolean).sort()[0] || "", settles: [...labArr(src.settles), ...labArr(dst.settles)], months: [...labArr(src.months).filter(x => !labArr(dst.months).some(y => y.id === x.id)), ...labArr(dst.months)], fab: { ...a, ...b, base: by("base"), maps: by("maps"), moves: [...labArr(a.moves), ...labArr(b.moves)], skip: [...labArr(a.skip), ...labArr(b.skip)] } };
 }
 const labBase = (n) => { const t = String(n || "").trim(), m = t.match(/^(.*?(?:임가공|공임))/); return m && m[1].length > 2 && !/^공임비?$/.test(m[1]) ? m[1] : t; };
 const labIs = (r) => /임가공|공임/.test(String((r && r.materialName) || ""));
@@ -26286,12 +26286,12 @@ function labGroups(rows) {
 }
 // 정산에 들어갈 줄 고르기 — 이미 확정한 정산에 들어간 줄(used)은 뺀다.
 //   late = 시작일보다 앞선 날짜인데 아직 정산 안 한 줄. 정산을 처음 시작한 날(since)부터 찾고, 그 전에 주문했어도 뒤에 받았으면 넣는다.
-function labPick(mine, used, since, from, to) {
+function labPick(mine, used, since, from, to, paidBy = () => false) {
   const inRange = (r) => (r.date || "") >= from && (r.date || "") <= to, free = (r) => labDone(r) && !used.has(String(r.id)), start = since && since < from ? since : from;
   return {
     rows: mine.filter(r => free(r) && inRange(r)).sort((a, b) => String(a.date).localeCompare(String(b.date))),
     usedN: mine.filter(r => labDone(r) && inRange(r) && used.has(String(r.id))).length,
-    late: mine.filter(r => free(r) && (r.date || "") < from && labGot(r) >= start && labGot(r) <= to),
+    late: mine.filter(r => free(r) && (r.date || "") < from && labGot(r) >= start && labGot(r) <= to && !paidBy(labGot(r))),
     wait: mine.filter(r => !labDone(r) && inRange(r)),
   };
 }
@@ -26353,16 +26353,130 @@ function labFabric({ mine, fab, products, laborItems, since }) {
 }
 const labCode = (s) => { const m = String(s || "").toUpperCase().match(/[A-Z]{2,3}\d{5,8}/); return m ? m[0] : ""; };
 
-function LaborSettleView({ supplier, fabricIntakes, payables, setPayables, products = [], laborItems = [], materials = [] }) {
+// ── 월별 정산표: 입고 내역 날짜 메모(「여기까지 7월분 결제」)를 달마다의 정산 구간으로 읽는다 ──
+//   구간 끝 = 메모를 단 매입일, 시작 = 앞 메모의 다음 날(메모에 「7/10~8/7」이 있으면 그대로).
+//   창고료·차감·입금액이 메모에 있으면 함께 읽고, 일정(할 일)에 적은 공장 결제는 금액과 날짜를 참고로만 붙인다.
+const labYm = (date, m) => `${Number(date.slice(0, 4)) - (m > Number(date.slice(5, 7)) ? 1 : 0)}-${String(m).padStart(2, "0")}`;
+const labYmAdd = (ym, n) => { const d = new Date(ym + "-01T00:00Z"); d.setUTCMonth(d.getUTCMonth() + n); return d.toISOString().slice(0, 7); };
+const labAddDays = (ymd, n) => { const d = new Date(ymd + "T00:00Z"); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+function labMemoRead(text, date) {
+  const t = String(text || ""), num = (s) => Number(String(s).replace(/,/g, "")) || 0, out = {};
+  const m = t.match(/(\d{1,2})\s*월\s*(?:치|분)?\s*(?:임가공|공임|대금|결제)/); if (m && +m[1] >= 1 && +m[1] <= 12 && /결제|송금|입금/.test(t)) out.ym = labYm(date, +m[1]);
+  const r = t.match(/(\d{1,2})\/(\d{1,2})\s*[~–-]\s*(\d{1,2})\/(\d{1,2})/);
+  if (r) { const day = (a, b) => labYm(date, +a) + "-" + String(+b).padStart(2, "0"); out.from = day(r[1], r[2]); out.to = day(r[3], r[4]); }
+  const w = t.match(/([가-힣]*창고)(?:료|비)?\s*([\d,]{4,})/), c = t.match(/([\d,]+)\s*(만)?\s*원\s*(?:을|를)?\s*차감/);
+  out.extras = [...(w ? [{ name: w[1], kind: "taxed", amount: num(w[2]) }] : []), ...(c ? [{ name: "차감", kind: "cut", amount: num(c[1]) * (c[2] ? 10000 : 1) }] : [])];
+  const p = t.match(/([\d,]{7,})\s*원\s*(?:을|를)?\s*(?:입금|송금|결제|이체)/); if (p) out.paid = num(p[1]);
+  return out;
+}
+function labMemoMonths(memos, supplier, todos) {
+  const list = Object.entries(memos || {}).map(([k, v]) => { const i = k.indexOf("|"); return { date: k.slice(0, i), sup: k.slice(i + 1), memo: String(v || "") }; })
+    .filter(x => /^\d{4}-\d{2}-\d{2}$/.test(x.date) && payablesNameMatch(x.sup, supplier)).map(x => ({ ...x, ...labMemoRead(x.memo, x.date) })).filter(x => x.ym).sort((a, b) => a.date.localeCompare(b.date));
+  const names = String(supplier || "").split(/[()\s]+/).filter(x => x.length >= 2);
+  const pays = (todos || []).filter(t => t && t.date && /결제|송금|입금/.test(t.text || "") && !/내역|확인|요청|예정/.test(t.text) && (/대금|공임|임가공/.test(t.text) || /\d\s*월\s*(치|분)/.test(t.text)) && (names.some(n => t.text.includes(n)) || (/공장/.test(supplier) && /공장/.test(t.text)))).map(t => {
+    const named = names.some(n => t.text.includes(n)), r = labMemoRead(t.text + "\n" + (t.memo || ""), t.date), a = t.text.match(/([\d,]{7,})\s*원/), b = t.text.match(/(\d[\d,]*)\s*만\s*원/);
+    return { ...r, date: t.date, text: t.text, named, extras: named ? r.extras : [], from: named ? r.from : "", paid: a ? Number(a[1].replace(/,/g, "")) : 0, about: !a && b ? Number(b[1].replace(/,/g, "")) * 10000 : 0 };
+  });
+  const out = [];
+  list.forEach(x => {
+    const todo = pays.find(p => p.ym === x.ym && p.named) || {}, prev = out[out.length - 1], next = prev ? labNextDay(prev.to) : "", explicit = x.from || todo.from || "";
+    let from = explicit || next || x.ym + "-01", label = "";
+    if (prev && from <= prev.to) from = next;
+    if (prev && labYmAdd(prev.ym, 1) < x.ym) {
+      // 사이 달에 메모가 없다 — 이 달의 시작일을 알면 그 앞을 빠진 달로, 모르면 한데 묶어 보인다
+      const miss = labYmAdd(prev.ym, 1), one = labYmAdd(miss, 1) === x.ym;
+      if (from > next && one) out.push({ ym: miss, from: next, to: labAddDays(from, -1), noMemo: true, extras: [], memo: "" });
+      else { from = next; label = `${Number(miss.slice(5))}~${Number(x.ym.slice(5))}월`; }
+    }
+    if (from > x.date) from = x.date;
+    out.push({ ym: x.ym, label, from, to: x.date, memo: x.memo, extras: x.extras.length ? x.extras : todo.extras || [], paid: x.paid || 0 });
+  });
+  return { months: out, pays, end: list.length ? list[list.length - 1].date : "" };
+}
+// 메모로 이미 결제한 날인가 — 확정한 정산이 있는 구간은 정산 기록이 더 정확하므로 그쪽을 따른다
+const labPaidBy = (months, settles) => (date) => months.some(m => !m.noMemo && date >= m.from && date <= m.to && !settles.some(s => s.from <= m.to && s.to >= m.from));
+const labLump = (r) => { const m = String(r.materialName || "").trim().match(/^(\d{1,2})\s*월\s*(?:임가공|공임)/); return m && +m[1] >= 1 && +m[1] <= 12 ? +m[1] : 0; };
+function labMonthRows({ mine, settles, memo, edits, today }) {
+  const done = mine.filter(labDone), rows = [], left = settles.slice();
+  done.filter(labLump).forEach(r => rows.push({ ym: labYm(r.date, labLump(r)), from: "", to: r.date, lump: true, list: [r], groups: [], labor: 0, extras: [], tax: 0, total: labAmt(r), memo: "" }));
+  const build = (b, list, s) => {
+    const e = labArr(edits).find(x => x.id === b.ym) || {}, ex = s ? labArr(s.extras) : [...(e.wh !== undefined && e.wh !== "" ? [{ name: "창고료", kind: "taxed", amount: invNum(e.wh) }] : b.extras.filter(x => x.kind === "taxed")), ...(e.cut !== undefined && e.cut !== "" ? [{ name: "차감", kind: "cut", amount: invNum(e.cut) }] : b.extras.filter(x => x.kind === "cut"))].filter(x => x.amount);
+    const labor = s ? invNum(s.labor) : labSum(list), t = labTotal(labor, ex, s ? s.vat !== false : true);
+    rows.push({ ...b, s, list, groups: s ? labArr(s.groups) : labGroups(list), labor, extras: ex, tax: t.tax, total: s ? invNum(s.total) : t.total });
+  };
+  const inR = (b) => done.filter(r => !labLump(r) && r.date >= b.from && r.date <= b.to);
+  memo.months.forEach(b => { const i = left.findIndex(s => s.from <= b.to && s.to >= b.from), s = i >= 0 ? left.splice(i, 1)[0] : null; build(s ? { ...b, from: s.from, to: s.to } : b, s ? done.filter(r => labArr(s.ids).map(String).includes(String(r.id))) : inR(b), s); });
+  left.forEach(s => build({ ym: Number(s.to.slice(8)) >= 15 ? s.to.slice(0, 7) : labYmAdd(s.to.slice(0, 7), -1), from: s.from, to: s.to, extras: [], memo: "" }, done.filter(r => labArr(s.ids).map(String).includes(String(r.id))), s));
+  const end = rows.filter(r => !r.lump).reduce((a, r) => r.to > a ? r.to : a, "");
+  if (end && end < today) { const b = { from: labNextDay(end), to: today, extras: [], memo: "", open: true }, list = inR(b); if (list.length) build({ ...b, ym: labYmAdd(rows.reduce((a, r) => r.ym > a ? r.ym : a, ""), 1) }, list, null); }
+  rows.forEach(r => {
+    const e = labArr(edits).find(x => x.id === r.ym) || {}, p = memo.pays.filter(x => x.ym ? x.ym === r.ym : r.to && !r.open && x.date >= r.to && x.date <= labAddDays(r.to, 14)), t = p.find(x => x.paid) || p[0] || null;
+    r.todo = t; r.paid = invNum(e.paid) || (r.s && r.s.paidDate ? invNum(r.s.total) : 0) || r.paid || (t && t.paid) || 0;
+    r.about = r.paid ? 0 : (t && t.about) || 0; r.paidDate = e.paidDate || (r.s && r.s.paidDate) || (t && t.date) || "";
+    r.settled = !!r.paid || !!r.about || (!r.open && !!(r.memo || t || r.paidDate)); r.edit = e;
+  });
+  return rows.sort((a, b) => a.ym.localeCompare(b.ym) || a.to.localeCompare(b.to));
+}
+function LaborMonths({ supplier, rows, onEdit, onPrint }) {
+  const years = Array.from(new Set(rows.map(r => r.ym.slice(0, 4)))).sort().reverse(), [year, setYear] = useState(""), [open, setOpen] = useState(null);
+  const y = years.includes(year) ? year : years[0], shown = rows.filter(r => r.ym.slice(0, 4) === y), won = (n) => Math.round(n).toLocaleString(), md = (s) => s ? `${Number(s.slice(5, 7))}/${Number(s.slice(8))}` : "";
+  const name = (r) => r.label || Number(r.ym.slice(5)) + "월", man = (n) => n % 10000 ? won(n) : (n / 10000).toLocaleString() + "만";
+  const ex = (r) => r.extras.map(x => `${x.name}\u00a0${x.kind === "cut" || x.kind === "cutv" ? "−" : "+"}${man(Math.abs(invNum(x.amount)))}`).join(" · ");
+  const gap = (r) => r.paid ? Math.round(r.paid - r.total) : r.about && Math.abs(r.about - r.total) >= 1000000 ? r.about - r.total : 0;
+  const pay = (r) => r.paid ? won(r.paid) : r.about ? "약 " + man(r.about) : r.open ? "진행 중" : r.settled ? "결제함" : "기록 없음";
+  const paySub = (r) => { const g = gap(r), d = r.paidDate ? md(r.paidDate) + " " : ""; return r.open ? "" : r.paid || r.about ? d + (g ? `${r.about ? "약 " : ""}${r.about ? man(Math.round(Math.abs(g) / 10000) * 10000) : won(Math.abs(g))} ${g > 0 ? "더 보냄" : "덜 보냄"}` : r.about ? "" : r.lump ? "" : "계산과 같음") : r.settled ? d + "금액 메모 없음" : "메모 없음"; };
+  const total = shown.reduce((a, r) => a + r.total, 0), labor = shown.reduce((a, r) => a + r.labor, 0);
+  const print = () => { const td = "padding:6px;border-bottom:1px solid #ddd;vertical-align:top;", th = "padding:6px;text-align:left;border-bottom:2px solid #222;font-size:10.5px;", R = "text-align:right;white-space:nowrap;";
+    frwPrintSheet(`<div style="font-size:11px;line-height:1.45;"><div style="border-bottom:2.5px solid #222;padding-bottom:8px;margin-bottom:10px;"><div style="font-size:19px;font-weight:800;">${y}년 월별 공임 정산</div><div style="color:#555;">${frwEsc(supplier)} · ${frwPrintStamp()} 인쇄</div></div>
+      <table><thead><tr><th style="${th}">월</th><th style="${th}">기간</th><th style="${th}${R}">공임</th><th style="${th}">창고료·차감</th><th style="${th}${R}">부가세</th><th style="${th}${R}">보낼 돈</th><th style="${th}${R}">결제</th><th style="${th}">메모</th></tr></thead><tbody>${shown.map(r => `<tr><td style="${td}font-weight:700;">${name(r)}</td><td style="${td}white-space:nowrap;">${r.lump ? "한 줄 입력" : `${md(r.from)}~${md(r.to)}`}</td><td style="${td}${R}">${r.lump ? "" : won(r.labor)}</td><td style="${td}">${frwEsc(ex(r))}</td><td style="${td}${R}">${r.lump ? "" : won(r.tax)}</td><td style="${td}${R}font-weight:700;">${won(r.total)}</td><td style="${td}${R}">${pay(r)}<div style="color:#666;">${paySub(r)}</div></td><td style="${td}">${frwEsc(r.memo || (r.todo && r.todo.text) || "")}</td></tr>`).join("")}<tr><td style="${td}font-weight:800;" colspan="2">합계</td><td style="${td}${R}font-weight:800;">${won(labor)}</td><td style="${td}" colspan="2"></td><td style="${td}${R}font-weight:800;">${won(total)}</td><td style="${td}" colspan="2"></td></tr></tbody></table></div>`, { title: `월별 공임 정산 ${supplier} ${y}` }); };
+  const td = { padding: "9px 6px", fontSize: 13, borderTop: "1px solid var(--divider)", color: "var(--text1)", verticalAlign: "top", fontVariantNumeric: "tabular-nums" }, tr = { ...td, textAlign: "right", whiteSpace: "nowrap" }, th = { padding: "6px", fontSize: 12, fontWeight: 600, color: "var(--text3)", textAlign: "left", whiteSpace: "nowrap" }, sm = { fontSize: 11, color: "var(--text3)", lineHeight: 1.4, whiteSpace: "normal", wordBreak: "keep-all" };
+  const btn = { minHeight: 34, padding: "0 12px", borderRadius: 8, border: "1px solid var(--border)", background: "transparent", color: "var(--text2)", fontSize: 13, fontWeight: 600, fontFamily: "inherit", cursor: "pointer" };
+  const field = (r, k, t, type) => <label style={{ ...sm, display: "flex", flexDirection: "column", gap: 3, flex: "1 1 120px", minWidth: 0 }}>{t}<input type={type || "number"} inputMode={type ? undefined : "numeric"} min="0" value={r.edit[k] ?? ""} placeholder={k === "wh" ? String(((r.extras.find(x => x.kind === "taxed")) || {}).amount || "") : k === "cut" ? String(((r.extras.find(x => x.kind === "cut")) || {}).amount || "") : k === "paid" && r.paid ? String(r.paid) : ""} onChange={e => onEdit(r.ym, { [k]: e.target.value })} style={{ width: "100%", minWidth: 0, textAlign: type ? "left" : "right" }}/></label>;
+  return (
+    <div className="card lab-side" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10, flexWrap: "wrap" }}>
+        <div style={{ flex: "1 1 200px" }}><div style={{ fontSize: 15, fontWeight: 700, color: "var(--text1)" }}>월별 정산표</div><div style={{ fontSize: 12, color: "var(--text3)", lineHeight: 1.5 }}>입고 내역에 적은 「몇 월치 결제」 메모로 기간을 나눴어요. 달을 누르면 품목과 메모가 나와요.</div></div>
+        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>{years.length > 1 && <select value={y} onChange={e => setYear(e.target.value)} aria-label="연도">{years.map(v => <option key={v} value={v}>{v}년</option>)}</select>}{rows.length > 0 && <button type="button" style={btn} onClick={print}>인쇄</button>}</div>
+      </div>
+      {!shown.length ? <div style={{ ...sm, fontSize: 12, padding: "18px 0", textAlign: "center" }}>입고 내역의 날짜 메모에 「여기까지 7월분 결제」처럼 적으면 여기에 달별로 정리돼요</div> : <div style={{ overflowX: "auto" }}><table style={{ width: "100%", minWidth: 0, display: "table", borderCollapse: "collapse" }}>
+        <thead><tr><th style={th}>월</th><th style={{ ...th, textAlign: "right" }}>공임</th><th style={{ ...th, textAlign: "right" }}>보낼 돈</th><th style={{ ...th, textAlign: "right" }}>결제</th></tr></thead>
+        <tbody>{shown.map((r, i) => { const k = r.ym + i, on = open === k, g = gap(r); return <React.Fragment key={k}>
+          <tr onClick={() => setOpen(on ? null : k)} style={{ cursor: "pointer" }}>
+            <td style={td}><button type="button" aria-expanded={on} style={{ display: "block", minHeight: 0, minWidth: 0, background: "none", border: "none", padding: 0, font: "inherit", fontWeight: 700, color: "inherit", cursor: "pointer" }}>{name(r)}</button><div style={sm}>{r.lump ? "한 줄 입력" : `${md(r.from)}~${md(r.to)}`}</div></td>
+            <td style={tr}>{r.lump ? "" : won(r.labor)}<div style={sm}>{ex(r)}</div></td>
+            <td style={{ ...tr, fontWeight: 700 }}>{won(r.total)}</td>
+            <td style={{ ...tr, color: r.open ? "var(--text3)" : r.settled ? "var(--text1)" : "var(--warning-text)" }}>{pay(r)}<div style={{ ...sm, color: g ? "var(--warning-text)" : r.paid && !r.lump ? "var(--positive-text)" : "var(--text3)" }}>{paySub(r)}</div></td>
+          </tr>
+          {on && <tr><td colSpan={4} style={{ padding: "4px 6px 14px" }}><div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {r.memo && <div className="inv-warn" style={{ whiteSpace: "pre-wrap" }}>입고 메모: {r.memo}</div>}
+            {r.todo && <div style={{ fontSize: 12, color: "var(--text2)" }}>일정 {md(r.todo.date)}: {r.todo.text}</div>}
+            {r.noMemo && <div style={{ fontSize: 12, color: "var(--text2)" }}>이 달은 결제 메모가 없어서 앞뒤 달 사이 기간으로 계산했어요.</div>}
+            {r.lump ? <div style={{ fontSize: 12, color: "var(--text2)" }}>매입 현황에 한 줄로 적은 금액 그대로예요. 부가세가 들어 있는지는 알 수 없어요.</div> : <>
+              {r.groups.map(q => <div key={q.name + q.price} style={{ display: "flex", justifyContent: "space-between", gap: 10, fontSize: 12, color: "var(--text2)", fontVariantNumeric: "tabular-nums" }}><span>{q.name} {q.qty.toLocaleString()}벌 × {won(q.price)}</span><span style={{ whiteSpace: "nowrap" }}>{won(q.amount)}</span></div>)}
+              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "var(--text2)", fontVariantNumeric: "tabular-nums" }}><span>부가세</span><span>{won(r.tax)}</span></div></>}
+            {!r.open && <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>{!r.lump && !r.s && field(r, "wh", "창고료")}{!r.lump && !r.s && field(r, "cut", "차감액")}{field(r, "paid", "실제로 보낸 돈")}{field(r, "paidDate", "보낸 날", "date")}</div>}
+            {!r.lump && <button type="button" style={{ ...btn, alignSelf: "flex-start" }} onClick={() => onPrint(r)}>{name(r)} 정산서 인쇄</button>}
+          </div></td></tr>}
+        </React.Fragment>; })}
+        <tr><td style={{ ...td, fontWeight: 700 }}>합계</td><td style={{ ...tr, fontWeight: 700 }}>{won(labor)}</td><td style={{ ...tr, fontWeight: 700 }}>{won(total)}</td><td style={td}></td></tr></tbody></table></div>}
+      {shown.some(r => r.lump) && <div style={sm}>「한 줄 입력」 달은 품목 없이 금액만 적혀 있어서 공임 합계에는 넣지 않았어요.</div>}
+    </div>
+  );
+}
+
+function LaborSettleView({ supplier, fabricIntakes, payables, setPayables, products = [], laborItems = [], materials = [], dateMemos = {}, todos = [] }) {
   const cfg = labStore(payables)[supplier] || {}, settles = labArr(cfg.settles).slice().sort((a, b) => String(b.to || "").localeCompare(String(a.to || ""))), fab = cfg.fab || {};
   const today = kstTodayYmd(), won = (n) => Math.round(n).toLocaleString(), yd = (n) => (Math.round(n * 10) / 10).toLocaleString();
   const mine = React.useMemo(() => labMine(fabricIntakes, supplier), [fabricIntakes, supplier]);
   const used = React.useMemo(() => labUsed(payables), [payables]);
+  const memo = React.useMemo(() => labMemoMonths(dateMemos, supplier, todos), [dateMemos, supplier, todos]);
+  const paidBy = labPaidBy(memo.months, settles), lastEnd = [settles[0] ? settles[0].to : "", memo.end].sort()[1];   // 정산이든 메모든 마지막으로 결제한 날
+  const monthRows = React.useMemo(() => labMonthRows({ mine, settles, memo, edits: cfg.months, today }), [mine, payables, memo, today]);
   const persist = (fn) => setPayables(prev => { const L = labStore(prev), c = L[supplier] || {}; return { ...(prev || {}), [LAB_KEY]: { ...L, [supplier]: { ...c, ...fn(c) } } }; });
   const fresh = () => {
     const last = settles[0];
     const d = new Date(today + "T00:00Z"); d.setUTCDate(1); d.setUTCMonth(d.getUTCMonth() - (Number(today.slice(8)) <= 12 ? 1 : 0));
-    const from = last ? labNextDay(last.to) : d.toISOString().slice(0, 10);
+    const from = lastEnd ? labNextDay(lastEnd) : d.toISOString().slice(0, 10);
     const names = last && labArr(last.extras).length ? labArr(last.extras).map(x => ({ name: x.name, kind: x.kind })) : [{ name: "창고료", kind: "taxed" }, { name: "차감액", kind: "cut" }];
     return { from, to: from > today ? from : today, extras: names.map(x => ({ id: uid(), ...x, amount: "" })), vat: last ? last.vat !== false : true, claim: "", late: false };
   };
@@ -26370,16 +26484,16 @@ function LaborSettleView({ supplier, fabricIntakes, payables, setPayables, produ
   const [d, setD] = useState(draftOf);
   const put = (patch) => setD(x => { const n = { ...x, ...patch }; save(draftKey, { ...(load(draftKey, {}) || {}), [supplier]: n }); return n; });
   // 다른 기기에서 확정한 정산이 늦게 도착하면 — 옛 초안의 창고료·차감액이 다음 정산에 또 붙지 않게 새로 시작한다
-  const lastKey = settles[0] ? settles[0].id + "|" + settles[0].to : "";
+  const lastKey = (settles[0] ? settles[0].id + "|" + settles[0].to : "") + "|" + memo.end;
   useEffect(() => {
-    if (!settles[0]) return;
+    if (!lastEnd) return;
     const all = load(draftKey, {}) || {}, mineDraft = all[supplier];
-    if (mineDraft && d.from > settles[0].to) return;
+    if (mineDraft && !(settles[0] && d.from <= settles[0].to)) return;
     if (mineDraft) { delete all[supplier]; save(draftKey, all); showToast("확정한 정산이 있어서 그다음 날부터 새로 시작해요"); }
     setD(fresh());
   }, [lastKey]);
   const [openLines, setOpenLines] = useState(false), [openId, setOpenId] = useState(null), [showChecks, setShowChecks] = useState(false);
-  const pick = labPick(mine, used, cfg.since || "", d.from, d.to), rows = d.late ? [...pick.late, ...pick.rows] : pick.rows;
+  const pick = labPick(mine, used, cfg.since || "", d.from, d.to, paidBy), rows = d.late ? [...pick.late, ...pick.rows] : pick.rows;
   const labor = labSum(rows), sum = labTotal(labor, d.extras, d.vat), groups = labGroups(rows), checks = labChecks(rows, mine);
   const claim = invNum(String(d.claim).replace(/[^\d.-]/g, "")), gap = claim ? Math.round(claim - sum.total) : 0;
   // 차이가 한 줄 금액과 똑같으면 그 줄이 범인일 가능성이 크다
@@ -26391,14 +26505,14 @@ function LaborSettleView({ supplier, fabricIntakes, payables, setPayables, produ
     if (!d.from || !d.to || d.from > d.to) { showToast("기간을 확인해 주세요"); return; }
     if (!rows.length) { showToast("이 기간에 정산할 입고가 없어요"); return; }
     if (settles.some(s => d.from <= s.to && d.to >= s.from) && !window.confirm("이미 확정한 정산과 기간이 겹쳐요. 그때 들어간 줄은 빼고 계산했어요. 계속할까요?")) return;
-    const ask = [gap ? `· 공장이 청구한 돈과 ${won(Math.abs(gap))}원 달라요` : "", checks.length ? `· 확인할 줄이 ${checks.length}개 있어요` : "", !d.late && pick.late.length ? `· 아직 정산하지 않은 앞 날짜 입고 ${pick.late.length}줄은 넣지 않았어요` : ""].filter(Boolean);
+    const ask = [rows.some(r => paidBy(r.date)) ? "· 메모에 이미 결제했다고 적힌 입고가 들어 있어요" : "", gap ? `· 공장이 청구한 돈과 ${won(Math.abs(gap))}원 달라요` : "", checks.length ? `· 확인할 줄이 ${checks.length}개 있어요` : "", !d.late && pick.late.length ? `· 아직 정산하지 않은 앞 날짜 입고 ${pick.late.length}줄은 넣지 않았어요` : ""].filter(Boolean);
     if (!window.confirm(`${d.from} ~ ${d.to}\n보낼 돈 ${won(sum.total)}원으로 확정할까요?${ask.length ? "\n\n" + ask.join("\n") : ""}`)) return;
     const s = { id: uid(), from: d.from, to: d.to, ids: rows.map(r => String(r.id)), groups, labor, extras: d.extras.filter(x => invNum(x.amount)).map(x => ({ id: x.id, name: x.name || "", kind: x.kind, amount: Math.round(Math.abs(invNum(x.amount))) })), vat: !!d.vat, supply: sum.supply, tax: sum.tax, total: sum.total, claim: claim || 0, at: new Date().toISOString(), paidDate: "" };
     // 그사이 같은 줄이 다른 정산에 들어갔으면 넣지 않는다
     if (rows.some(r => used.has(String(r.id)))) { showToast("이미 정산한 줄이 있어요. 화면을 다시 열어 주세요"); return; }
     persist(c => { const ids = new Set(s.ids); return labArr(c.settles).some(x => labArr(x.ids).some(id => ids.has(String(id)))) ? {} : { settles: [...labArr(c.settles), s], since: [c.since, s.from].filter(Boolean).sort()[0] }; });
     const all = load(draftKey, {}) || {}; delete all[supplier]; save(draftKey, all);
-    const from = labNextDay(s.to);
+    const from = labNextDay([s.to, lastEnd].sort()[1]);
     setD({ from, to: from > today ? from : today, extras: s.extras.length ? s.extras.map(x => ({ id: uid(), name: x.name, kind: x.kind, amount: "" })) : d.extras.map(x => ({ ...x, id: uid(), amount: "" })), vat: s.vat, claim: "", late: false });
     setOpenId(s.id);
     showToast(`공임 정산을 확정했어요 — ${won(s.total)}원`, "success");
@@ -26463,9 +26577,9 @@ function LaborSettleView({ supplier, fabricIntakes, payables, setPayables, produ
 
   // 폭을 묶는다 — 넓은 화면에서 이름과 금액이 멀어지면 줄을 잘못 읽는다
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14, width: "100%", maxWidth: 760 }}>
+    <div className="lab-wrap"><style>{`.lab-wrap{container-type:inline-size;width:100%}.lab-grid{display:grid;gap:14px;align-items:start;grid-template-columns:minmax(0,760px)}@container (min-width:900px){.lab-grid{grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);max-width:1400px;grid-template-rows:auto auto auto 1fr}.lab-grid>.card{grid-column:1;min-width:0}.lab-grid>.lab-side{grid-column:2;grid-row:1/5}}`}</style><div className="lab-grid">
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-        <div><div style={h}>이번 공임 정산</div><div style={sub}>송장 사진으로 넣은 입고가 자동으로 쌓입니다. 추가금과 차감액만 넣고 확정하세요.{!settles.length ? " 처음 한 번은 시작일을 「지난번 송금한 범위 다음 날」로 맞춰 주세요." : ""}</div></div>
+        <div><div style={h}>이번 공임 정산</div><div style={sub}>송장 사진으로 넣은 입고가 자동으로 쌓입니다. 추가금과 차감액만 넣고 확정하세요.{!lastEnd ? " 처음 한 번은 시작일을 「지난번 송금한 범위 다음 날」로 맞춰 주세요." : ""}</div></div>
         <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
           <div><label className="po-label">시작일</label><input type="date" value={d.from} onChange={e => e.target.value && put({ from: e.target.value })}/></div>
           <div><label className="po-label">마지막 날</label><input type="date" value={d.to} onChange={e => e.target.value && put({ to: e.target.value })}/></div>
@@ -26473,6 +26587,7 @@ function LaborSettleView({ supplier, fabricIntakes, payables, setPayables, produ
           <button type="button" style={btn} onClick={() => put({ to: today })}>오늘까지</button>
         </div>
         {d.from > d.to && <div className="inv-warn">시작일이 마지막 날보다 뒤예요.</div>}
+        {rows.some(r => paidBy(r.date)) && <div className="inv-warn">{memo.months.filter(m => !m.noMemo && m.from <= d.to && m.to >= d.from).map(m => m.label || Number(m.ym.slice(5)) + "월").join("·")}치는 입고 메모에 이미 결제했다고 적혀 있어요. 두 번 보내지 않게 기간을 확인해 주세요.</div>}
         {pick.usedN > 0 && <div className="inv-warn">이 기간의 {pick.usedN}줄은 이미 확정한 정산에 들어 있어서 뺐어요.</div>}
         {pick.wait.length > 0 && <div className="inv-warn">아직 입고완료가 아닌 줄 {pick.wait.length}개는 넣지 않았어요.</div>}
         {pick.late.length > 0 && <label className="inv-warn" style={{ display: "flex", gap: 8, alignItems: "center", cursor: "pointer" }}><input type="checkbox" checked={!!d.late} onChange={e => put({ late: e.target.checked })} style={{ width: 18, height: 18, flexShrink: 0 }}/><span>시작일보다 앞선 날짜인데 아직 정산하지 않은 입고 {pick.late.length}줄, {won(labSum(pick.late))}원이 있어요. 이번에 함께 넣기</span></label>}
@@ -26510,6 +26625,8 @@ function LaborSettleView({ supplier, fabricIntakes, payables, setPayables, produ
           <button type="button" style={btn} disabled={!rows.length} onClick={() => print({ from: d.from, to: d.to, groups, labor, extras: d.extras, tax: sum.tax, total: sum.total }, rows)}>인쇄</button>
         </div>
       </div>
+
+      <LaborMonths supplier={supplier} rows={monthRows} onPrint={r => print({ from: r.from, to: r.to, groups: r.groups, labor: r.labor, extras: r.extras, tax: r.tax, total: r.total, at: r.open ? "" : "1" }, r.list)} onEdit={(ym, patch) => persist(c => { const l = labArr(c.months), o = l.find(x => x.id === ym) || { id: ym }; return { months: [...l.filter(x => x.id !== ym), { ...o, ...patch }] }; })}/>
 
       {settles.length > 0 && <div className="card" style={{ display: "flex", flexDirection: "column", gap: 4 }}>
         <div style={h}>확정한 정산</div>
@@ -26578,11 +26695,11 @@ function LaborSettleView({ supplier, fabricIntakes, payables, setPayables, produ
           </div>
         </div>}
       </div>
-    </div>
+    </div></div>
   );
 }
 
-function InventoryTab({ fabricIntakes, setFabricIntakes, purchaseOrders = [], setPurchaseOrders, materials, laborItems = [], purchaseSubTabs = [], setPurchaseSubTabs, purchaseDateMemos = {}, setPurchaseDateMemos, focusSupplier = null, clearFocusSupplier, darkMode, apiKey = "", payables = {}, setPayables, cashFlows = [], products = [] }) {
+function InventoryTab({ fabricIntakes, setFabricIntakes, purchaseOrders = [], setPurchaseOrders, materials, laborItems = [], purchaseSubTabs = [], setPurchaseSubTabs, purchaseDateMemos = {}, setPurchaseDateMemos, focusSupplier = null, clearFocusSupplier, darkMode, apiKey = "", payables = {}, setPayables, cashFlows = [], products = [], todos = [] }) {
   // 매입 서브탭: "dashboard" (종합 대시보드) | "all" (전체) | supplier name | "summary" (총합계)
   // 다른 메인 탭 갔다 와도(컴포넌트 unmount) 보던 거래처 탭 유지 — localStorage에 저장.
   // 저장된 거래처 탭이 삭제된 경우엔 dashboard로 폴백.
@@ -26910,7 +27027,7 @@ function InventoryTab({ fabricIntakes, setFabricIntakes, purchaseOrders = [], se
           const sups = Array.from(new Set(fabricIntakes.map(r => (r.supplier || "").trim()).filter(Boolean))).sort((a, b) => a.localeCompare(b, "ko"));
           const cur = activeSubTab !== "dashboard" && activeSubTab !== "all" && activeSubTab !== "summary" ? activeSubTab : "";
           return <InvoiceIntakeModal onClose={()=>setInvoiceOpen(false)} onDone={(sup)=>{ const n = invPickSup(sup, purchaseSubTabs.map(x => x.name)), t = n && purchaseSubTabs.find(x => x.name === n); setActiveSubTab(t ? t.name : "all"); if (t) { setSupplierView("list"); save("frw_purchase_supplier_view", "list"); } }}
-            fabricIntakes={fabricIntakes} setFabricIntakes={setFabricIntakes} purchaseOrders={purchaseOrders} setPurchaseOrders={setPurchaseOrders} supplierOptions={sups} campusUrl={ocrServer === false ? NJ_CAMPUS_URL : ""} defaultSupplier={invoiceOpen === "dash" ? "" : cur} laborItems={laborItems} payables={payables}/>;
+            fabricIntakes={fabricIntakes} setFabricIntakes={setFabricIntakes} purchaseOrders={purchaseOrders} setPurchaseOrders={setPurchaseOrders} supplierOptions={sups} campusUrl={ocrServer === false ? NJ_CAMPUS_URL : ""} defaultSupplier={invoiceOpen === "dash" ? "" : cur} laborItems={laborItems} payables={payables} dateMemos={purchaseDateMemos}/>;
         })()}
         </div>
       </div>
@@ -26935,7 +27052,7 @@ function InventoryTab({ fabricIntakes, setFabricIntakes, purchaseOrders = [], se
                     }}>{label}</button>
                   ))}
                 </div>
-                {supView === "labor" ? <LaborSettleView key={activeSubTab} supplier={activeSubTab} fabricIntakes={fabricIntakes} payables={payables} setPayables={setPayables} products={products} laborItems={laborItems} materials={materials}/> : supView === "payables"
+                {supView === "labor" ? <LaborSettleView key={activeSubTab} supplier={activeSubTab} fabricIntakes={fabricIntakes} payables={payables} setPayables={setPayables} products={products} laborItems={laborItems} materials={materials} dateMemos={purchaseDateMemos} todos={todos}/> : supView === "payables"
                   ? <PayablesView supplier={activeSubTab} fabricIntakes={fabricIntakes} setFabricIntakes={setFabricIntakes} payables={payables} setPayables={setPayables} darkMode={darkMode} />
                   : <PurchaseListView fabricIntakes={fabricIntakes} setFabricIntakes={setFabricIntakes} purchaseOrders={purchaseOrders} setPurchaseOrders={setPurchaseOrders} materials={materials} laborItems={laborItems} purchaseDateMemos={purchaseDateMemos} setPurchaseDateMemos={setPurchaseDateMemos} darkMode={darkMode} filterSupplier={activeSubTab} apiKey={apiKey} purchaseSubTabs={purchaseSubTabs} setPurchaseSubTabs={setPurchaseSubTabs} />}
               </div>
@@ -27437,7 +27554,7 @@ function invApply(prev, lines, { supplier, date, po, linkOf }) {
   }
   return { next, receipts, count };
 }
-function InvoiceIntakeModal({ onClose, onDone, fabricIntakes = [], setFabricIntakes, purchaseOrders = [], setPurchaseOrders, supplierOptions = [], defaultSupplier = "", laborItems = [], campusUrl = "", payables = {} }) {
+function InvoiceIntakeModal({ onClose, onDone, fabricIntakes = [], setFabricIntakes, purchaseOrders = [], setPurchaseOrders, supplierOptions = [], defaultSupplier = "", laborItems = [], campusUrl = "", payables = {}, dateMemos = {} }) {
   const todayStr = kstTodayYmd();
   const [photos, setPhotos] = useState([]);          // [{ id, url(사진만), type, data, name }]
   const [supplier, setSupplier] = useState(defaultSupplier || "");
@@ -27544,9 +27661,10 @@ function InvoiceIntakeModal({ onClose, onDone, fabricIntakes = [], setFabricInta
     const { next, receipts, count } = invApply(fabricIntakes, lines, opt);
     // 공장이면 아직 정산 안 한 공임이 얼마나 쌓였는지 함께 알린다 (지난 정산이 있을 때만 시작점을 안다)
     const labText = (() => {
-      const L = labStore(payables), key = Object.keys(L).find(k => payablesNameMatch(k, supplier.trim()) && labArr(L[k].settles).length); if (!key) return "";
-      const mine = labMine(next, supplier.trim()); if (!mine.some(labIs)) return "";
-      const from = labNextDay(labArr(L[key].settles).reduce((a, s) => s.to > a ? s.to : a, "")), got = labPick(mine, labUsed(payables), L[key].since || "", from, "9999-12-31");
+      const sup = supplier.trim(), mine = labMine(next, sup); if (!mine.some(labIs)) return "";
+      const L = labStore(payables), key = Object.keys(L).find(k => payablesNameMatch(k, sup) && labArr(L[k].settles).length), st = key ? labArr(L[key].settles) : [], memo = labMemoMonths(dateMemos, sup, []);
+      const end = st.reduce((a, s) => s.to > a ? s.to : a, memo.end); if (!end) return "";
+      const got = labPick(mine, labUsed(payables), (key && L[key].since) || "", labNextDay(end), "9999-12-31", labPaidBy(memo.months, st));
       return ` · 이번 공임 누계 ${labSum([...got.late, ...got.rows]).toLocaleString()}원`;
     })();
     setFabricIntakes(prev => invApply(prev, lines, opt).next);
@@ -33604,6 +33722,7 @@ ${draft.memo ? `## 비고\n${draft.memo}\n` : ""}
           setPayables={setPayables}
           cashFlows={cashFlows}
           products={products}
+          todos={todos}
           materials={materials}
           laborItems={laborItems}
           purchaseSubTabs={purchaseSubTabs}
