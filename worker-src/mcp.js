@@ -865,7 +865,7 @@ async function toolGetSection(args, env) {
   // 배포 확인용 마커 — 어떤 커밋이 라이브인지 원격에서 검증 (Claude가 배포 상태 점검에 사용)
   if (section === "_version") {
     // 배포 확인용 — 앱(index.html)만 바뀐 커밋은 자동 배포가 안 걸리는 경우가 있어, 앱을 고칠 때 이 값을 같이 올려 배포를 확실히 한다
-    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-31-day1", note: "AI 가계부(쓴 돈·한도·자동 멈춤) · 비서에서 급여·도장 차단 · 회의는 최종 정리만 클로드" }) }] };
+    return { content: [{ type: "text", text: JSON.stringify({ build: "2026-12-31-slip1", note: "AI 가계부(쓴 돈·한도·자동 멈춤) · 비서에서 급여·도장 차단 · 회의는 최종 정리만 클로드" }) }] };
   }
   // 뉴스 탭 진단 — "_news:피드" (캐시 사용) · "_news:피드:fresh" (출처를 새로 시도). 어느 출처로 받았는지·실패 이유·첫 기사 제목 몇 개
   if (section.startsWith("_news:")) {
@@ -2563,15 +2563,18 @@ async function slipMatchRead(env, f) {
   }
   // 미수금 원장 — 입금 기록과 메모에 적힌 전표 날짜
   const arEntries = [];
-  for (const [name, v] of Object.entries(AR || {})) if (slipNameOk(name, cn)) asList(v && v.entries).forEach((e) => arEntries.push({ 거래처: name, 날짜: e.date || "", 종류: e.type || "", 금액: Math.round(toNumber(e.amount)), 메모: e.desc || "" }));
-  const covered = []; arEntries.filter((e) => e.종류 === "입금").forEach((e) => covered.push(...arSlipDays(e.메모, e.날짜)));
+  for (const [name, v] of Object.entries(AR || {})) if (slipNameOk(name, cn)) asList(v && v.entries).forEach((e) => arEntries.push({ 거래처: name, 날짜: e.date || "", 종류: e.type || "", 금액: Math.round(toNumber(e.amount)), 메모: e.desc || "", ...(asList(e.slips).length ? { 전표: asList(e.slips).map((p) => ({ d: p.d, no: String(p.no || "").replace(/^0+(?=\d)/, ""), t: Math.round(toNumber(p.t)) })) } : {}) }));
+  const covered = []; arEntries.filter((e) => e.종류 === "입금" && !e.전표).forEach((e) => covered.push(...arSlipDays(e.메모, e.날짜)));
+  // 앱의 「전표로 맞추기」가 적어 둔 전표 — 날짜가 아니라 전표 번호로 정확히 뺀다(덜 받은 전표는 남은 금액만)
+  const slipGot = new Map(); arEntries.forEach((e) => (e.전표 || []).forEach((p) => { const k = `${p.d}|${p.no}`; slipGot.set(k, (slipGot.get(k) || 0) + p.t); }));
+  slips.forEach((r) => { const k = `${r.d}|${String(r.no || "").replace(/^0+(?=\d)/, "")}`; if (slipGot.has(k)) { r.받음 = slipGot.get(k); slipGot.delete(k); } });
   const isCovered = (d) => covered.some(([a, b]) => d >= a && d <= b);
   // 달마다 남은 전표 (장부가 입금완료인 달, 원장 메모로 받은 전표는 뺀다)
   const months = [...new Set([...slips.map((r) => r.d.slice(0, 7)), ...Object.keys(led)])].sort();
   const open = [], monthInfo = {};
   for (const ym of months) {
     const ms = slips.filter((r) => r.d.startsWith(ym)), lg = led[ym];
-    const paid = !!(lg && lg.다받음), cov = ms.filter((r) => !paid && isCovered(r.d)), left = paid ? [] : ms.filter((r) => !isCovered(r.d));
+    const paid = !!(lg && lg.다받음), got = (r) => r.받음 != null ? r.받음 === r.total : isCovered(r.d), cov = ms.filter((r) => !paid && got(r)), left = paid ? [] : ms.filter((r) => !got(r)).map((r) => r.받음 != null ? { ...r, total: r.total - r.받음 } : r);
     left.forEach((r) => open.push(r));
     const slipSum = ms.reduce((a, r) => a + r.total, 0);
     monthInfo[ym] = { 장부: lg ? `${lg.합계} (${lg.상태})` : "장부 줄 없음", 전표: `${ms.length}건 ${slipSum}`,
