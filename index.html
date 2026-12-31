@@ -3328,7 +3328,9 @@ function mergeBankDeposits3(base, mine, theirs) {
   items = items.filter(x => !x || !x.ext || best.get(x.ext) === x);
   items.sort((a, b) => String(b.date || "").localeCompare(String(a.date || "")) || ((a.id || 0) - (b.id || 0)));
   return { ...T, ...M, items, gone, nameMap: { ...(T.nameMap || {}), ...(M.nameMap || {}) },
-    ...((T.gapOk || M.gapOk) ? { gapOk: [...new Set([...(T.gapOk || []), ...(M.gapOk || [])])].slice(-300) } : {}) };
+    ...((T.gapOk || M.gapOk) ? { gapOk: [...new Set([...(T.gapOk || []), ...(M.gapOk || [])])].slice(-300) } : {}),
+    // 「전표 건당 입금」 거래처 표시 — 거래처마다 나중에 고친 쪽
+    ...((T.slipClients || M.slipClients) ? { slipClients: [...[...(T.slipClients || []), ...(M.slipClients || [])].reduce((m, x) => { if (x && x.n && (!m.has(x.n) || (x.at || 0) >= (m.get(x.n).at || 0))) m.set(x.n, x); return m; }, new Map()).values()] } : {}) };
 }
 function mergeClientAR3(base, mine, theirs) {
   const B = base || {}, M = mine || {}, T = theirs || {};
@@ -11851,7 +11853,7 @@ const depLinkMonths = (link) => link && link.kind === "ledger" ? [{ ym: link.ym,
 // 입금 처리 메모 — 서버(deposit_process)와 같은 규칙: 공백 정리 · 120자까지, 이미 있는 메모 뒤에 「 · 」로 붙인다
 const depMemoText = v => String(v ?? "").replace(/\s+/g, " ").trim().slice(0, 120);
 const depMemoJoin = (old, m) => { const o = String(old || "").trim(); return !m ? o : !o ? m : o.includes(m) ? o : `${o} · ${m}`; };
-const depLinkLabel = (link, short) => { const l = link || {}; if (l.kind === "ledger") return `${depLinkMonths(l).map(m => m.ym).join(" + ")} 장부 입금완료`; if (l.kind === "ar") return short ? "미수금 입금 기록" : "미수금 원장 입금 기록"; return short ? "확인 처리" : "확인 처리만"; };
+const depLinkLabel = (link, short) => { const l = link || {}, sl = Array.isArray(l.slips) && l.slips.length ? slipText(l.slips) : ""; if (l.kind === "ledger") return `${depLinkMonths(l).map(m => m.ym).join(" + ")} 장부 입금완료${sl ? ` · ${sl}` : ""}`; if (l.kind === "ar" && sl) return `${sl} 받음`; if (l.kind === "ar") return short ? "미수금 입금 기록" : "미수금 원장 입금 기록"; return short ? "확인 처리" : "확인 처리만"; };
 
 // 입금 한 건을 "어디에 붙일지" 고르는 줄 — 목록 안에서 펼쳐진다.
 // 고르는 값을 부모(BankDepositsView)가 들고 있으면 한 글자 칠 때마다 입금 수백 줄이
@@ -12808,9 +12810,15 @@ function arMemoMonth(desc, date) {
   return yms.size === 1 && !yms.has("?") ? [...yms][0] : "";
 }
 // 이 원장 입금이 갚는 달 — ① 사람이 직접 고른 달(forYm) ② 메모의 전표 날짜 ③ 없음(오래된 청구부터)
+// 전표를 정해 둔 입금(slips)은 전표 달마다 몫이 있다 — 달 → 금액. 사람이 달을 따로 고르면(forYm) 그쪽이 먼저
+const arSlipMonths = (e) => {
+  if (!e || !Array.isArray(e.slips) || !e.slips.length || /^\d{4}-\d{2}$/.test(String(e.forYm || ""))) return null;
+  const m = new Map(); e.slips.forEach(p => { const ym = String((p && p.d) || "").slice(0, 7); if (ym) m.set(ym, (m.get(ym) || 0) + Math.round(Number(p.t) || 0)); }); return m;
+};
 const arPayMonth = (e) => {
   const v = String((e && e.forYm) || "");
   if (/^\d{4}-\d{2}$/.test(v)) return { ym: v, src: "pick" };
+  const by = arSlipMonths(e); if (by && by.size) return { ym: by.size === 1 ? [...by.keys()][0] : "", src: "slip" };
   const m = arMemoMonth(e && e.desc, e && e.date);
   return m ? { ym: m, src: "memo" } : { ym: "", src: "" };
 };
@@ -12820,30 +12828,59 @@ const arPayMonth = (e) => {
 function arFifoPlan(name, ledgers, clientAR) {
   const months = arUnpaidRows(name, ledgers);
   const pays = arPayEntries(name, clientAR);
-  const left = pays.map(e => ({ id: e.id, rest: Math.round(Math.abs(parseFloat(e.amount) || 0)), ...arPayMonth(e) }));
+  const left = pays.map(e => ({ id: e.id, rest: Math.round(Math.abs(parseFloat(e.amount) || 0)), by: arSlipMonths(e), ...arPayMonth(e) }));
   const paySum = left.reduce((s, x) => s + x.rest, 0);
   const rows = months.map(m => ({ ...m, need: m.total, picks: [], tagged: 0, pinned: 0 }));
-  const give = (r, x) => { const take = Math.min(r.need, x.rest); if (take <= 0) return 0; const had = r.picks.find(p => p.id === x.id); if (had) had.take += take; else r.picks.push({ id: x.id, take }); x.rest -= take; r.need -= take; return take; };
+  const give = (r, x, cap = Infinity) => { const take = Math.min(r.need, x.rest, cap); if (take <= 0) return 0; const had = r.picks.find(p => p.id === x.id); if (had) had.take += take; else r.picks.push({ id: x.id, take }); x.rest -= take; r.need -= take; return take; };
   const assign = left.map(x => ({ id: x.id, ym: x.ym, src: x.src, miss: !!x.ym && !rows.some(r => r.ym === x.ym) }));
+  // 전표를 정해 둔 입금 — 전표 달마다 그 전표 몫만큼만 먼저 채운다
+  left.forEach(x => { if (!x.by) return; [...x.by.keys()].sort().forEach(ym => { let cap = x.by.get(ym); for (const r of rows) { if (cap <= 0 || x.rest <= 0) break; if (r.ym === ym && r.need > 0) { const g = give(r, x, cap); if (g > 0) { cap -= g; r.tagged++; } } } }); });
+  // 전표를 정해 둔 돈은 남의 달로 흘리지 않는다 — 장부 줄이 아직 없는 달의 전표 값, 장부 금액보다 전표를 더 받은 만큼은 잡아 둔다(hold)
+  const net = new Map(); left.forEach(x => { if (x.by) x.by.forEach((v, ym) => net.set(ym, (net.get(ym) || 0) + v)); });
+  const key0 = (name || "").trim();
+  net.forEach((v, ym) => {
+    const bill = months.filter(m => m.ym === ym).reduce((a, m) => a + m.total, 0), has = ((((ledgers || {})[ym]) || {}).clients || []).some(c => (c.name || "").trim() === key0);
+    let H = bill > 0 ? v - bill : has ? 0 : v;
+    for (let i = left.length - 1; i >= 0 && H > 0; i--) { const x = left[i]; if (!x.by || !((x.by.get(ym) || 0) > 0)) continue; const h = Math.min(H, x.rest - (x.hold || 0), x.by.get(ym)); if (h > 0) { x.hold = (x.hold || 0) + h; H -= h; } }
+  });
   ["pick", "memo"].forEach(src => left.forEach(x => { if (x.src !== src) return; for (const r of rows) { if (x.rest <= 0) break; if (r.ym === x.ym && r.need > 0 && give(r, x) > 0) { r.tagged++; if (src === "pick") r.pinned++; } } }));
   // 입금 하나가 다 쓰이면 다음 입금으로, 달이 다 차면 다음 달로 — 남은 입금은 다음 달에 이어서 쓴다
   let k = 0;
-  rows.forEach(r => { while (r.need > 0 && k < left.length) { give(r, left[k]); if (left[k].rest <= 0) k++; } });
+  rows.forEach(r => { while (r.need > 0 && k < left.length) { const free = left[k].rest - (left[k].hold || 0); if (free > 0) give(r, left[k], free); if (left[k].rest - (left[k].hold || 0) <= 0) k++; } });
   const plan = rows.map(({ need, ...r }) => ({ ...r, filled: r.total - need, full: need === 0 }));
-  return { months: plan, pays, paySum, tagged: left.filter(x => x.ym).length, pinned: left.filter(x => x.src === "pick").length, assign };
+  return { months: plan, pays, paySum, held: left.reduce((a, x) => a + (x.hold || 0), 0), tagged: left.filter(x => x.ym || x.by).length, pinned: left.filter(x => x.src === "pick").length, assign };
 }
+// 원장 입금에서 ym 청구에 take 만큼 쓸 때 전표 조각 나누기 — 닫는 달의 조각은 떼어 마감 기록으로, 남는 돈보다 조각이 많으면 뒤 전표부터 줄인다
+function slipSplit(e, ym, take) {
+  const ps = Array.isArray(e.slips) ? e.slips : []; if (!ps.length) return { keep: [], cut: [] };
+  const rest = Math.round(Math.abs(parseFloat(e.amount) || 0)) - take; if (rest <= 0) return { keep: [], cut: ps };
+  const cut = ps.filter(p => String(p.d).slice(0, 7) === ym); let keep = ps.filter(p => String(p.d).slice(0, 7) !== ym), over = keep.reduce((a, p) => a + p.t, 0) - rest;
+  for (let i = keep.length - 1; i >= 0 && over > 0; i--) { const p = keep[i]; if (!(p.t > 0)) continue; const c = Math.min(p.t, over); over -= c; cut.push({ ...p, t: c }); keep[i] = { ...p, t: p.t - c }; }
+  return { keep: keep.filter(p => p.t !== 0), cut };
+}
+// 원장 입금 한 줄에서 ym 청구에 take 만큼 쓰고 남은 줄. 다 썼으면 null. (전표 조각도 같이 줄인다)
+function arTakeEntry(e, ym, take) {
+  const rest = Math.round(Math.abs(parseFloat(e.amount) || 0)) - take; if (rest <= 0) return null;
+  if (!Array.isArray(e.slips) || !e.slips.length) return { ...e, amount: rest };
+  const { slips, ...o } = e, k = slipSplit(e, ym, take).keep; return { ...o, amount: rest, slipRest: true, ...(k.length ? { slips: k } : {}) };
+}
+const slipJoin = (a, b) => { const out = (a || []).map(p => ({ ...p })); (b || []).forEach(p => { const k = slipKeyOf(p), h = out.find(x => slipKeyOf(x) === k); if (h) h.t += p.t; else out.push({ ...p }); }); return out.sort((x, y) => String(x.d).localeCompare(String(y.d))); };
 // picks: [{id, take}] — 원장 입금에서 이만큼 쓴다. mode: "exact" | "writeoff"(부족분 수수료·할인) | "carry"(부족분을 청구로 남김)
-function applyARSettle({ name, row, picks, mode, date, entries: curEntries = [] }, { setLedgers, setClientAR, setBankDeposits }) {
+function applyARSettle({ name, row, picks, mode, date, grp, entries: curEntries = [] }, { setLedgers, setClientAR, setBankDeposits }) {
   const key = (name || "").trim();
   const used = picks.reduce((s, p) => s + p.take, 0);
   const short = Math.max(0, row.total - used);
   const fmtW = (n) => Math.round(n).toLocaleString();
   const note = short > 0 ? (mode === "writeoff" ? `부분 입금 ${fmtW(used)} · 차액 ${fmtW(short)}원 수수료·할인 처리` : `부분 입금 ${fmtW(used)} · 잔액 ${fmtW(short)}원 미수금 청구로 넘김`) : `부분 입금 ${picks.length}건으로 수금`;
   // 마감 기록 — 어느 원장 입금에서 얼마를 썼는지 청구 줄에 남긴다. 장부에서 미입금으로 되돌릴 때 이 기록대로 정확히 되돌린다.
+  const cutOf = (e, take) => slipSplit(e, row.ym, take).cut;
   const carryId = short > 0 && mode === "carry" ? uid() : null;
+  // 이 달 전표(반품 등)를 같이 정산했지만 돈은 여기 쓰지 않은 원장 입금 — 그 입금을 되돌리면 이 마감도 함께 되돌려야 맞는다
+  const ties = curEntries.filter(e => e.type === "입금" && !picks.some(p => p.id === e.id && p.take > 0) && (arSlipMonths(e) || new Map()).has(row.ym)).map(e => e.id);
   // name — 닫을 때의 거래처 이름(미수금 원장 키). 되돌릴 때 이 이름의 원장으로 돌려놓는다(그 사이 이름이 바뀌어도 두 번 잡히지 않게)
   const settle = { at: Date.now(), name: key, mode: short > 0 ? mode : "exact", used, short, note,
-    parts: picks.filter(p => p.take > 0).map(p => { const e = curEntries.find(x => x.id === p.id) || {}; return { entryId: p.id, take: p.take, desc: e.desc || "", date: e.date || "", ...(e.forYm ? { forYm: e.forYm } : {}) }; }),
+    parts: picks.filter(p => p.take > 0).map(p => { const e = curEntries.find(x => x.id === p.id) || {}; return { entryId: p.id, take: p.take, desc: e.desc || "", date: e.date || "", ...(e.forYm ? { forYm: e.forYm } : {}), ...(cutOf(e, p.take).length ? { slips: cutOf(e, p.take) } : {}) }; }),
+    ...(ties.length ? { ties } : {}), ...(grp ? { grp } : {}),
     ...(carryId != null ? { carryId } : {}) };
   setLedgers(prev => {
     const m = prev[row.ym]; if (!m) return prev;
@@ -12858,8 +12895,8 @@ function applyARSettle({ name, row, picks, mode, date, entries: curEntries = [] 
     const entries = [];
     (cur.entries || []).forEach(e => {
       if (!takeOf.has(e.id)) { entries.push(e); return; }
-      const rest = Math.round(Math.abs(parseFloat(e.amount) || 0)) - takeOf.get(e.id);
-      if (rest > 0) entries.push({ ...e, amount: rest, desc: (e.desc || "") + (/(나머지)/.test(e.desc || "") ? "" : " (나머지)") });
+      const left = arTakeEntry(e, row.ym, takeOf.get(e.id));
+      if (left) entries.push({ ...left, desc: (e.desc || "") + (/(나머지)/.test(e.desc || "") ? "" : " (나머지)") });
     });
     if (carryId != null) entries.push({ id: carryId, type: "청구", desc: `${row.ym} 청구 잔액 (부분 입금 후)`, amount: short, date: date || plistToday() });
     return { ...prev, [key]: { ...cur, entries } };
@@ -12869,7 +12906,7 @@ function applyARSettle({ name, row, picks, mode, date, entries: curEntries = [] 
     setBankDeposits(prev => ({
       ...(prev || {}),
       items: (((prev || {}).items) || []).map(x => (x.link && x.link.kind === "ar" && gone.has(x.link.entryId))
-        ? { ...x, link: { kind: "ledger", ym: row.ym, clientId: String(row.id), entryId: x.link.entryId } } : x),
+        ? { ...x, link: { kind: "ledger", ym: row.ym, clientId: String(row.id), entryId: x.link.entryId, ...(x.link.slips ? { slips: x.link.slips } : {}) } } : x),
       nameMap: ((prev || {}).nameMap) || {},
     }));
   }
@@ -12903,10 +12940,12 @@ function ledgerPayPlan(total, pays) {
 }
 // 이 청구에 쓸 수 있는 돈 — ① 미수금 원장에 이미 적힌 입금(선입금·부분 입금) ② 입금내역의 미처리 입금
 // matched: 입금자 이름이 이 거래처로 읽힘 · exact: 금액이 청구액과 같음. 날짜순(같은 날은 원장 먼저).
-function ledgerPayCandidates(name, total, bankDeposits, clientAR) {
+function ledgerPayCandidates(name, total, bankDeposits, clientAR, ym = "") {
   const key = (name || "").trim(), T = Math.round(Number(total) || 0);
   const nameMap = (bankDeposits && bankDeposits.nameMap) || {};
-  const out = arPayEntries(key, clientAR).map(e => ({ key: `ar:${e.id}`, kind: "ar", id: e.id, date: e.date || "", time: "", name: e.desc || "미수금 원장 입금", amount: Math.round(Math.abs(parseFloat(e.amount) || 0)), matched: true, exact: false }));
+  // 전표를 정해 둔 원장 입금은 다른 달 전표 몫을 빼고, 이 달에 쓸 수 있는 만큼만 보여 준다 (다른 달에 받은 전표가 지워지지 않게)
+  const out = arPayEntries(key, clientAR).map(e => { const all = Math.round(Math.abs(parseFloat(e.amount) || 0)), by = ym ? arSlipMonths(e) : null; let other = 0; if (by) by.forEach((v, m) => { if (m !== ym) other += Math.max(0, v); }); other = Math.min(all, other);
+    return { key: `ar:${e.id}`, kind: "ar", id: e.id, date: e.date || "", time: "", name: (e.desc || "미수금 원장 입금") + (other > 0 ? ` · 다른 달 전표 값 ${other.toLocaleString()}원은 뺀 금액` : ""), ...(by && by.size ? { slipYms: [...by.keys()] } : {}), amount: all - other, matched: true, exact: false }; }).filter(c => c.amount > 0);
   ((bankDeposits && bankDeposits.items) || []).forEach(x => {
     if (!x || x.status !== "pending") return;
     const amount = Math.round(Number(x.amount) || 0); if (!(amount > 0)) return;
@@ -12917,9 +12956,10 @@ function ledgerPayCandidates(name, total, bankDeposits, clientAR) {
   return out.sort((a, b) => String(a.date).localeCompare(String(b.date)) || (a.kind === b.kind ? 0 : a.kind === "ar" ? -1 : 1) || String(a.time).localeCompare(String(b.time)) || String(a.id).localeCompare(String(b.id)));
 }
 // 처음 창을 열 때 미리 골라 둘 것 — 원장에 이미 있는 돈은 모두, 은행 입금은 남은 금액과 정확히 같은 것이 딱 하나일 때만
-function ledgerPayPreselect(cands, total) {
-  const sel = new Set(cands.filter(c => c.kind === "ar").map(c => c.key));
-  const left = Math.round(Number(total) || 0) - cands.filter(c => c.kind === "ar").reduce((a, c) => a + c.amount, 0);
+function ledgerPayPreselect(cands, total, ym = "") {
+  const ars = cands.filter(c => c.kind === "ar" && !(ym && c.slipYms && !c.slipYms.includes(ym)));   // 다른 달 전표 값으로 정해 둔 입금은 미리 고르지 않는다
+  const sel = new Set(ars.map(c => c.key));
+  const left = Math.round(Number(total) || 0) - ars.reduce((a, c) => a + c.amount, 0);
   const hit = cands.filter(c => c.kind === "bank" && c.matched && c.amount === left);
   if (left > 0 && hit.length === 1) sel.add(hit[0].key);
   return sel;
@@ -12976,15 +13016,15 @@ function revertLedgerSettle({ name, ym, row }, { setLedgers, setClientAR, setBan
     let entries = [...(cur.entries || [])];
     parts.forEach(p => {
       const i = entries.findIndex(e => e.id === p.entryId && e.type === "입금");
-      if (i >= 0) entries[i] = { ...entries[i], amount: Math.round(Math.abs(parseFloat(entries[i].amount) || 0)) + p.take, desc: String(entries[i].desc || "").replace(/ \(나머지\)$/, "") };
-      else entries.push({ id: p.entryId, type: "입금", desc: p.desc || "입금", amount: p.take, date: p.date || "", ...(p.forYm ? { forYm: p.forYm } : {}) });
+      if (i >= 0) entries[i] = { ...entries[i], amount: Math.round(Math.abs(parseFloat(entries[i].amount) || 0)) + p.take, desc: String(entries[i].desc || "").replace(/ \(나머지\)$/, ""), ...(p.slips ? { slips: slipJoin(entries[i].slips, p.slips) } : {}) };
+      else entries.push({ id: p.entryId, type: "입금", desc: p.desc || "입금", amount: p.take, date: p.date || "", ...(p.forYm ? { forYm: p.forYm } : {}), ...(p.slips ? { slips: p.slips } : {}) });
     });
     if (st.carryId != null) entries = entries.filter(e => e.id !== st.carryId);
     return { ...prev, [key]: { ...cur, entries } };
   });
   if (setBankDeposits) setBankDeposits(prev => ({ ...(prev || {}),
     items: (((prev || {}).items) || []).map(x => (x && x.status === "done" && x.link && x.link.kind === "ledger" && x.link.entryId != null && partIds.has(x.link.entryId) && x.link.ym === ym && String(x.link.clientId) === String(row.id))
-      ? { ...x, link: { kind: "ar", entryId: x.link.entryId } } : x),
+      ? { ...x, link: { kind: "ar", entryId: x.link.entryId, ...(x.link.slips ? { slips: x.link.slips } : {}) } } : x),
     nameMap: ((prev || {}).nameMap) || {} }));
   setLedgers(prev => {
     const m = prev[ym]; if (!m) return prev;
@@ -13110,6 +13150,204 @@ function applyAuditLinks(pairs, { setBankDeposits }) {
     nameMap: depNameMapAdd((prev || {}).nameMap, mapPairs) }));
   return { bills: pairs.length, deps: linkOf.size };
 }
+// ── 전표별 입금 맞추기 ──
+// 판매전표 건당(또는 몇 장씩 묶어) 입금하는 거래처용. 입금 한 건이 어느 전표 값인지 정하고,
+// 미수금 원장의 「입금」 기록에 그 전표들(slips: [{d, no, t: 이 입금에서 쓴 금액, o: 그때 전표 금액}])을 적어 둔다.
+//  · 어느 전표를 받았는지는 원장의 slips 하나만 본다 → 입금을 되돌리면(원장 줄이 지워지면) 전표도 저절로 「안 받음」이 된다
+//  · 그 달 전표를 1원까지 다 받으면 장부 청구도 같은 순간에 입금완료로 닫는다(부분 입금 마감과 같은 길 = 되돌리기도 같다)
+const slipNoOf = (no) => String(no || "").replace(/^0+(?=\d)/, "");
+const slipKeyOf = (s) => `${s.d}|${slipNoOf(s.no) || "-"}${s.i > 1 ? `#${s.i}` : ""}`;
+const slipYmPrev = (ym) => { const [y, m] = ym.split("-").map(Number); return m === 1 ? `${y - 1}-12` : `${y}-${String(m - 1).padStart(2, "0")}`; };
+const slipMd = (d) => `${Number(String(d).slice(5, 7))}/${Number(String(d).slice(8, 10))}`;
+// 이 거래처에서 「아직 받을 전표」가 있을 수 있는 달 — 장부가 미입금인 달 + 장부 줄이 아직 없는 이번 달·지난달
+function slipYmsOf(client, ledgers, today) {
+  const key = (client || "").trim(), cur = String(today).slice(0, 7), out = new Set(arUnpaidRows(key, ledgers).map(r => r.ym));
+  [cur, slipYmPrev(cur)].forEach(ym => { if (!((((ledgers || {})[ym]) || {}).clients || []).some(c => (c.name || "").trim() === key)) out.add(ym); });
+  return [...out].filter(ym => /^\d{4}-\d{2}$/.test(ym) && ym <= cur).sort();
+}
+// 거래처의 전표 — 이름이 같은 것만. 같은 이름이 없으면 표기만 다른 이름이 딱 하나이고 장부의 다른 거래처가 아닐 때만 쓴다
+function slipIndex(slips) {
+  const m = new Map(); (slips || []).forEach(s => { if (!s || !s.d) return; if (!m.has(s.c)) m.set(s.c, []); m.get(s.c).push(s); });
+  return [...m].map(([n, list]) => ({ n, key: payablesNameNorm(n), list }));
+}
+function slipsOfClient(index, client, ledgers) {
+  const key = payablesNameNorm(client); if (!key) return [];
+  let hit = index.filter(x => x.key === key);
+  if (!hit.length) {
+    const near = index.filter(x => payablesNameMatch(x.n, client));
+    if (near.length === 1 && !Object.values(ledgers || {}).some(m => (((m || {}).clients) || []).some(c => payablesNameNorm(c.name) === near[0].key))) hit = near;
+  }
+  const rows = [].concat(...hit.map(x => x.list)).map((s, at) => ({ d: s.d, no: s.no || "", name: s.name || "", total: Math.round(Number(s.total) || 0), at }))
+    .sort((a, b) => a.d.localeCompare(b.d) || (Number(slipNoOf(a.no)) || 0) - (Number(slipNoOf(b.no)) || 0) || a.at - b.at);
+  const seen = new Map();
+  return rows.map(({ at, ...s }) => { const k0 = slipKeyOf(s), i = (seen.get(k0) || 0) + 1; seen.set(k0, i); const r = i > 1 ? { ...s, i } : s; return { ...r, k: slipKeyOf(r) }; });
+}
+// 원장 입금 메모에 적힌 전표 날짜 범위(전표를 따로 적어 두지 않은 예전 기록) — 서버(slipMatch)와 같은 규칙
+function slipMemoDays(e) {
+  const t = String((e && e.desc) || ""), cut = t.lastIndexOf("—"); if (cut < 0 || !/전표/.test(t.slice(cut))) return [];
+  const ey = Number(String(e.date || "").slice(0, 4)), em = Number(String(e.date || "").slice(5, 7)); if (!ey || !em) return [];
+  const ymd = (mo, da) => `${mo > em ? ey - 1 : ey}-${String(mo).padStart(2, "0")}-${String(da).padStart(2, "0")}`;
+  return [...t.slice(cut).matchAll(/(\d{1,2})\/(\d{1,2})(?:\s*~\s*(?:(\d{1,2})\/)?(\d{1,2}))?/g)].map(m => { const a = ymd(+m[1], +m[2]); return [a, m[4] ? ymd(m[3] ? +m[3] : +m[1], +m[4]) : a]; });
+}
+// 달별 전표 장부 — 전표마다 받은 금액·남은 금액(left)
+function slipBook(client, slips, yms, ledgers, clientAR) {
+  const key = (client || "").trim(), entries = arPayEntries(key, clientAR);
+  const got = new Map(), days = [], loose0 = [];
+  entries.forEach(e => { if (Array.isArray(e.slips) && e.slips.length) e.slips.forEach(p => { const k = slipKeyOf(p); if (!got.has(k)) got.set(k, []); got.get(k).push({ id: e.id, date: e.date || "", t: Math.round(Number(p.t) || 0), o: Math.round(Number(p.o) || 0) }); }); else if (e.slipRest) loose0.push(e);   /* 전표 값을 떼고 남은 돈 — 메모의 옛 전표 날짜는 보지 않는다 */ else { const ds = slipMemoDays(e); if (ds.length) days.push(...ds); else if (!e.slipNone) loose0.push(e); } });
+  const open = [], used = new Set();
+  const months = yms.map(ym => {
+    const rows = ((((ledgers || {})[ym]) || {}).clients || []).filter(c => (c.name || "").trim() === key), unpaid = rows.filter(c => c.status === "미입금");
+    const closed = rows.length > 0 && !unpaid.length;
+    const ss = slips.filter(s => s.d.startsWith(ym)).map(s => {
+      const by = got.get(s.k) || []; if (by.length) used.add(s.k);
+      const paid = by.reduce((a, x) => a + x.t, 0), memo = !by.length && days.some(([a, b]) => s.d >= a && s.d <= b);
+      return { ...s, by, paid, memo, left: closed || memo ? 0 : s.total - paid, changed: by.length > 0 && by.some(x => x.o !== s.total) ? by[by.length - 1].o : null };
+    });
+    ss.forEach(s => { if (s.left !== 0) open.push(s); });
+    const sum = ss.reduce((a, s) => a + s.total, 0), bill = rows.length ? unpaid.reduce((a, c) => a + ledgerRowTotal(c), 0) : null;
+    return { ym, slips: ss, sum, bill, closed, rows: unpaid.length, left: ss.reduce((a, s) => a + s.left, 0) };
+  });
+  // 받은 것으로 적어 둔 전표인데 판매 현황에서 사라진 것 (이카운트에서 지웠거나 번호가 바뀜)
+  const lost = [...got].filter(([k]) => !used.has(k) && yms.includes(k.slice(0, 7))).map(([k, by]) => ({ k, d: k.slice(0, 10), no: k.slice(11), t: by.reduce((a, x) => a + x.t, 0) }));
+  // 어느 전표 값인지 정하지 않은 원장 입금 — 이미 받은 돈이라, 이걸 정하기 전에는 「딱 맞음」을 믿을 수 없다 (첫 안 받은 전표보다 이른 것은 상관없음)
+  const loose = open.length ? loose0.filter(e => e.slipRest || String(e.date || "") >= open[0].d).map(e => ({ rest: !!e.slipRest, early: String(e.date || "") < open[0].d, id: `ar:${e.id}`, ar: e.id, date: e.date || "", time: "", amount: Math.round(Math.abs(parseFloat(e.amount) || 0)), name: e.desc || "미수금 원장 입금" })) : [];
+  return { months, open, lost, loose, all: slips };
+}
+// 금액과 1원까지 같은 「이어진 전표」(한 장 또는 여러 장, 반품 포함) — 입금 날짜까지 나간 전표만
+function slipRuns(open, amount, date, max = 6) {
+  const A = Math.round(Number(amount) || 0), list = open.filter(s => s.left !== 0 && (!date || s.d <= date)), out = [];
+  if (!(A > 0)) return out;
+  for (let i = 0; i < list.length; i++) { let sum = 0; for (let j = i; j < list.length; j++) { sum += list[j].left; if (sum === A) { out.push(list.slice(i, j + 1)); if (out.length >= max) return out; } } }
+  return out;
+}
+// 이어지지 않은 전표를 골라 낸 경우 — 2~5장 조합 중 1원까지 맞는 것이 딱 하나일 때만 알려 준다(사람이 눌러야 쓴다)
+function slipCombo(open, amount, date) {
+  const A = Math.round(Number(amount) || 0), list = open.filter(s => s.left > 0 && s.left < A && (!date || s.d <= date)); if (list.length > 26) return null;
+  let hit = null, n = 0;
+  const go = (i, left, acc) => { if (n > 1) return; if (left === 0) { n++; hit = acc.slice(); return; } if (acc.length >= 5) return; for (let k = i; k < list.length && n < 2; k++) if (list[k].left <= left) { acc.push(list[k]); go(k + 1, left - list[k].left, acc); acc.pop(); } };
+  go(0, A, []);
+  return n === 1 ? hit : null;
+}
+// 여러 입금 ↔ 전표 — 맞는 전표가 하나뿐인 입금부터 정하고, 남은 전표로 다시 본다. 두 입금이 같은 전표를 가리키면 둘 다 사람이 고른다
+function slipAssign(deps, open) {
+  const out = new Map(); let left = open.slice(), rest = deps.slice();
+  for (let round = 0; round < 8 && rest.length; round++) {
+    const f = rest.map(d => ({ d, runs: slipRuns(left, d.amount, d.date) })), one = f.filter(x => x.runs.length === 1), cnt = new Map();
+    one.forEach(x => x.runs[0].forEach(s => cnt.set(s.k, (cnt.get(s.k) || 0) + 1)));
+    const sure = one.filter(x => x.runs[0].every(s => cnt.get(s.k) === 1));
+    f.forEach(x => { if (x.runs.length) out.set(x.d.id, { many: true, runs: x.runs }); else if (!out.has(x.d.id)) out.set(x.d.id, null); });
+    sure.forEach(x => out.set(x.d.id, { slips: x.runs[0] }));
+    if (!sure.length) break;
+    const gone = new Set([].concat(...sure.map(x => x.runs[0].map(s => s.k)))), did = new Set(sure.map(x => x.d.id));
+    left = left.filter(s => !gone.has(s.k)); rest = rest.filter(d => !did.has(d.id));
+  }
+  return out;
+}
+// 거래처의 입금 추천 — 목록과 「전표로 맞추기」 창이 같이 쓴다. 입금 id → { slips } 딱 하나 / { many, runs } 여러 가지 / { clash, runs } 다른 달 청구와도 같음 / null
+function slipSuggest(name, deps, book, ledgers) {
+  const as = slipAssign([...book.loose, ...deps], book.open), ups = arUnpaidRows(name, ledgers), out = new Map();
+  const unsure = book.loose.some(e => !e.early && !(as.get(e.id) || {}).slips);   // 첫 안 받은 전표보다 먼저 들어온 선입금은 추천을 막지 않는다
+  [...book.loose, ...deps].forEach(d => {
+    let v = as.get(d.id) || null; const hit = depExactTarget(ups, d.amount), yms = hit.bill ? [hit.bill.ym] : hit.combo ? hit.combo.map(u => u.ym) : [];
+    const outside = (ss) => yms.length > 0 && ss.some(s => !yms.includes(s.d.slice(0, 7)));
+    if (v && v.slips) {
+      const ss = v.slips, ks = new Set(ss.map(s => s.k)), ms = [...new Set(ss.map(s => s.d.slice(0, 7)))];
+      if (outside(ss) || hit.many) v = { clash: yms.join(" + ") || "여러 달", runs: [ss] };
+      else if (unsure && !d.ar) v = { many: true, loose: true, runs: [ss] };
+      // 그 달 전표 전부이고 장부 금액도 같으면 「한 달 청구」로 바로 닫아도 같은 뜻이다
+      else v = { slips: ss, whole: ms.every(ym => { const m = book.months.find(x => x.ym === ym); return m && m.bill === m.sum && m.slips.every(s => s.left === 0 || ks.has(s.k)); }) };
+    } else if (v && v.many && v.runs.some(outside)) v = { ...v, clash: yms.join(" + ") };
+    out.set(d.id, v);
+  });
+  return out;
+}
+// 고른 입금들을 고른 전표에 날짜순으로 나눠 붙인다. 반품(마이너스) 전표는 첫 입금에서 먼저 뺀다. 입금 id → 전표 조각
+function slipPieces(deps, slips) {
+  const ord = [...slips].sort((a, b) => a.d.localeCompare(b.d) || (Number(slipNoOf(a.no)) || 0) - (Number(slipNoOf(b.no)) || 0));
+  const pos = ord.filter(s => s.left > 0).map(s => ({ s, need: s.left })), out = new Map(); let k = 0;
+  [...deps].sort((a, b) => String(a.date).localeCompare(String(b.date)) || String(a.time || "").localeCompare(String(b.time || "")) || String(a.id).localeCompare(String(b.id))).forEach((d, n) => {
+    let av = Math.round(Number(d.amount) || 0); const ps = [], put = (s, t) => ps.push({ d: s.d, no: slipNoOf(s.no), ...(s.i > 1 ? { i: s.i } : {}), t, o: s.total });
+    if (n === 0) ord.filter(s => s.left < 0).forEach(s => { put(s, s.left); av -= s.left; });
+    while (av > 0 && k < pos.length) { const t = Math.min(av, pos[k].need); put(pos[k].s, t); av -= t; pos[k].need -= t; if (pos[k].need <= 0) k++; }
+    out.set(d.id, ps.sort((a, b) => a.d.localeCompare(b.d) || (Number(a.no) || 0) - (Number(b.no) || 0)));
+  });
+  return out;
+}
+// 「12/3~12/16 전표 3장」 — 사이에 안 받은 전표가 끼어 있으면 끊어서 적는다
+function slipText(ps, all) {
+  if (!ps || !ps.length) return ""; if (ps.length === 1) return `${slipMd(ps[0].d)} 전표${slipNoOf(ps[0].no) ? ` #${slipNoOf(ps[0].no)}` : ""}`;
+  const pick = new Set(ps.map(slipKeyOf)), list = all && all.length ? all.filter(s => s.total !== 0 || pick.has(slipKeyOf(s))) : ps, runs = []; let on = false;
+  list.forEach(s => { if (!pick.has(slipKeyOf(s))) { on = false; return; } if (on) runs[runs.length - 1][1] = s.d; else runs.push([s.d, s.d]); on = true; });
+  const t = runs.map(([a, b]) => a === b ? slipMd(a) : `${slipMd(a)}~${slipMd(b)}`).filter((x, i, l) => l.indexOf(x) === i);
+  return `${t.slice(0, 8).join("·")}${t.length > 8 ? " 외" : ""} 전표 ${ps.length}장`;
+}
+// 처리 — 입금을 전표와 함께 원장에 적고(입금내역은 처리완료), 그 달 청구를 1원까지 다 받았으면 장부도 닫는다. 세 묶음이 한 번에 바뀐다.
+// jobs: [{ name, deps, pieces: Map(입금 id → 조각), all, memo }]. real 을 빈 함수로 주면 「미리 보기」(무엇이 닫히는지)만 된다.
+function applySlipPay(jobs, state, real) {
+  let L = state.ledgers || {}, A = state.clientAR || {}; const now = Date.now(), closed = [];
+  const set = { setLedgers: f => { L = f(L); real.setLedgers(f); }, setClientAR: f => { A = f(A); real.setClientAR(f); }, setBankDeposits: f => real.setBankDeposits(f) };
+  const taken = new Set(); Object.values(A).forEach(v => (((v || {}).entries) || []).forEach(e => e && taken.add(e.id)));
+  Object.values(L).forEach(m => ((m && m.clients) || []).forEach(c => (((c.settle || {}).parts) || []).forEach(p => taken.add(p.entryId)))); let nid = now + 5000;   // 이미 닫힌 청구가 쓴 번호도 다시 쓰지 않는다
+  jobs.forEach(j => {
+    const key = (j.name || "").trim(), rows = [], linkOf = new Map(), fixOf = new Map();
+    j.deps.forEach(dep => {
+      const ps = j.pieces.get(dep.id) || [], tail = `${slipText(ps, j.all)}${j.memo ? ` · ${String(j.memo).replace(/—/g, "-")}` : ""}`;
+      if (dep.ar != null) { fixOf.set(dep.ar, { ps, tail }); return; }      // 이미 원장에 있는 입금 — 새로 적지 않고 전표만 붙인다
+      while (taken.has(nid)) nid++; taken.add(nid);
+      rows.push({ id: nid, type: "입금", desc: `은행입금 (${String(dep.name || "").replace(/—/g, "-")}) — ${tail}`, amount: dep.amount, date: dep.date, slips: ps });
+      linkOf.set(dep.id, { kind: "ar", entryId: nid, slips: ps });
+    });
+    set.setClientAR(prev => { const cur = prev[key] || { entries: [] }; return { ...prev, [key]: { ...cur, entries: [...(cur.entries || []).map(e => { const f = fixOf.get(e.id); if (!f || e.type !== "입금") return e; const { forYm, ...o } = e; return { ...o, desc: `${String(e.desc || "입금").replace(/—/g, "-")} — ${f.tail}`, slips: f.ps }; }), ...rows] } }; });
+    set.setBankDeposits(prev => ({ ...(prev || {}),
+      items: (((prev || {}).items) || []).map(x => linkOf.has(x.id) && x.status === "pending" ? { ...x, status: "done", client: key, link: linkOf.get(x.id), doneAt: now, ...(j.memo ? { memo: depMemoJoin(x.memo, j.memo) } : {}) }
+        : x.status === "done" && x.link && x.link.kind === "ar" && fixOf.has(x.link.entryId) ? { ...x, link: { ...x.link, slips: fixOf.get(x.link.entryId).ps } } : x),
+      nameMap: depNameMapAdd((prev || {}).nameMap, j.deps.filter(d => d.ar == null).map(d => [d.name, key])) }));
+    // 닫을 달 — 그 달 판매전표를 하나도 빠짐없이 다 받았고, 전표 합계가 장부 청구액과 1원까지 같을 때만 (장부가 옛 금액이면 닫지 않는다)
+    const bk = slipBook(key, j.all || [], [...new Set(arUnpaidRows(key, L).map(r => r.ym))], L, A);
+    let ready = bk.months.filter(m => m.rows === 1 && m.slips.length && m.bill === m.sum && m.slips.every(s => s.left === 0)).map(m => m.ym);
+    // 반품이 다른 달 전표와 함께 정산됐으면 두 달이 한 묶음 — 되돌릴 때도 같이 되돌린다
+    const grp = (((A[key] || {}).entries) || []).some(e => { const by = arSlipMonths(e); return by && by.size > 1 && [...by.values()].some(v => v < 0); }) && ready.length > 1 ? `g${nid}` : "";
+    for (let again = true; again && ready.length;) {
+      again = false;
+      for (const ym of ready) {
+        const plan = arFifoPlan(key, L, A), hit = plan.months.filter(m => m.ym === ym); if (hit.length !== 1 || !hit[0].full) continue;
+        // 전표에 묶인 돈(또는 그 달로 정해 둔 돈)으로만 채워졌을 때만 저절로 닫는다
+        if (!hit[0].picks.every(p => { const e = plan.pays.find(x => x.id === p.id); return e && ((Array.isArray(e.slips) && e.slips.length) || e.slipRest || arPayMonth(e).ym === ym); })) continue;
+        applyARSettle({ name: key, row: hit[0], picks: hit[0].picks, mode: "exact", grp, entries: (((A[key] || {}).entries) || []) }, set);
+        closed.push({ name: key, ym, total: hit[0].total }); ready = ready.filter(y => y !== ym); again = true; break;
+      }
+    }
+  });
+  return { closed };
+}
+// 「전표 건당 입금」 거래처 표시 — 입금내역 자료 안에 [{ n: 이름, on, at }]. 두 기기가 다르게 고쳤으면 나중 것이 이긴다
+const slipClientOn = (bankDeposits, name) => { const k = payablesNameNorm(name), r = (((bankDeposits || {}).slipClients) || []).find(x => x && payablesNameNorm(x.n) === k); return !!(k && r && r.on); };
+const slipClientSet = (prev, name, on) => ({ ...(prev || {}), slipClients: [...((((prev || {}).slipClients) || []).filter(x => x && payablesNameNorm(x.n) !== payablesNameNorm(name))), { n: (name || "").trim(), on: !!on, at: Date.now() }] });
+// 판매 전표 — 달별로 받아 5분 동안 기억한다
+const _slipMonth = {};
+function slipMonthLoad(ym, fresh) {
+  const c = _slipMonth[ym]; if (c && !fresh && Date.now() - c.at < 5 * 60e3) return c.p;
+  const was = c && c.v;
+  const p = fetch(`/api/sales?from=${ym}-01&to=${ymMonthEnd(ym)}`, { cache: "no-store" }).then(r => r.json()).then(j => {
+    if (!j || j.error || !Array.isArray(j.slips)) throw new Error("판매전표를 불러오지 못했어요"); if (j.slipsTruncated) throw new Error("그 달 전표가 너무 많아 다 읽지 못했어요");
+    const v = was && JSON.stringify(was) === JSON.stringify(j.slips) ? was : j.slips; if (_slipMonth[ym] && _slipMonth[ym].p === p) _slipMonth[ym].v = v; return v; });
+  p.catch(() => { if (_slipMonth[ym] && _slipMonth[ym].p === p) { if (was) _slipMonth[ym] = { at: 0, p: Promise.reject(new Error("다시 읽기")), v: was }, _slipMonth[ym].p.catch(() => {}); else delete _slipMonth[ym]; } });
+  _slipMonth[ym] = { at: Date.now(), p, v: was }; return p;
+}
+// 화면을 켜 둔 동안에도 5분마다(그리고 화면으로 돌아올 때) 새 전표를 다시 읽는다. 실패하면 몇 초 뒤 세 번까지 다시 해 본다.
+function useSlipMonths(yms) {
+  const key = [...yms].sort().join(","), [by, setBy] = useState({}), [err, setErr] = useState("");
+  useEffect(() => {
+    if (!key) return; let dead = false, n = 0, timer = 0;
+    const run = () => { clearTimeout(timer); let bad = "";
+      Promise.all(key.split(",").map(ym => slipMonthLoad(ym).then(s => { if (!dead) setBy(b => b[ym] === s ? b : { ...b, [ym]: s }); }).catch(e => { bad = e.message; }))).then(() => { if (dead) return; setErr(bad); if (!bad) n = 0; else if (n < 3) { n++; timer = setTimeout(run, 3000 * n); } }); };
+    const seen = () => { if (document.visibilityState !== "hidden") run(); };
+    run(); const iv = setInterval(seen, 60e3); document.addEventListener("visibilitychange", seen); window.addEventListener("frw-slip-fresh", run);
+    return () => { dead = true; clearTimeout(timer); clearInterval(iv); document.removeEventListener("visibilitychange", seen); window.removeEventListener("frw-slip-fresh", run); };
+  }, [key]);
+  const index = React.useMemo(() => slipIndex([].concat(...Object.keys(by).sort().map(ym => by[ym]))), [by]);
+  return { by, index, err, ready: !key || key.split(",").every(ym => by[ym]), reload: () => { key.split(",").filter(Boolean).forEach(ym => slipMonthLoad(ym, true).catch(() => {})); window.dispatchEvent(new CustomEvent("frw-slip-fresh")); } };
+}
 function LedgerDepositAuditModal({ audit, onClose, onApply, onManual, onRematch, onAck, onStrayPending, onStrayComplete }) {
   const W = (n) => Math.round(n || 0).toLocaleString();
   const [sel, setSel] = useState(() => new Set(audit.sure.map(p => p.bill.key)));
@@ -13207,7 +13445,7 @@ function arEntryTies(name, ids, ledgers, bankDeposits) {
   const settled = [];
   Object.entries(ledgers || {}).forEach(([ym, m]) => (((m || {}).clients) || []).forEach(c => {
     if (!c.settle || (c.name || "").trim() !== key) return;
-    if ((c.settle.parts || []).some(p => want.has(String(p.entryId)))) settled.push({ ym, row: c });
+    if ((c.settle.parts || []).some(p => want.has(String(p.entryId))) || (c.settle.ties || []).some(id => want.has(String(id)))) settled.push({ ym, row: c });
   }));
   return { deps, settled };
 }
@@ -13297,7 +13535,7 @@ function useLedgerPayToggle({ ledgers, setLedgers, clientAR, setClientAR, bankDe
     if (c.status !== "미입금") return;
     if (fixStrayBill(ym, c, bankDeposits, setLedgers)) return;
     // 입금완료로 — 맞춰 볼 입금이 있으면 창을 띄운다
-    const cands = bankDeposits && setBankDeposits && setClientAR ? ledgerPayCandidates(name, total, bankDeposits, clientAR) : [];
+    const cands = bankDeposits && setBankDeposits && setClientAR ? ledgerPayCandidates(name, total, bankDeposits, clientAR, ym) : [];
     if (total > 0 && cands.some(x => x.kind === "ar" || x.matched || x.exact)) { setPm({ ym, id: c.id }); return; }
     if (!window.confirm(`${head}\n\n입금현황을 "미입금" → "입금완료" 로 변경하시겠습니까?\n\n(이 거래처 이름으로 들어온 미처리 입금이 없어, 입금내역 연결 없이 완료로만 바뀝니다)`)) return;
     setStatus(ym, c.id, "입금완료");
@@ -13338,8 +13576,8 @@ function useLedgerPayToggle({ ledgers, setLedgers, clientAR, setClientAR, bankDe
 function LedgerPayMatchModal({ ym, row, linkOnly = false, ledgers, bankDeposits, clientAR, onClose, onApply, onPlain }) {
   const name = (row.name || "").trim(), total = ledgerRowTotal(row);
   const W = (n) => Math.round(n || 0).toLocaleString();
-  const cands = React.useMemo(() => ledgerPayCandidates(name, total, bankDeposits, clientAR), [name, total, bankDeposits, clientAR]);
-  const [sel, setSel] = useState(() => ledgerPayPreselect(cands, total));
+  const cands = React.useMemo(() => ledgerPayCandidates(name, total, bankDeposits, clientAR, ym), [name, total, bankDeposits, clientAR, ym]);
+  const [sel, setSel] = useState(() => ledgerPayPreselect(cands, total, ym));
   const [showAll, setShowAll] = useState(false);
   const [q, setQ] = useState("");
   const [mode, setMode] = useState("");
@@ -13428,6 +13666,179 @@ function LedgerPayMatchModal({ ym, row, linkOnly = false, ledgers, bankDeposits,
   );
 }
 
+// 「전표로 맞추기」 창 — 왼쪽(폰은 위)은 이 거래처의 미처리 입금, 오른쪽(아래)은 아직 안 받은 판매전표.
+// 딱 맞는 전표가 하나뿐이면 입금 카드에 바로 「확인」이 뜨고, 아니면 전표를 눌러 고르면 합계·차액이 아래에 바로 나온다.
+function SlipPayModal({ client, startIds, deps, ledgers, clientAR, bankDeposits, setLedgers, setClientAR, setBankDeposits, onDone, onUndo, onPlain, onClose }) {
+  const today = kstTodayYmd(), W = (n) => Math.round(n || 0).toLocaleString();
+  const yms = React.useMemo(() => slipYmsOf(client, ledgers, today).slice(-14), [client, ledgers, today]);
+  const data = useSlipMonths(yms), on = slipClientOn(bankDeposits, client);
+  const book = React.useMemo(() => slipBook(client, slipsOfClient(data.index, client, ledgers), yms, ledgers, clientAR), [client, data.index, yms, ledgers, clientAR]);
+  const first = book.open.length ? book.open[0].d : "";
+  const byDate = (a, b) => String(a.date).localeCompare(String(b.date)) || String(a.time || "").localeCompare(String(b.time || "")) || String(a.id).localeCompare(String(b.id));
+  const mine = React.useMemo(() => [...book.loose, ...[...deps].sort(byDate)], [deps, book]);
+  const live = mine.filter(d => !data.ready || (first && d.date >= first) || (startIds || []).includes(d.id) || d.ar != null), old = mine.filter(d => !live.includes(d));
+  const sug = React.useMemo(() => data.ready ? slipSuggest(client, live.filter(d => d.ar == null), book, ledgers) : new Map(), [data.ready, book, mine, ledgers]);
+  const sure = live.filter(d => (sug.get(d.id) || {}).slips);
+  const [pick, setPick] = useState(() => (startIds || []).filter(id => deps.some(d => d.id === id)));
+  const [sel, setSel] = useState(() => new Set()), [item, setItem] = useState(""), [showPaid, setShowPaid] = useState(() => new Set()), [showOld, setShowOld] = useState(false), [showDone, setShowDone] = useState(false);
+  const lastRef = useRef(null), touched = useRef(false);
+  const cur = pick.map(id => live.find(d => d.id === id)).filter(Boolean), curKey = cur.map(d => d.id).join(",");
+  // 고른 입금이 없으면(처리해서 사라졌거나 처음 열 때) 다음 입금을 저절로 고른다
+  useEffect(() => { if (data.ready && !cur.length && live.length) setPick([(sure[0] || live.find(d => d.ar != null && !d.early) || live[live.length - 1]).id]); }, [curKey, mine, data.ready]);
+  // 입금을 바꾸면 딱 맞는 전표를 미리 체크해 둔다 — 사람이 손댄 뒤에는 건드리지 않는다
+  useEffect(() => { touched.current = false; }, [curKey]);
+  useEffect(() => { if (touched.current) return; const s = cur.length === 1 ? (sug.get(cur[0].id) || {}).slips : null; setSel(new Set((s || []).map(x => x.k))); }, [curKey, sug]);
+  const [boxRef, boxW] = useBoxWidth(900), wide = boxW >= 760;
+  const picked = book.open.filter(s => sel.has(s.k)), sum = picked.reduce((a, s) => a + s.left, 0), amt = cur.reduce((a, d) => a + Math.round(Number(d.amount) || 0), 0), diff = amt - sum;
+  const toggle = (s, e) => { touched.current = true; const list = book.open, at = list.findIndex(x => x.k === s.k), from = lastRef.current;
+    setSel(prev => { const n = new Set(prev), want = !n.has(s.k); if (e && e.shiftKey && from != null && from < list.length) { for (let i = Math.min(at, from); i <= Math.max(at, from); i++) want ? n.add(list[i].k) : n.delete(list[i].k); } else want ? n.add(s.k) : n.delete(s.k); return n; });
+    lastRef.current = at; };
+  const setMany = (ks, want) => { touched.current = true; setSel(prev => { const n = new Set(prev); ks.forEach(k => want ? n.add(k) : n.delete(k)); return n; }); };
+  const only = (ks) => { touched.current = true; setSel(new Set(ks)); };
+  const state = { ledgers, clientAR }, real = { setLedgers, setClientAR, setBankDeposits }, noop = { setLedgers() {}, setClientAR() {}, setBankDeposits() {} };
+  const jobOf = (ds, ss) => ({ name: client, deps: ds, pieces: slipPieces(ds, ss), all: book.all });
+  const preview = React.useMemo(() => cur.length && picked.length && sum > 0 && diff >= 0 ? applySlipPay([jobOf(cur, picked)], state, noop).closed : [], [curKey, sel, book]);
+  const combo = React.useMemo(() => cur.length === 1 && data.ready && !(sug.get(cur[0].id) || {}).slips && !(sug.get(cur[0].id) || {}).runs ? slipCombo(book.open, cur[0].amount, cur[0].date) : null, [curKey, book, sug, data.ready]);
+  // 처리하고 나면 다음 입금이 같은 자리로 올라온다 — 두 번 눌러 다음 것까지 처리되지 않게 잠깐 막는다
+  const lockRef = useRef(0), [lock, setLock] = useState(false);
+  useEffect(() => { if (!lock) return; const h = setTimeout(() => setLock(false), 800); return () => clearTimeout(h); }, [lock]);
+  const finish = (jobs) => {
+    if (Date.now() - lockRef.current < 800) return; lockRef.current = Date.now(); setLock(true);
+    const r = applySlipPay(jobs, state, real), ids = [].concat(...jobs.map(j => j.deps.map(d => d.id)));
+    const known = (((bankDeposits || {}).slipClients) || []).some(x => x && payablesNameNorm(x.n) === payablesNameNorm(client));   // 직접 꺼 둔 거래처는 그대로 둔다
+    if (!known) setBankDeposits(prev => slipClientSet(prev, client, true));
+    setPick(p => p.filter(id => !ids.includes(id))); setSel(new Set()); touched.current = false;
+    onDone(ids.filter(id => deps.some(d => d.id === id)), r.closed);
+    const n = jobs.reduce((a, j) => a + new Set([].concat(...[...j.pieces.values()]).map(slipKeyOf)).size, 0), won = jobs.reduce((a, j) => a + j.deps.reduce((b, d) => b + Math.round(Number(d.amount) || 0), 0), 0);
+    showToast(`입금 ${ids.length}건 ${W(won)}원 → 전표 ${n}장 받음${r.closed.length ? ` · ${r.closed.map(c => c.ym).join(", ")} 전표를 모두 받아 장부도 입금완료로 바꿨어요` : ""}`, "success");
+  };
+  const okOne = (d) => finish([jobOf([d], sug.get(d.id).slips)]);
+  const okAll = () => finish(sure.map(d => jobOf([d], sug.get(d.id).slips)));
+  const okPicked = () => {
+    if (!cur.length || !picked.length || sum <= 0) return;
+    const job = jobOf(cur, picked), idle = cur.filter(d => !(job.pieces.get(d.id) || []).length);
+    if (idle.length) { showToast(`고른 전표는 앞의 입금으로 다 차요 — ${idle.map(d => `${slipMd(d.date)} ${W(d.amount)}원`).join(", ")} 입금은 빼 주세요`); return; }
+    if (diff > 0 && !window.confirm(`입금이 고른 전표보다 ${W(diff)}원 많습니다.\n\n· 고른 전표 ${picked.length}장은 다 받은 것으로 적습니다\n· 남는 ${W(diff)}원은 미수금 원장에 선입금으로 남아 다른 청구를 채웁니다\n\n계속할까요?`)) return;
+    if (diff < 0 && !window.confirm(`입금이 고른 전표보다 ${W(-diff)}원 적습니다.\n\n· 앞 날짜 전표부터 채우고, 마지막 전표에 ${W(-diff)}원이 「덜 받음」으로 남습니다\n· 장부 청구는 미입금 그대로입니다\n\n계속할까요?`)) return;
+    finish([job]);
+  };
+  const doneList = React.useMemo(() => ((bankDeposits && bankDeposits.items) || []).filter(x => x.status === "done" && x.client === client && x.link && Array.isArray(x.link.slips)).sort((a, b) => (b.doneAt || 0) - (a.doneAt || 0)).slice(0, 12), [bankDeposits, client]);
+  const num = { fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }, box = { flexShrink: 0, borderRadius: 14, background: "var(--row-bg)", padding: "12px 14px" }, small = { fontSize: 12, color: "var(--text3)", lineHeight: 1.5 };
+  const linkBtn = { border: "none", background: "none", padding: "4px 0", minHeight: 0, color: "var(--accent-strong)", fontSize: 12, fontWeight: 700, cursor: "pointer", fontFamily: "inherit" };
+  const chip = (good) => ({ display: "inline-block", padding: "2px 8px", borderRadius: 999, fontSize: 11, fontWeight: 700, whiteSpace: "nowrap", background: good ? "var(--positive-bg)" : "var(--warning-bg)", color: good ? "var(--positive-text)" : "var(--warning-text)" });
+  const depCard = (d) => {
+    const s = sug.get(d.id), sl = s && s.slips, isOn = pick.includes(d.id);
+    return (
+      <div key={d.id} data-slip-dep={d.id} role="button" tabIndex={0} aria-pressed={isOn} onClick={() => setPick([d.id])} onKeyDown={e => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); setPick([d.id]); } }}
+        style={{ ...box, cursor: "pointer", boxShadow: isOn ? "inset 0 0 0 2px var(--accent)" : "inset 0 0 0 1px var(--divider)", display: "flex", flexDirection: "column", gap: 6 }}>
+        <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
+          <span style={{ fontSize: 13, fontWeight: 600, color: "var(--text2)", ...num }}>{slipMd(d.date)}{d.time ? ` ${d.time.slice(0, 5)}` : ""}</span>
+          <span style={{ marginLeft: "auto", fontSize: 17, fontWeight: 700, color: "var(--text1)", ...num }}>{W(d.amount)}원</span>
+        </div>
+        <div style={{ fontSize: 12, color: "var(--text3)", overflowWrap: "anywhere" }}>{d.ar != null ? <b style={{ color: "var(--warning-text)" }}>{d.rest ? "원장에 남은 돈(선입금) — 다른 입금과 묶어 전표에 쓸 수 있어요" : "원장에 이미 적힌 입금 — 어느 전표 값인지 정해 주세요"}</b> : `입금자 ${d.name || "이름 없음"}`}</div>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <div style={{ flex: 1, minWidth: 0, fontSize: 12, color: "var(--text2)", lineHeight: 1.5 }}>
+            {!data.ready ? "전표를 불러오는 중…" : sl ? <><span style={chip(true)}>✓ 딱 맞음</span> {slipText(sl, book.all)}</> : s && s.clash ? <span style={{ ...chip(false), whiteSpace: "normal" }}>{s.clash} 청구 금액과도 같아요 — 골라 주세요</span> : s && s.loose ? <span style={{ ...chip(false), whiteSpace: "normal" }}>맞는 전표가 있지만, 원장 입금의 전표부터 정해 주세요</span> : s && s.many ? <span style={chip(false)}>{s.runs && s.runs.length === 1 ? "다른 입금과 전표가 겹쳐요 — 골라 주세요" : "맞는 전표가 여러 가지 — 골라 주세요"}</span> : <span style={chip(false)}>딱 맞는 전표 없음 — 직접 골라 주세요</span>}
+          </div>
+          {sl && <button type="button" className="btn-primary lg-btn lg-sm" disabled={lock} onClick={e => { e.stopPropagation(); okOne(d); }}>확인</button>}
+          {!isOn && cur.length > 0 && !sl && <button type="button" className="lg-btn lg-sm" title="고른 입금과 합쳐서 전표에 맞추기" onClick={e => { e.stopPropagation(); setPick(p => [...p, d.id]); }}>같이 묶기</button>}
+          {isOn && cur.length > 1 && <button type="button" className="lg-btn lg-sm" onClick={e => { e.stopPropagation(); setPick(p => p.filter(x => x !== d.id)); }}>빼기</button>}
+        </div>
+      </div>);
+  };
+  const slipRow = (s) => {
+    const isOn = sel.has(s.k), canPick = s.left !== 0, isItem = item === s.k;
+    return (
+      <div key={s.k} data-slip-row={s.k} style={{ borderTop: "1px solid var(--divider)", background: isOn ? "var(--accent-tonal)" : "transparent" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "0 10px", minHeight: 46 }}>
+          <label onClick={e => { if (canPick) { e.preventDefault(); toggle(s, e); } }} style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", gap: 10, cursor: canPick ? "pointer" : "default", padding: "7px 0", userSelect: "none" }}>
+            <input type="checkbox" checked={isOn} disabled={!canPick} readOnly aria-label={`${slipMd(s.d)} 전표 ${s.no} ${W(s.total)}원`} style={{ width: 18, height: 18, accentColor: "var(--accent)", flexShrink: 0, pointerEvents: "none" }} />
+            <span style={{ flex: 1, minWidth: 0 }}>
+              <span style={{ display: "block", fontSize: 13, fontWeight: 600, color: "var(--text1)", ...num }}>{slipMd(s.d)} <span style={{ color: "var(--text3)", fontWeight: 500 }}>#{s.no || "-"}</span>
+                {s.left !== 0 && s.paid !== 0 && <span style={{ ...chip(false), marginLeft: 6 }}>{s.left > 0 ? `${W(s.left)}원 덜 받음` : `${W(-s.left)}원 더 받음`}</span>}
+                {s.changed != null && <span style={{ ...chip(false), marginLeft: 6 }}>받을 때 {W(s.changed)}원 → 지금 {W(s.total)}원</span>}
+                {s.left === 0 && s.total !== 0 && <span style={{ ...chip(true), marginLeft: 6 }}>{s.by.length ? `${s.by.map(b => slipMd(b.date)).filter((x, i, l) => l.indexOf(x) === i).join("·")} 받음` : "받음"}</span>}</span>
+              <span style={{ display: "block", fontSize: 12, color: "var(--text3)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{s.name || "품목 이름 없음"}</span>
+            </span>
+            <span style={{ fontSize: 14, fontWeight: 700, color: s.total < 0 ? "var(--negative-text)" : s.left === 0 ? "var(--text3)" : "var(--text1)", ...num }}>{W(s.total)}</span>
+          </label>
+          <button type="button" className="lg-ico" aria-expanded={isItem} aria-label={`${slipMd(s.d)} 전표 품목 보기`} title="품목 보기" onClick={() => setItem(isItem ? "" : s.k)} style={{ width: 32, flexShrink: 0 }}><Icon name="chevronRight" size={13} style={{ transform: `rotate(${isItem ? 270 : 90}deg)` }} /></button>
+        </div>
+        {isItem && <div style={{ padding: "0 10px" }}><SlipItems day={s.d} no={s.no} total={s.total} /></div>}
+      </div>);
+  };
+  const monthBox = (m) => {
+    const openS = m.slips.filter(s => s.left !== 0), paidS = m.slips.filter(s => s.left === 0 && s.total !== 0), ks = openS.map(s => s.k), all = ks.length > 0 && ks.every(k => sel.has(k)), got = m.sum - m.left, show = showPaid.has(m.ym);
+    if (!m.slips.length && m.bill == null) return null;
+    return (
+      <section key={m.ym} data-slip-month={m.ym} style={{ flexShrink: 0, borderRadius: 14, background: "var(--row-bg)", overflow: "hidden" }}>
+        <div style={{ padding: "12px 14px 10px", display: "flex", flexDirection: "column", gap: 6 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <b style={{ fontSize: 14, color: "var(--text1)" }}>{Number(m.ym.slice(0, 4)) === Number(today.slice(0, 4)) ? "" : `${m.ym.slice(2, 4)}년 `}{Number(m.ym.slice(5))}월</b>
+            <span style={{ fontSize: 12, color: "var(--text2)", ...num }}>남은 전표 {openS.length}장 · <b style={{ color: "var(--text1)" }}>{W(m.left)}원</b></span>
+            {ks.length > 1 && <button type="button" onClick={() => setMany(ks, !all)} style={{ ...linkBtn, marginLeft: "auto" }}>{all ? "모두 풀기" : "모두 고르기"}</button>}
+          </div>
+          {m.sum > 0 && got > 0 && <div title={`받은 ${W(got)}원 / 전표 ${W(m.sum)}원`} style={{ height: 6, borderRadius: 999, background: "var(--surface2)", overflow: "hidden" }}><div style={{ height: "100%", width: `${Math.min(100, got / m.sum * 100)}%`, background: "var(--positive)" }} /></div>}
+          {m.bill == null ? <span style={small}>월별 장부에 이 달 줄이 아직 없어요 — 먼저 받아 두면 장부가 생길 때 그 달에 채워져요</span>
+            : m.bill !== m.sum ? <span style={{ ...small, color: "var(--warning-text)" }}>장부 청구 {W(m.bill)}원과 전표 합계 {W(m.sum)}원이 {W(Math.abs(m.bill - m.sum))}원 달라요 — 월별 장부에서 판매 현황으로 맞춰 주세요. 다르면 장부가 저절로 닫히지 않아요</span> : null}
+        </div>
+        {openS.map(slipRow)}
+        {paidS.length > 0 && <button type="button" onClick={() => setShowPaid(p => { const n = new Set(p); n.has(m.ym) ? n.delete(m.ym) : n.add(m.ym); return n; })} style={{ ...linkBtn, padding: "10px 14px", color: "var(--text2)", borderTop: "1px solid var(--divider)", width: "100%", textAlign: "left" }}>{show ? "받은 전표 접기" : `받은 전표 ${paidS.length}장 보기`}</button>}
+        {show && paidS.map(slipRow)}
+      </section>);
+  };
+  const months = [...book.months].reverse().filter(m => !m.closed), s0 = cur.length === 1 ? sug.get(cur[0].id) : null;
+  const hintBtn = (ss, i) => <button key={i} type="button" className="lg-btn lg-sm" onClick={() => only(ss.map(s => s.k))} style={{ fontWeight: 600 }}>{slipText(ss, book.all)}</button>;
+  return (
+    <div onClick={onClose} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", zIndex: 9980, display: "flex", alignItems: "center", justifyContent: "center", padding: wide ? 16 : 8 }}>
+      <div className="frw-rise" role="dialog" aria-modal="true" aria-label={`${client} 전표로 맞추기`} data-slip-modal ref={boxRef} onClick={e => e.stopPropagation()} onKeyDown={e => { if (e.key === "Escape") onClose(); }}
+        style={{ background: "var(--glass-pop, var(--surface))", borderRadius: 20, width: "100%", maxWidth: 1040, height: "94dvh", maxHeight: 900, display: "flex", flexDirection: "column", overflow: "hidden", border: "1px solid var(--border)", boxShadow: "var(--elev-2)" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, padding: wide ? "16px 20px 12px" : "12px 14px 10px", borderBottom: "1px solid var(--divider)" }}>
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <div style={{ fontSize: 16, fontWeight: 700, color: "var(--text1)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{client}</div>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--text2)", cursor: "pointer", marginTop: 2 }}>
+              <input type="checkbox" checked={on} onChange={e => setBankDeposits(prev => slipClientSet(prev, client, e.target.checked))} style={{ width: 16, height: 16, accentColor: "var(--accent)" }} />전표 건당 입금하는 거래처</label>
+          </div>
+          <button type="button" onClick={data.reload} className="lg-btn lg-sm">전표 새로 읽기</button>
+          <button type="button" onClick={onClose} aria-label="닫기" className="lg-ico" style={{ width: 40 }}><Icon name="close" size={16} /></button>
+        </div>
+        <div style={{ flex: 1, minHeight: 0, overflowY: wide ? "hidden" : "auto", display: wide ? "grid" : "flex", flexDirection: "column", gridTemplateColumns: "minmax(280px, 360px) minmax(0, 1fr)", gridTemplateRows: "minmax(0, 1fr)" }}>
+          <div style={{ padding: wide ? "14px 8px 16px 20px" : "12px 12px 4px", display: "flex", flexDirection: "column", gap: 8, overflowY: wide ? "auto" : "visible", minHeight: 0, flexShrink: 0 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}><b style={{ fontSize: 13, color: "var(--text1)" }}>맞출 입금 {live.length}건</b>
+              {sure.length > 1 && <button type="button" data-slip-all className="btn-primary lg-btn lg-sm" disabled={lock} onClick={okAll} style={{ marginLeft: "auto" }}>딱 맞는 {sure.length}건 한 번에 확인</button>}</div>
+            {data.err && <div role="alert" style={{ ...small, color: "var(--negative-text)" }}>{data.err} — 「전표 새로 읽기」를 눌러 주세요</div>}
+            {live.map(depCard)}
+            {!live.length && <div style={{ ...box, ...small }}>맞출 미처리 입금이 없어요.</div>}
+            {old.length > 0 && <button type="button" onClick={() => setShowOld(v => !v)} style={{ ...linkBtn, color: "var(--text2)", textAlign: "left" }}>{showOld ? "예전 입금 접기" : `더 이른 미처리 입금 ${old.length}건 (${W(old.reduce((a, d) => a + Math.round(Number(d.amount) || 0), 0))}원) 보기`}</button>}
+            {showOld && <><div style={small}>{first ? `아직 안 받은 첫 전표(${slipMd(first)})보다 먼저 들어온 입금이라 이 전표들 값이 아니에요.` : "아직 안 받은 전표가 없어요."} 이미 받은 달의 입금이면 월별 장부의 「맞춤 점검」에서 연결해 주세요.</div>{old.map(d => <div key={d.id} style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "var(--text2)", padding: "4px 4px" }}><span style={num}>{d.date}</span><span style={num}>{W(d.amount)}원</span></div>)}</>}
+            {doneList.length > 0 && <button type="button" onClick={() => setShowDone(v => !v)} style={{ ...linkBtn, color: "var(--text2)", textAlign: "left" }}>{showDone ? "맞춘 입금 접기" : `전표로 맞춘 입금 ${doneList.length}건 보기 · 되돌리기`}</button>}
+            {showDone && doneList.map(d => <div key={d.id} style={{ ...box, padding: "8px 12px", display: "flex", alignItems: "center", gap: 8 }}><span style={{ flex: 1, minWidth: 0, fontSize: 12, color: "var(--text2)" }}><b style={{ color: "var(--text1)", ...num }}>{slipMd(d.date)} {W(d.amount)}원</b><br />{slipText(d.link.slips, book.all)}</span><button type="button" className="lg-btn lg-sm" onClick={() => onUndo(d)}>되돌리기</button></div>)}
+          </div>
+          <div style={{ padding: wide ? "14px 20px 16px 8px" : "8px 12px 16px", display: "flex", flexDirection: "column", gap: 10, overflowY: wide ? "auto" : "visible", minHeight: 0, flexShrink: 0 }}>
+            <div style={{ display: "flex", alignItems: "baseline", gap: 8, flexWrap: "wrap" }}><b style={{ fontSize: 13, color: "var(--text1)" }}>아직 안 받은 판매전표</b>
+              {book.all.length > 0 && <span style={small}>{slipMd(book.all[book.all.length - 1].d)} 전표까지 들어와 있어요{wide ? " · Shift 를 누르고 누르면 사이가 한꺼번에 골라져요" : ""}</span>}</div>
+            {s0 && s0.runs && <div style={{ ...box, display: "flex", flexDirection: "column", gap: 8 }}><span style={{ fontSize: 12, color: "var(--text2)" }}>{W(cur[0].amount)}원{s0.runs.length > 1 ? "과 딱 맞는 전표 묶음이 여러 가지예요. 맞는 것을 눌러 주세요." : "과 딱 맞는 전표예요. 이 입금 값이 맞으면 눌러 주세요."}</span><div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>{s0.runs.map(hintBtn)}</div></div>}
+            {combo && <div style={{ ...box, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}><span style={{ fontSize: 12, color: "var(--text2)" }}>사이를 건너뛰면 이 조합이 딱 맞아요 — 맞으면 눌러 주세요</span>{hintBtn(combo, 0)}</div>}
+            {!data.ready && !data.err && <div style={{ ...box, ...small }}>판매전표를 불러오는 중…</div>}
+            {data.ready && !book.open.length && <div style={{ ...box, ...small }}>{book.all.length ? "아직 안 받은 전표가 없어요." : "이 거래처 이름으로 된 판매전표를 찾지 못했어요. 판매 현황의 거래처 이름과 같은지 확인해 주세요."}</div>}
+            {data.ready && months.map(monthBox)}
+            {book.lost.length > 0 && <div style={{ ...box, ...small, color: "var(--warning-text)" }}>받은 것으로 적어 둔 전표 {book.lost.length}장이 판매 현황에서 사라졌어요 ({book.lost.slice(0, 4).map(l => `${slipMd(l.d)} #${l.no} ${W(l.t)}원`).join(", ")}) — 이카운트에서 지웠거나 번호가 바뀐 전표예요. 해당 입금을 되돌리고 다시 맞춰 주세요.</div>}
+          </div>
+        </div>
+        <div data-slip-foot style={{ borderTop: "1px solid var(--divider)", padding: wide ? "12px 20px 14px" : "10px 14px 12px", display: "flex", alignItems: "center", gap: wide ? 16 : 10, flexWrap: "wrap", background: "var(--glass-pop, var(--surface))" }}>
+          <div style={{ flex: "1 1 220px", minWidth: 0 }}>
+            <div style={{ fontSize: 13, color: "var(--text2)", ...num, whiteSpace: "normal" }}>입금 <b style={{ color: "var(--text1)" }}>{W(amt)}</b> − 전표 {picked.length}장 <b style={{ color: "var(--text1)" }}>{W(sum)}</b> = <b data-slip-diff style={{ fontSize: 15, color: !picked.length ? "var(--text3)" : diff === 0 ? "var(--positive-text)" : "var(--negative-text)" }}>{picked.length && diff === 0 ? "딱 맞음" : `${diff < 0 ? "−" : ""}${W(Math.abs(diff))}원`}</b></div>
+            {preview.length > 0 && <div style={{ fontSize: 12, color: "var(--positive-text)", fontWeight: 600, marginTop: 2 }}>확인하면 {preview.map(c => c.ym).join(", ")} 전표를 모두 받아 장부도 입금완료가 돼요</div>}
+            {!picked.length && cur.length === 1 && cur[0].ar == null && data.ready && <button type="button" onClick={() => { if (window.confirm(`${W(cur[0].amount)}원을 전표와 묶지 않고 "${client}" 미수금 원장에 입금으로만 적을까요?`)) onPlain(cur[0]); }} style={linkBtn}>전표 없이 미수금 입금으로만 적기</button>}
+          </div>
+          <button type="button" data-slip-ok className="btn-primary lg-btn" onClick={okPicked} disabled={lock || !cur.length || !picked.length || sum <= 0} style={{ flex: wide ? "0 0 auto" : "1 1 auto", justifyContent: "center" }}>
+            {!cur.length ? "입금을 골라 주세요" : !picked.length ? "전표를 골라 주세요" : diff === 0 ? `전표 ${picked.length}장 받음 확인` : diff > 0 ? `${W(diff)}원 남기고 확인` : `${W(-diff)}원 덜 받음으로 확인`}</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedgers, clientAR = {}, setClientAR, clients = [], darkMode, focusClient = null, clearFocus, onBackToLedger, onOpenAR }) {
   const allItems = (bankDeposits && bankDeposits.items) || [];
   const nameMap = (bankDeposits && bankDeposits.nameMap) || {};
@@ -13443,7 +13854,22 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
   const [depListRef, depListW] = useBoxWidth(1000);
   const depNarrow = depListW < 900;
   // 「연결될 청구」 칸 내용 — 넓을 땐 따로 한 칸, 좁을 땐 거래처 버튼 아래
-  const depLinkInfo = (t, dep) => !t.client ? (
+  const slipLink = (dep, text) => <button type="button" data-slip-open onClick={() => openSlip(t0Client(dep), [dep.id])} style={{ border: "none", background: "none", padding: "4px 0", minHeight: 0, color: "var(--accent-strong)", fontSize: 12, fontWeight: 700, cursor: "pointer", fontFamily: "inherit", textAlign: "left" }}>{text}</button>;
+  const t0Client = (dep) => (sugMap[dep.id] || "").trim();
+  const depLinkInfo = (t, dep) => t.slip ? (
+    <span style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 2 }}>
+      <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+        <b style={{ color: "var(--text1)", fontVariantNumeric: "tabular-nums" }}>{slipText(t.slip.slips, t.slip.all)}</b>
+        <span style={{ padding: "2px 7px", borderRadius: 999, background: "var(--positive-bg)", color: "var(--positive-text)", fontSize: 11, fontWeight: 700, whiteSpace: "nowrap" }}>✓ 전표와 딱 맞음</span>
+      </span>
+      {slipLink(dep, "전표 보기")}
+    </span>
+  ) : t.slipOn && !t.exact ? (
+    <span style={{ display: "flex", flexDirection: "column", alignItems: "flex-start" }}>
+      <span style={{ color: "var(--warning-text)", fontWeight: 600 }}>{t.slipWait ? "판매전표를 불러오는 중…" : t.slipErr ? "판매전표를 불러오지 못했어요 — 잠시 뒤 다시 눌러 주세요" : t.slipClash ? `${t.slipClash} 청구 금액과도 같아요` : t.slipMany ? "맞는 전표가 여러 가지예요" : "딱 맞는 전표가 없어요"}</span>
+      {slipLink(dep, "전표에서 직접 고르기")}
+    </span>
+  ) : !t.client ? (
     <span style={{ color: "var(--warning-text)" }}>거래처를 고르면 붙일 청구를 찾아드립니다</span>
   ) : t.many ? (
     <span style={{ color: "var(--warning-text)", fontWeight: 600 }}>금액이 맞는 청구가 여러 개 — 거래처를 눌러 직접 골라 주세요</span>
@@ -13460,6 +13886,7 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
           {t.near.ym} 청구 {fmt(t.near.total)}원 · 차액 <b style={{ color: "var(--negative-text)" }}>{fmt(Math.abs(Math.round(dep.amount) - Math.round(t.near.total)))}원</b>
         </div>
       )}
+      {(t.hint || t.near) && <div>{slipLink(dep, t.hint ? `${slipText(t.hint.slips, t.hint.all)}과 딱 맞아요 — 전표로 맞추기` : "전표로 맞추기")}</div>}
     </span>
   );
   const bizCounts = React.useMemo(() => {
@@ -13794,7 +14221,7 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
     showToast(name ? `"${name}" 거래처만 저장했어요 — 아직 미처리예요. 「확인」을 누르면 처리됩니다${memo ? " · 메모 저장" : ""}` : `거래처 지정을 풀었어요${memo ? " · 메모 저장" : ""}`, "success");
   };
   // 고른 값은 DepositProcessPanel 이 들고 있다가 여기로 넘겨준다
-  const completeDeposit = (dep, pickClient, pickLink, pickMemo) => {
+  const completeDeposit = (dep, pickClient, pickLink, pickMemo, mark) => {
     const name = (pickClient || "").trim();
     const memo = depMemoText(pickMemo);
     // 메모는 입금 줄에 붙인다 — 장부·미수금 변경과 같은 순간에 넣어 세 묶음이 함께 저장되게 한다
@@ -13837,7 +14264,7 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
       const entryId = Date.now();
       setClientAR(prev => {
         const cur = prev[name] || { entries: [] };
-        return { ...prev, [name]: { ...cur, entries: [...(cur.entries || []), { id: entryId, type: "입금", desc: `은행입금 (${dep.name})${memo ? ` — ${memo}` : ""}`, amount: dep.amount, date: dep.date }] } };
+        return { ...prev, [name]: { ...cur, entries: [...(cur.entries || []), { id: entryId, type: "입금", desc: `은행입금 (${dep.name})${memo ? ` — ${memo}` : ""}`, amount: dep.amount, date: dep.date, ...(mark || {}) }] } };
       });
       link = { kind: "ar", entryId };
     }
@@ -13858,8 +14285,11 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
     if (link.entryId != null && (link.kind === "ledger" || link.kind === "ar")) {
       const hit = [];
       Object.entries(ledgers || {}).forEach(([ym, m]) => ((m && m.clients) || []).forEach(c => {
-        if (c.settle && (c.settle.parts || []).some(p => p.entryId === link.entryId) && String(c.settle.name || c.name || "").trim() === (dep.client || "").trim()) hit.push({ ym, row: c });
+        if (c.settle && ((c.settle.parts || []).some(p => p.entryId === link.entryId) || (c.settle.ties || []).includes(link.entryId)) && String(c.settle.name || c.name || "").trim() === (dep.client || "").trim()) hit.push({ ym, row: c });
       }));
+      // 두 달을 한 묶음으로 닫았으면(반품이 다른 달 전표와 함께 정산된 경우) 묶음 전체를 되돌린다
+      const grps = new Set(hit.map(h => h.row.settle.grp).filter(Boolean));
+      if (grps.size) Object.entries(ledgers || {}).forEach(([ym, m]) => ((m && m.clients) || []).forEach(c => { if (c.settle && grps.has(c.settle.grp) && !hit.some(h => h.ym === ym && h.row.id === c.id)) hit.push({ ym, row: c }); }));
       if (hit.length) {
         const others = hit.reduce((a, h) => a + (h.row.settle.parts || []).filter(p => p.entryId !== link.entryId).length, 0);
         if (!silent && !window.confirm(
@@ -13953,6 +14383,29 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
     allItems.forEach(x => { if (x.status === "pending") m[x.id] = String(x.pickClient || "").trim() || suggestClient(x.name); });
     return m;
   }, [allItems, nameMap, clientNames]);
+
+  // ── 전표별 입금 — 미처리 입금마다 「딱 맞는 전표」를 미리 찾아 둔다 ──
+  // 「전표 건당 입금」으로 표시한 거래처는 안 받은 전표가 있는 달을 모두, 나머지 거래처는 최근 석 달 전표로만 알려 준다(누르기 전엔 아무것도 안 바뀐다)
+  const slipToday = kstTodayYmd();
+  const slipGroups = React.useMemo(() => {
+    const m = new Map();
+    allItems.forEach(x => { if (x.status !== "pending") return; const n = (sugMap[x.id] || "").trim(); if (!n) return; if (!m.has(n)) m.set(n, []); m.get(n).push(x); });
+    return [...m].map(([name, deps]) => ({ name, deps: deps.sort((a, b) => String(a.date).localeCompare(String(b.date)) || String(a.time || "").localeCompare(String(b.time || ""))), on: slipClientOn(bankDeposits, name), yms: slipYmsOf(name, ledgers, slipToday).slice(-14) }));
+  }, [allItems, sugMap, bankDeposits, ledgers, slipToday]);
+  const slipYms = React.useMemo(() => { if (!slipGroups.length) return []; const c = slipToday.slice(0, 7), s = new Set([c, slipYmPrev(c), slipYmPrev(slipYmPrev(c))]); slipGroups.forEach(g => { if (g.on) g.yms.forEach(y => s.add(y)); }); return [...s]; }, [slipGroups, slipToday]);
+  const slipData = useSlipMonths(slipYms);
+  const slipSug = React.useMemo(() => {
+    const m = new Map(); m.bare = new Map();                       // bare: 거래처 → 읽어 봤는데 판매전표가 한 장도 없는 달
+    slipGroups.forEach(g => {
+      if (!g.yms.length || !g.yms.every(y => slipData.by[y])) return;
+      const book = slipBook(g.name, slipsOfClient(slipData.index, g.name, ledgers), g.yms, ledgers, clientAR); m.bare.set(g.name, new Set(book.months.filter(x => !x.slips.length).map(x => x.ym))); if (!book.open.length) return;
+      const first = book.open[0].d;
+      slipSuggest(g.name, g.deps.filter(d => d.date >= first), book, ledgers).forEach((v, id) => m.set(id, { ...(v || {}), name: g.name, all: book.all, ready: true }));
+    });
+    return m;
+  }, [slipGroups, slipData.by, slipData.index, ledgers, clientAR]);
+  const [slipFor, setSlipFor] = useState(null);   // { client, ids }
+  const openSlip = (client, ids) => { if (!client) { showToast("거래처를 먼저 고르세요"); return; } setSlipFor({ client, ids: ids || [] }); };
 
   const pending = items.filter(x => x.status === "pending");
   const done = items.filter(x => x.status === "done");
@@ -14260,6 +14713,24 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
   // 안 그러면 소액 입금 한 건으로 큰 청구가 통째로 입금완료가 되어버린다.
   // 금액이 같은 청구(또는 합이 맞는 묶음)가 둘 이상이면 many — 추천하지 않고(link "") 사람이 고르게 한다
   const targetFor = (dep, clientName) => {
+    const t = targetBase(dep, clientName), on = !!t.client && slipClientOn(bankDeposits, t.client);
+    const s0 = slipSug.get(dep.id), s = s0 && s0.name === t.client ? s0 : null;
+    const wait = on && !slipData.ready && !slipData.err, ask = { ...t, link: "", exact: null, slipOn: true, slipMany: !!(s && s.runs), slipClash: s && s.clash, slipWait: wait, slipErr: on && !slipData.ready && !!slipData.err };
+    if (t.many) return t;
+    if (on) {
+      if (!slipData.ready) return ask;                             // 전표를 읽기 전(또는 읽지 못했을 때)에는 한 달 청구와 금액이 같아도 미리 정하지 않는다
+      const bySlip = { client: t.client, link: "slip", slip: s, exact: null, near: null, many: 0, slipOn: true };
+      if (t.exact) {
+        if (s && s.slips) return s.whole ? t : bySlip;
+        // 그 달에 판매전표가 있는데 딱 떨어지지 않으면 장부 금액이 옛것일 수 있다 — 사람이 고른다. 전표가 한 장도 없는 옛 달만 예전처럼
+        const bare = slipSug.bare && slipSug.bare.get(t.client);
+        return bare && depLinkTargets(t.link).every(x => bare.has(x.ym)) ? t : ask;
+      }
+      return s && s.slips ? bySlip : ask;                          // 딱 맞는 전표가 하나가 아니면 저절로 처리하지 않는다
+    }
+    return s && s.slips && !t.exact ? { ...t, hint: s } : t;
+  };
+  const targetBase = (dep, clientName) => {
     const client = (clientName || "").trim();
     if (!client) return { client: "", link: "", exact: null, near: null, many: 0 };
     const ups = unpaidOf(client);
@@ -14276,8 +14747,10 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
   // 붙일 청구는 지금 장부로 다시 본다(아직 미입금이고 금액이 1원까지 같은지). { plan, skipped }
   const planRows = (rows, resolve) => {
     const cand = [], skipped = [];
-    rows.forEach(r => { const t = resolve(r); if (t && t.client && t.link) cand.push({ row: r, client: t.client, link: t.link }); else skipped.push(r); });
+    rows.forEach(r => { const t = resolve(r); if (t && t.client && t.link) cand.push({ row: r, client: t.client, link: t.link, slip: t.slip }); else skipped.push(r); });
     const billCnt = new Map();
+    // 전표로 붙는 입금이 있는 달을 다른 입금이 통째로 닫으려 하면 같은 돈이 두 번 잡힌다 — 그 청구는 뺀다
+    cand.forEach(p => { if (p.slip) [...new Set(p.slip.slips.map(s => s.d.slice(0, 7)))].forEach(ym => unpaidOf(p.client).forEach(u => { if (u.ym === ym) billCnt.set(`${ym}|${u.id}`, 1); })); });
     cand.forEach(p => depLinkTargets(p.link).forEach(t => { const k = `${t.ym}|${t.id}`; billCnt.set(k, (billCnt.get(k) || 0) + 1); }));
     const plan = cand.filter(p => {
       const tg = depLinkTargets(p.link);
@@ -14288,9 +14761,13 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
     });
     return { plan, skipped };
   };
+  const slipClosed = useRef([]);
   const completeRows = (rows, resolve) => {
-    const { plan } = planRows(rows, resolve);
-    if (!plan.length) return [];
+    const { plan: planAll } = planRows(rows, resolve); slipClosed.current = [];
+    if (!planAll.length) return [];
+    const slipPlan = planAll.filter(p => p.slip), plan = planAll.filter(p => !p.slip);
+    if (slipPlan.length) slipClosed.current = applySlipPay(slipPlan.map(p => ({ name: p.client, deps: [p.row], pieces: slipPieces([p.row], p.slip.slips), all: p.slip.all })), { ledgers, clientAR }, { setLedgers, setClientAR, setBankDeposits }).closed;
+    if (!plan.length) return planAll.map(x => x.row.id);
 
     const ledgerHits = {};
     plan.forEach(p => { depLinkTargets(p.link).forEach(({ ym, id }) => { (ledgerHits[ym] = ledgerHits[ym] || new Set()).add(String(id)); }); });
@@ -14333,7 +14810,7 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
         nameMap: nm,
       };
     });
-    return plan.map(x => x.row.id);
+    return planAll.map(x => x.row.id);
   };
 
   const lastDoneRef = useRef(null);
@@ -14341,11 +14818,12 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
     const t = clientName != null ? targetFor(dep, clientName) : autoTargetOf(dep);
     if (!t.client) { openProcess(dep); showToast("거래처를 먼저 고르세요"); return; }
     if (t.many) { setFocusMode(false); openProcess(dep); showToast(`"${t.client}"에 금액이 맞는 청구가 여러 개입니다 — 어느 청구인지 직접 골라 주세요`); return; }
+    if (t.slipOn && !t.link) { setFocusMode(false); openSlip(t.client, [dep.id]); return; }
     const doneIds = completeRows([dep], () => t);
     if (!doneIds.length) { showToast("처리하지 않았습니다 — 붙일 청구가 이미 닫혔거나 금액이 바뀌었습니다. 다시 확인해 주세요"); return; }
     lastDoneRef.current = dep.id;
     markJustDone(doneIds);
-    showToast(`${fmt(dep.amount)}원 → "${t.client}" 입금완료`, "success");
+    showToast(`${fmt(dep.amount)}원 → "${t.client}" ${t.slip ? `${slipText(t.slip.slips, t.slip.all)} 받음${slipClosed.current.length ? ` · ${slipClosed.current.map(c => c.ym).join(", ")} 장부도 입금완료` : ""}` : "입금완료"}`, "success");
   };
   const undoLast = () => {
     const id = lastDoneRef.current;
@@ -14363,13 +14841,14 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
   const confirmAllSuggested = () => {
     if (!pendingSug.length) return;
     const { plan, skipped } = planRows(pendingSug, autoTargetOf);
-    const exactN = plan.filter(p => depLinkTargets(p.link).length).length;
+    const exactN = plan.filter(p => depLinkTargets(p.link).length).length, slipN = plan.filter(p => p.slip).length;
     if (!plan.length) { showToast(`바로 처리할 수 있는 건이 없습니다 — ${skipped.length}건은 금액이 맞는 청구가 여러 개이거나 같은 청구에 입금이 여러 건이라 직접 골라야 합니다`); return; }
     if (!window.confirm(
       `추천이 잡힌 ${pendingSug.length}건 중 ${plan.length}건 ${fmt(plan.reduce((a, p) => a + (parseFloat(p.row.amount) || 0), 0))}원을 입금완료 처리합니다.\n\n` +
       `· 청구액과 금액이 정확히 일치하는 ${exactN}건 — 그 달 장부를 입금완료로 바꿉니다\n` +
-      `· 나머지 ${plan.length - exactN}건 — 미수금 원장에 입금으로 기록합니다 (장부 청구는 건드리지 않습니다)\n` +
-      (skipped.length ? `· ${skipped.length}건은 건너뜁니다 — 금액이 맞는 청구가 여러 개이거나, 같은 청구에 금액이 맞는 입금이 여러 건이라 사람이 골라야 합니다\n` : "") +
+      (slipN ? `· 판매전표와 정확히 일치하는 ${slipN}건 — 그 전표를 받은 것으로 적습니다 (그 달 전표를 다 받으면 장부도 입금완료)\n` : "") +
+      `· 나머지 ${plan.length - exactN - slipN}건 — 미수금 원장에 입금으로 기록합니다 (장부 청구는 건드리지 않습니다)\n` +
+      (skipped.length ? `· ${skipped.length}건은 건너뜁니다 — 금액이 맞는 청구가 여러 개이거나, 같은 청구에 금액이 맞는 입금이 여러 건이거나, 전표를 골라야 하는 거래처라 사람이 골라야 합니다\n` : "") +
       `\n계속할까요?`
     )) return;
     const doneIds = completeRows(pendingSug, autoTargetOf);
@@ -14552,7 +15031,7 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
                     </>
                   ) : (
                     <>
-                      <div style={{ fontSize: 16, fontWeight: 600, color: t && t.many ? "var(--warning-text)" : "var(--text1)", marginTop: 8 }}>{t && t.many ? `금액이 맞는 청구가 여러 개 — 직접 골라 주세요` : t && t.client ? "미수금 원장에 입금 기록" : "거래처를 고르면 정해집니다"}</div>
+                      <div style={{ fontSize: 16, fontWeight: 600, color: t && t.many ? "var(--warning-text)" : "var(--text1)", marginTop: 8 }}>{t && t.many ? `금액이 맞는 청구가 여러 개 — 직접 골라 주세요` : t && t.slip ? `${slipText(t.slip.slips, t.slip.all)}과 딱 맞음` : t && t.slipOn ? "Enter 를 누르면 전표를 고르는 창이 열려요" : t && t.client ? "미수금 원장에 입금 기록" : "거래처를 고르면 정해집니다"}</div>
                       {t && t.near && (
                         <div style={{ fontSize: 12, color: "var(--text3)", marginTop: 6 }}>
                           {t.near.ym} 청구 {fmt(t.near.total)}원 · 차액 {fmt(Math.abs(Math.round(focusDep.amount) - Math.round(t.near.total)))}원 — 금액이 달라 장부는 건드리지 않습니다
@@ -14613,7 +15092,7 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
 
   // ══ 목록 ══
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}
+    <div style={{ display: "flex", flexDirection: "column", gap: 14, paddingBottom: 110 /* 떠 있는 캐릭터가 마지막 줄 「확인」을 가리지 않게 */ }}
       onDragOver={e => { e.preventDefault(); setDragActive(true); }}
       onDragLeave={e => { if (e.currentTarget === e.target) setDragActive(false); }}
       onDrop={e => { e.preventDefault(); setDragActive(false); handleFile(e.dataTransfer.files && e.dataTransfer.files[0]); }}>
@@ -14701,6 +15180,27 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
         </div>
       )}
 
+      {/* 전표 건당 입금하는 거래처 — 여기서 바로 「전표로 맞추기」 창을 연다 */}
+      {(() => {
+        const list = slipGroups.map(g => ({ ...g, n: g.deps.filter(d => (slipSug.get(d.id) || {}).ready), ok: g.deps.filter(d => (slipSug.get(d.id) || {}).slips && !targetBase(d, g.name).exact), ask: g.deps.filter(d => (slipSug.get(d.id) || {}).loose) })).filter(g => g.on || g.ok.length || g.ask.length).sort((a, b) => (b.on ? 1 : 0) - (a.on ? 1 : 0) || b.ok.length - a.ok.length);
+        if (!list.length) return null;
+        return (
+          <div className="lg-card" data-slip-card style={{ padding: "16px 20px" }}>
+            <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text1)" }}>판매전표 건당 입금</div>
+            <div style={{ fontSize: 12, color: "var(--text2)", marginTop: 4, lineHeight: 1.6 }}>거래처를 누르면 입금과 판매전표를 나란히 놓고 맞춰요. 한 번 맞춘 거래처는 다음부터 저절로 전표로 찾아 드려요.</div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 10 }}>
+              {list.slice(0, 12).map(g => (
+                <button key={g.name} type="button" className="lg-btn" onClick={() => openSlip(g.name, [])} style={{ gap: 8, fontWeight: 600 }}>
+                  {g.name}
+                  <span style={{ fontSize: 12, fontWeight: 700, color: g.ok.length ? "var(--positive-text)" : g.ask.length ? "var(--warning-text)" : "var(--text3)" }}>{g.ok.length ? `딱 맞음 ${g.ok.length}건` : g.ask.length ? "원장 입금부터 정하기" : `입금 ${g.n.length || g.deps.length}건`}</span>
+                </button>
+              ))}
+              {list.length > 12 && <span style={{ alignSelf: "center", fontSize: 12, color: "var(--text3)" }}>외 {list.length - 12}곳</span>}
+            </div>
+          </div>
+        );
+      })()}
+
       {/* 미수금 원장에 쌓인 입금 → 그 달 수금 닫기 */}
       {arSettle.length > 0 && (
         <div className="lg-card" style={{ padding: "16px 20px" }}>
@@ -14730,7 +15230,7 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
                   <>
                     <div style={{ fontSize: 12, color: "var(--text2)", textAlign: "right" }}>
                       <div>가장 오래된 {row.oldest.ym} 청구 <b style={{ color: "var(--text1)", fontVariantNumeric: "tabular-nums" }}>{fmt(row.oldest.total)}원</b></div>
-                      <div style={{ fontSize: 12, fontWeight: 600, color: "var(--positive-text)", marginTop: 2 }}>입금으로 다 찼어요{row.sum > row.oldest.total ? ` · 넘는 ${fmt(row.sum - row.oldest.total)}원은 다음 달로` : ""}</div>
+                      <div style={{ fontSize: 12, fontWeight: 600, color: "var(--positive-text)", marginTop: 2 }}>입금으로 다 찼어요{row.sum - (row.plan.held || 0) > row.oldest.total ? ` · 넘는 ${fmt(row.sum - (row.plan.held || 0) - row.oldest.total)}원은 다음 달로` : ""}</div>
                     </div>
                     <button onClick={() => settleMonthFromAR(row)}
                       title={`${row.oldest.ym} 청구를 입금완료로 바꾸고 원장 입금을 정리합니다`}
@@ -14944,6 +15444,7 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
         <div className="lg-card" style={{ padding: "16px 20px" }}>
           <div style={{ fontSize: 13, fontWeight: 700, color: "var(--text1)", marginBottom: 10 }}>
             선택 {selectedPending.length}건 일괄 입금완료
+            {bulkClient && <button type="button" onClick={() => { const odd = new Set(bulkOdd.map(o => o.x.id)); if (odd.size) showToast(`다른 거래처로 읽히는 입금 ${odd.size}건은 빼고 열어요 — ${[...new Set(bulkOdd.map(o => o.as))].slice(0, 3).join(", ")}`, "info"); openSlip(bulkClient.trim(), selectedPending.filter(x => !odd.has(x.id)).map(x => x.id)); }} className="lg-btn lg-sm" style={{ marginLeft: 10 }}>판매전표로 맞추기</button>}
           </div>
           <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
             <div style={{ minWidth: 190, flex: "1 1 190px" }}>
@@ -15137,8 +15638,8 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
                                 </td>}
                                 <td style={{ padding: "8px 12px", textAlign: "center", whiteSpace: "nowrap" }}>
                                   <span style={{ display: "inline-flex", gap: 4, alignItems: "center" }}>
-                                    <button onClick={() => confirmOne(dep)} disabled={!t.client} title={t.many ? "금액이 맞는 청구가 여러 개 — 눌러서 직접 고르기" : t.exact ? "청구액과 일치 — 그 달 장부를 입금완료로" : "미수금 원장에 입금으로 기록"}
-                                      className={(t.exact && t.client ? "btn-primary " : "") + "lg-btn lg-sm"}>확인</button>
+                                    <button onClick={() => confirmOne(dep)} disabled={!t.client} title={t.many ? "금액이 맞는 청구가 여러 개 — 눌러서 직접 고르기" : t.slip ? "이 전표들을 받은 것으로 적습니다" : t.slipOn && !t.exact ? "전표를 고르는 창 열기" : t.exact ? "청구액과 일치 — 그 달 장부를 입금완료로" : "미수금 원장에 입금으로 기록"}
+                                      className={((t.exact || t.slip) && t.client ? "btn-primary " : "") + "lg-btn lg-sm"}>{t.slipOn && !t.exact && !t.slip ? "고르기" : "확인"}</button>
                                     <button onClick={() => removeDeposit(dep)} title="행 삭제" aria-label="행 삭제" className="lg-ico lg-del" style={{ width: 32 }}><Icon name="close" size={14}/></button>
                                   </span>
                                 </td>
@@ -15182,6 +15683,14 @@ function BankDepositsView({ bankDeposits, setBankDeposits, ledgers = {}, setLedg
           </div>
         )}
       </div>
+
+      {/* ── 전표로 맞추기 창 ── */}
+      {slipFor && (
+        <SlipPayModal key={slipFor.client} client={slipFor.client} startIds={slipFor.ids}
+          deps={allItems.filter(x => x.status === "pending" && (slipFor.ids.includes(x.id) || (sugMap[x.id] || "").trim() === slipFor.client))}
+          ledgers={ledgers} clientAR={clientAR} bankDeposits={bankDeposits} setLedgers={setLedgers} setClientAR={setClientAR} setBankDeposits={setBankDeposits}
+          onDone={(ids) => { markJustDone(ids); setOpenId(null); setSelectedIds(new Set()); }} onUndo={(d) => undoDeposit(d)} onPlain={(d) => completeDeposit(d, slipFor.client, "ar", "", { slipNone: true })} onClose={() => setSlipFor(null)} />
+      )}
 
       {/* ── 거래처 요약 — 입금내역에서 업체명을 누르면 뜨는 패널 ── */}
       {peekData && (
@@ -17262,7 +17771,7 @@ function ARDetailView({ ledgers, setLedgers, clientAR, setClientAR, darkMode, fo
     rows.forEach(r => {
       applyARSettle({ name: c.name, row: r, picks: r.picks, mode: "exact", entries }, { setLedgers, setClientAR, setBankDeposits });
       const takeOf = new Map(r.picks.map(pk => [pk.id, pk.take]));
-      entries = entries.flatMap(e => { if (!takeOf.has(e.id)) return [e]; const rest = Math.round(Math.abs(parseFloat(e.amount) || 0)) - takeOf.get(e.id); return rest > 0 ? [{ ...e, amount: rest }] : []; });
+      entries = entries.flatMap(e => { if (!takeOf.has(e.id)) return [e]; const left = arTakeEntry(e, r.ym, takeOf.get(e.id)); return left ? [left] : []; });
     });
     setSettlePick(null);
     showToast(`"${c.name}" ${rows.length}개월(${rows[0].ym}${rows.length > 1 ? `~${rows[rows.length - 1].ym}` : ""}) 수금 완료 · ${fmtW(total)}원`, "success");
@@ -17394,10 +17903,13 @@ function ARDetailView({ ledgers, setLedgers, clientAR, setClientAR, darkMode, fo
         return;
       }
     }
+    const reslip = !!(orig && (orig.slips || orig.slipRest) && (Math.round(parseFloat(orig.amount) || 0) !== Math.round(parseFloat(editArDraft.amount) || 0) || orig.type !== editArDraft.type));
+    if (reslip && orig.slips) showToast("금액이나 종류가 바뀌어 전표 표시를 뗐어요 — 입금내역의 「판매전표 건당 입금」에서 다시 맞춰 주세요", "info");
     setClientAR(prev => {
       const cur = prev[name];
       if (!cur) return prev;
-      const { memo: m1, ...rest1 } = editArDraft;
+      const { memo: m1, ...rest0 } = editArDraft; let rest1 = rest0;
+      if (reslip) { const { slips, slipRest, ...o } = rest0; rest1 = { ...o, desc: String(o.desc || "").replace(/ — [^—]*전표[^—]*$/, "") }; }
       const nextE = { ...rest1, amount: parseFloat(editArDraft.amount), ...(String(m1 || "").trim() ? { memo: String(m1).trim().slice(0, 500) } : {}) };
       return { ...prev, [name]: { ...cur, entries: (cur.entries||[]).map(a => a.id === editArId ? nextE : a) } };
     });
@@ -17699,7 +18211,7 @@ function ARDetailView({ ledgers, setLedgers, clientAR, setClientAR, darkMode, fo
                             {plan.pays.map(e => {
                               const as = plan.assign.find(x => x.id === e.id) || {};
                               const picked = /^\d{4}-\d{2}$/.test(String(e.forYm || "")) ? e.forYm : "";
-                              const memoYm = as.src === "memo" ? as.ym : "";
+                              const memoYm = as.src === "memo" || as.src === "slip" ? as.ym : "";
                               const opts = picked && !yms.includes(picked) ? [...yms, picked] : yms;
                               return (
                                 <div key={e.id} data-ar-pin-row={e.id} style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", padding: "8px 0", borderTop: "1px solid var(--divider)" }}>
@@ -17711,7 +18223,7 @@ function ARDetailView({ ledgers, setLedgers, clientAR, setClientAR, darkMode, fo
                                   </div>
                                   <select aria-label={`${e.desc || "입금"} 연결할 달`} value={picked} onChange={ev => setPayMonth(c.name, e.id, ev.target.value)}
                                     style={{ width: "auto", maxWidth: "100%", height: 40, minHeight: 40, fontSize: 13, padding: "0 30px 0 10px", background: "var(--surface2)" }}>
-                                    <option value="">{memoYm ? `자동 — 메모대로 ${memoYm}` : "자동 — 오래된 청구부터"}</option>
+                                    <option value="">{memoYm ? `자동 — ${as.src === "slip" ? "전표대로" : "메모대로"} ${memoYm}` : as.src === "slip" ? "자동 — 연결한 전표의 달대로" : "자동 — 오래된 청구부터"}</option>
                                     {opts.map(ym => <option key={ym} value={ym}>{ym} 청구에 연결{yms.includes(ym) ? "" : " (미입금 청구 없음)"}</option>)}
                                   </select>
                                 </div>
