@@ -34,6 +34,7 @@ import { handleAiApi, aiBudgetLine } from "./worker-src/aibook.js";
 import { salesItemsDay, salesProductsMonthly, prodGroupsSet } from "./worker-src/salesitems.js";
 import { websalesPending, websalesPush, websalesRequest, websalesCancel, websalesBrief, websalesGhAuth, websalesAuthNeed, websalesAuthTake, websalesAuthGive, websalesAuthState } from "./worker-src/websales.js";
 import { handleFxApi } from "./worker-src/fx.js";
+import { weatherHours } from "./worker-src/weather.js";
 import { newsFeed } from "./worker-src/news.js";
 import { handleBankApi } from "./worker-src/bank.js";
 import { handleBankSmsPublic, handleBankSmsAdmin } from "./worker-src/banksms.js";
@@ -209,6 +210,11 @@ const app = {
       return handleTendersApi(request, env, url);
     }
 
+    // 하루 풍경 배경용 날씨 — ?lat&lon (도시 단위)
+    if (url.pathname === "/api/weather") {
+      try { const r = await weatherHours(url.searchParams.get("lat"), url.searchParams.get("lon"), ctx); return new Response(JSON.stringify(r), { status: r.ok ? 200 : 502, headers: corsHeaders }); }
+      catch (e) { return new Response(JSON.stringify({ ok: false, error: e?.message ?? String(e) }), { status: 502, headers: corsHeaders }); }
+    }
     // 환율 (USD/KRW 등) — 외부 제공처 프록시 + 캐시
     if (url.pathname === "/api/fx" || url.pathname === "/api/fx/") {
       return handleFxApi(request, env, url);

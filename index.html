@@ -975,6 +975,7 @@
     body.glass::before { content: ""; position: fixed; inset: 0; z-index: -2; background: var(--glass-bg) center / cover no-repeat; pointer-events: none; }
     body.glass::after { content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none;
       background: linear-gradient(180deg, rgba(5,12,30,calc(0.06 + var(--glass-tint, 0.35) * 0.24)) 0%, rgba(5,12,30,calc(var(--glass-tint, 0.35) * 0.12)) 50%, rgba(5,12,30,calc(0.1 + var(--glass-tint, 0.35) * 0.24)) 100%); }
+    body.theme-open .vx-pet { visibility: hidden; }   /* 테마 메뉴를 가리지 않게 */
     body.glass select option { background: #14254a; color: #fff; }
 
     /* 유리 표면 — 카드 · 사이드바 · 헤더 · 서브창 */
@@ -30212,7 +30213,7 @@ const GLASS_PRESETS = {
   night:   { edge: [13, 20, 44], label: "밤하늘", sky: [["#03060f", 0], ["#0a1433", 0.5], ["#1b2c5c", 0.78], ["#33487c", 0.86]], sun: { x: 0.78, y: 0.22, r: 0.1, c: "#eef3ff" }, ridges: ["#1b2a4e", "#14203f", "#0d162e", "#060b1a"], haze: "#5a72b0", stars: true },
 };
 // 예전 배경 이름(노을·새벽) → 새 이름. 저장된 값이 없는 이름이면 새벽 호수로
-const glassBgId = id => (id === "photo" || GLASS_PRESETS[id]) ? id : "ember";
+const glassBgId = id => (id === "photo" || id === "day" || GLASS_PRESETS[id]) ? id : "ember";
 function _glassRand(seed) { let a = seed >>> 0; return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
 function _glassRidge(rnd, W, H, baseY, amp, rough) {
   const ph = [rnd() * 6.28, rnd() * 6.28, rnd() * 6.28, rnd() * 6.28];
@@ -30250,6 +30251,185 @@ function glassWallpaper(id) {
 <rect width="${W}" height="${H}" fill="url(#sky)"/>${stars}<rect width="${W}" height="${H}" fill="url(#sun)"/>${ridges}${lake}<rect width="${W}" height="${H}" fill="url(#vig)"/>
 </svg>`;
   return `url("data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}")`;
+}
+
+// ─── 하루 풍경 배경 ───
+// 한강과 서울 하늘을 앱이 직접 그린다(사진 없음). 해가 뜨고 지는 시각을 위치·날짜로 계산해 새벽→낮→노을→밤으로 이어지고, 날씨(구름·비·눈·안개)를 얹는다.
+// 한 장을 그려 배경 그림으로 까는 방식 — 유리 뒤에서 계속 움직이면 카드마다 흐림을 다시 계산해 앱이 느려지므로 몇 분에 한 번만 새로 그린다.
+const DAY_PLACES = { seoul: ["서울", 37.57, 126.98], incheon: ["인천", 37.46, 126.71], suwon: ["수원", 37.26, 127.03], guri: ["구리", 37.6, 127.14], chuncheon: ["춘천", 37.88, 127.73], gangneung: ["강릉", 37.75, 128.88], daejeon: ["대전", 36.35, 127.38], cheongju: ["청주", 36.64, 127.49], daegu: ["대구", 35.87, 128.6], ulsan: ["울산", 35.54, 129.31], busan: ["부산", 35.18, 129.08], gwangju: ["광주", 35.16, 126.85], jeonju: ["전주", 35.82, 127.15], jeju: ["제주", 33.5, 126.53] };
+// 해의 높이(도)와 하루 가운데 어디쯤인지 — min 은 한국 시각의 분
+function daySun(ymd, min, lat, lon) {
+  const [y, m, d] = ymd.split("-").map(Number), n = Math.round((Date.UTC(y, m - 1, d) - Date.UTC(y, 0, 0)) / 864e5), R = Math.PI / 180;
+  const B = 2 * Math.PI * (n - 81) / 364, eot = 9.87 * Math.sin(2 * B) - 7.53 * Math.cos(B) - 1.5 * Math.sin(B), dec = 23.45 * Math.sin(2 * Math.PI * (284 + n) / 365) * R;
+  const noon = 720 - eot + (135 - lon) * 4, alt = (t) => Math.asin(Math.sin(lat * R) * Math.sin(dec) + Math.cos(lat * R) * Math.cos(dec) * Math.cos((t - noon) / 4 * R)) / R;
+  const half = Math.acos((Math.sin(-0.83 * R) - Math.sin(lat * R) * Math.sin(dec)) / (Math.cos(lat * R) * Math.cos(dec))) / R * 4;
+  return { alt: alt(min), top: alt(noon), rise: noon - half, set: noon + half, noon, am: min < noon };
+}
+const dayHm = (min) => `${Math.floor(((min + 1440) % 1440) / 60)}:${String(Math.floor((min + 1440) % 60)).padStart(2, "0")}`;
+// 노르웨이 기상청 날씨 기호 → 그림에 쓸 값
+function daySky(sym) {
+  const s = String(sym || "").replace(/_(day|night|polartwilight)$/, "");
+  const cloud = s === "clearsky" ? 0.12 : s === "fair" ? 0.3 : s === "partlycloudy" ? 0.55 : s ? 0.95 : 0.3;
+  const heavy = /heavy/.test(s) ? 1 : /light/.test(s) ? 0.45 : 0.7;
+  const name = !s ? "" : /thunder/.test(s) ? "천둥번개" : /sleet/.test(s) ? "진눈깨비" : /snow/.test(s) ? (heavy === 1 ? "많은 눈" : "눈") : /rain/.test(s) ? (heavy === 1 ? "많은 비" : heavy < 0.5 ? "약한 비" : "비") : s === "fog" ? "안개" : { clearsky: "맑음", fair: "대체로 맑음", partlycloudy: "구름 조금" }[s] || "흐림";
+  return { name, cloud, rain: /rain|sleet/.test(s) ? heavy : 0, snow: /snow|sleet/.test(s) ? heavy : 0, fog: s === "fog" ? 1 : 0, dark: /thunder/.test(s) ? 0.25 : 0 };
+}
+const _hx = (h) => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16)), _mx = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t), _cs = (c, a = 1) => `rgba(${c.map(v => Math.round(Math.max(0, Math.min(255, v)))).join(",")},${a})`;
+const DAY_KEYS = [   // 해 높이 → 하늘 위·가운데·지평선 (저녁 / 새벽)
+  [-18, ["#040817", "#0b1533", "#1d2a52"], ["#040817", "#0b1533", "#1d2a52"]],
+  [-9,  ["#0a1230", "#232a5c", "#6b4a72"], ["#0b1535", "#2a3468", "#6d5a8c"]],
+  [-3,  ["#1b2450", "#63477c", "#d9694f"], ["#212f64", "#6b5a95", "#d98a96"]],
+  [1,   ["#34406f", "#a5607a", "#f58b4a"], ["#3a4c86", "#a37aa6", "#f5a58c"]],
+  [7,   ["#41608f", "#b08a90", "#f7b877"], ["#4569a0", "#a6a0c0", "#f6c4a8"]],
+  [16,  ["#2f629c", "#7ba3c8", "#d6d4c8"], ["#2f66a4", "#7fabd2", "#dcdbd6"]],
+  [32,  ["#22609f", "#5a9bcd", "#bcd9ea"], ["#22609f", "#5a9bcd", "#bcd9ea"]],
+];
+let _dayNoise = null;
+function _dayFbm(x, y) {
+  if (!_dayNoise) { const r = _glassRand(4242); _dayNoise = Float32Array.from({ length: 65536 }, r); }
+  let v = 0, a = 0.5;
+  for (let o = 0; o < 5; o++) {
+    const xi = Math.floor(x), yi = Math.floor(y), fx = x - xi, fy = y - yi, u = fx * fx * (3 - 2 * fx), w = fy * fy * (3 - 2 * fy), g = (i, j) => _dayNoise[((yi + j) & 255) * 256 + ((xi + i) & 255)];
+    v += a * ((g(0, 0) * (1 - u) + g(1, 0) * u) * (1 - w) + (g(0, 1) * (1 - u) + g(1, 1) * u) * w); a *= 0.5; x = x * 2.03 + 17.1; y = y * 2.03 + 9.7;
+  }
+  return v;
+}
+function paintDay({ ymd, min, lat, lon, sky, W = 1600, H = 1000 }) {
+  const mk = (w, h) => { const c = document.createElement("canvas"); c.width = w; c.height = h; return c; };
+  const cv = mk(W, H), g = cv.getContext("2d"), hz = Math.round(H * 0.6), k = W / 1600, S = daySun(ymd, min, lat, lon), side = S.am ? 2 : 1;
+  let i = 0; while (i < DAY_KEYS.length - 2 && S.alt > DAY_KEYS[i + 1][0]) i++;
+  const A = DAY_KEYS[i], B = DAY_KEYS[i + 1], f = Math.max(0, Math.min(1, (S.alt - A[0]) / (B[0] - A[0])));
+  let [top, mid, low] = [0, 1, 2].map(j => _mx(_hx(A[side][j]), _hx(B[side][j]), f));
+  const night = Math.max(0, Math.min(1, (2 - S.alt) / 10)), day = Math.max(0, Math.min(1, (S.alt + 4) / 16)), wet = Math.max(sky.rain, sky.snow * 0.8, sky.fog * 0.6), gray = Math.max(0, (sky.cloud - 0.5) * 1.5) * 0.85;
+  const lum = (c) => c[0] * 0.3 + c[1] * 0.59 + c[2] * 0.11, dull = (c, t) => { const l = lum(c) * (1 - 0.25 * wet - sky.dark); return _mx(c, [l * 0.94, l, l * 1.08], t); };
+  top = dull(top, gray); mid = dull(mid, gray); low = dull(low, gray * 0.8);
+  // 하늘
+  let q = g.createLinearGradient(0, 0, 0, hz); q.addColorStop(0, _cs(top)); q.addColorStop(0.55, _cs(mid)); q.addColorStop(1, _cs(low)); g.fillStyle = q; g.fillRect(0, 0, W, hz + 2);
+  const rnd = _glassRand(77);
+  for (let s = 0; s < 260; s++) { const x = rnd() * W, y = Math.pow(rnd(), 1.4) * hz * 0.85, r = (rnd() * 1.1 + 0.35) * k, a = (rnd() * 0.7 + 0.25) * Math.max(0, night - 0.35) * 1.5 * (1 - gray); if (a > 0.02) { g.fillStyle = `rgba(255,255,255,${Math.min(1, a)})`; g.beginPath(); g.arc(x, y, r, 0, 7); g.fill(); } }
+  // 해·달
+  const p = (min - S.rise) / (S.set - S.rise), nl = 1440 - (S.set - S.rise), np = ((min - S.set + 1440) % 1440) / nl, moon = S.alt < -3;
+  const sx = W * (moon ? 0.34 + 0.34 * np : 0.3 + 0.4 * Math.max(0, Math.min(1, p))), sy = moon ? hz * (0.42 - 0.24 * Math.sin(Math.PI * np)) : hz - Math.sin(Math.max(-0.06, S.alt * Math.PI / 180)) * hz * 1.12 - 6 * k;
+  const warm = Math.max(0, 1 - Math.abs(S.alt - 2) / 14), sc = moon ? [226, 234, 255] : _mx([255, 250, 232], [255, 176, 96], warm), vis = (1 - gray * 0.92) * (sky.cloud > 0.9 ? 0.25 : 1) * (moon ? Math.min(1, night) : 1);
+  const glow = (r, a) => { const e = g.createRadialGradient(sx, sy, 0, sx, sy, r); e.addColorStop(0, _cs(sc, a)); e.addColorStop(0.25, _cs(sc, a * 0.42)); e.addColorStop(1, _cs(sc, 0)); g.fillStyle = e; g.fillRect(0, 0, W, hz + 2); };
+  if (S.alt > -7 && !moon) { glow(W * (0.3 + warm * 0.25), (0.35 + warm * 0.35) * (1 - gray * 0.7) * Math.min(1, (S.alt + 7) / 6)); glow(150 * k, 0.75 * vis * Math.min(1, (S.alt + 2) / 2 > 0 ? 1 : 0)); }
+  if (moon) glow(230 * k, 0.32 * vis);
+  if (moon || S.alt > -1.5) { g.fillStyle = _cs(moon ? sc : _mx(sc, [255, 255, 246], 0.65), vis); g.beginPath(); g.arc(sx, sy, (moon ? 17 : 21 + warm * 7) * k, 0, 7); g.fill(); if (moon) { g.fillStyle = "rgba(150,165,205,.28)"; [[-5, -3, 4], [5, 4, 3], [2, -7, 2.4]].forEach(([a, b, r]) => { g.beginPath(); g.arc(sx + a * k, sy + b * k, r * k, 0, 7); g.fill(); }); } }
+  // 구름 — 지평선으로 갈수록 납작해지게
+  const cw = 420, ch = Math.round(cw * hz / W), cc = mk(cw, ch), cg = cc.getContext("2d"), im = cg.createImageData(cw, ch), th = 0.66 - sky.cloud * 0.36, t0 = min * 0.0035 + (Number(ymd.slice(8)) || 1) * 3.7;
+  const lit = _mx(_mx(low, [255, 255, 255], 0.25 + 0.5 * day), [178, 184, 194].map(v => v * (0.25 + 0.75 * day) * (1 - wet * 0.3 - sky.dark)), gray), shade = _mx(_mx(top, mid, 0.55), [96, 104, 118].map(v => v * (0.16 + 0.84 * day) * (1 - wet * 0.3 - sky.dark)), Math.max(0.25, gray)), sX = sx / W, sY = sy / hz;
+  for (let y = 0; y < ch; y++) { const v = 1 - y / ch, z = 1 / (v * 0.95 + 0.16); for (let x = 0; x < cw; x++) {
+    const X = (x / cw - 0.5) * z * 2.5 + 40 + t0, Y = z * 2.3 + 10, n = _dayFbm(X, Y), a = Math.max(0, Math.min(1, (n - th) / 0.2)); if (a <= 0) continue;
+    const under = Math.max(0, Math.min(1, (_dayFbm(X + (sX - x / cw) * 0.5, Y - 0.22) - th) / 0.24)), near = Math.max(0, 1 - Math.hypot((x / cw - sX) * 1.6, y / ch - sY) * 1.7) * (1 - gray), L = 1 - under * 0.75, o = (y * cw + x) * 4;
+    const c = _mx(_mx(shade, lit, L), sc, near * 0.45 * (moon ? 0.3 : 1)); im.data[o] = c[0]; im.data[o + 1] = c[1]; im.data[o + 2] = c[2]; im.data[o + 3] = a * a * (3 - 2 * a) * 235 * Math.min(1, v * 7 + 0.25);
+  } }
+  cg.putImageData(im, 0, 0); g.imageSmoothingQuality = "high"; g.drawImage(cc, 0, 0, W, hz);
+  // 산 · 도시
+  const base = _mx([22, 34, 52], [70, 92, 112], day * 0.75), haze = _mx(low, mid, 0.35), snowy = sky.snow ? 0.4 : 0;
+  const ridge = (seed, y, amp, rough, far, bias) => { const r = _glassRand(seed), ph = [0, 1, 2, 3].map(() => r() * 6.28), c = _mx(_mx(base, haze, far), _mx(haze, [235, 240, 248], day * 0.8), snowy); g.beginPath(); g.moveTo(0, hz + 2); for (let j = 0; j <= 160; j++) { const t = j / 160, v = Math.sin(t * 3.1 + ph[0]) * 0.5 + Math.sin(t * 7.3 + ph[1]) * 0.28 + Math.sin(t * 17 + ph[2]) * 0.13 * rough + Math.sin(t * 41 + ph[3]) * 0.06 * rough + (r() - 0.5) * 0.05 * rough; g.lineTo(t * W, hz - (y + v * amp + (bias ? bias(t) : 0)) * k); } g.lineTo(W, hz + 2); const e = g.createLinearGradient(0, hz - (y + amp) * k, 0, hz); e.addColorStop(0, _cs(c)); e.addColorStop(1, _cs(_mx(c, haze, 0.55))); g.fillStyle = e; g.fill(); };
+  const bump = (c, w, h) => (t) => h * Math.exp(-Math.pow((t - c) / (t < c ? w * 1.25 : w * 0.85), 2));
+  ridge(11, 92, 34, 1.5, 0.74, bump(0.24, 0.11, 72)); ridge(23, 58, 24, 1.2, 0.56, bump(0.8, 0.13, 58));
+  const lamps = [], win = (x, y, w, h, a) => lamps.push([x, y, w, h, a]);
+  const city = (seed, far, hMin, hMax, dens) => { const r = _glassRand(seed), c = _mx(base, haze, far); let x = -10; while (x < W) { const w = (16 + r() * 34) * k, t = x / W, tall = 1 - 0.55 * Math.exp(-Math.pow((t - 0.55) / 0.13, 2)), h = (hMin + Math.pow(r(), 2.2) * (hMax - hMin)) * k * tall; if (r() > 0.12) { const e = g.createLinearGradient(0, hz - h, 0, hz); e.addColorStop(0, _cs(_mx(c, sc, warm * 0.12))); e.addColorStop(1, _cs(_mx(c, haze, 0.4))); g.fillStyle = e; g.fillRect(x, hz - h, w, h + 2); if (r() > 0.75) g.fillRect(x + w * 0.45, hz - h - 9 * k, 1.6 * k, 10 * k); for (let yy = hz - h + 5 * k; yy < hz - 5 * k; yy += 5.4 * k) for (let xx = x + 3 * k; xx < x + w - 3 * k; xx += 5 * k) { const u = r(); if (u < dens) win(xx, yy, 2.2 * k, 2.4 * k, 0.35 + r() * 0.65); } } x += w + r() * 7 * k; } };
+  city(31, 0.5, 16, 92, 0.3);
+  // 남산과 탑
+  ridge(47, 6, 5, 1, 0.24, bump(0.55, 0.085, 104));
+  const tx = W * 0.55, ty = hz - 108 * k, tc = _cs(_mx(base, haze, 0.14)); g.fillStyle = tc;
+  g.fillRect(tx - 2.6 * k, ty - 58 * k, 5.2 * k, 64 * k); g.fillRect(tx - 9 * k, ty - 60 * k, 18 * k, 6 * k); g.fillRect(tx - 7 * k, ty - 66 * k, 14 * k, 5 * k); g.fillRect(tx - 5 * k, ty - 71 * k, 10 * k, 5 * k); g.fillRect(tx - 1.3 * k, ty - 108 * k, 2.6 * k, 40 * k);
+  if (night > 0.2) { const e = g.createRadialGradient(tx, ty - 64 * k, 0, tx, ty - 64 * k, 46 * k); e.addColorStop(0, `rgba(120,190,255,${0.75 * night})`); e.addColorStop(1, "rgba(120,190,255,0)"); g.fillStyle = e; g.fillRect(tx - 50 * k, ty - 114 * k, 100 * k, 100 * k); g.fillStyle = `rgba(190,226,255,${0.9 * night})`; g.fillRect(tx - 8 * k, ty - 59 * k, 16 * k, 2.4 * k); g.fillStyle = `rgba(255,90,80,${night})`; g.beginPath(); g.arc(tx, ty - 108 * k, 2 * k, 0, 7); g.fill(); }
+  city(59, 0.22, 10, 46, 0.36);
+  const on = Math.max(0, Math.min(1, (6 - S.alt) / 10)) * (0.55 + 0.45 * night) * (min > 60 && min < 330 ? 0.55 : 1); if (on > 0.03) lamps.forEach(([x, y, w, h, a], n) => { g.fillStyle = `rgba(${n % 7 === 0 ? "196,222,255" : n % 3 ? "255,206,132" : "255,232,190"},${(a * on).toFixed(2)})`; g.fillRect(x, y, w, h); });
+  // 물에 비친 모습 — 위를 뒤집어 줄마다 조금씩 흔든다
+  const wh = H - hz, src = mk(W, hz); src.getContext("2d").drawImage(cv, 0, 0, W, hz, 0, 0, W, hz);
+  for (let y = 0; y < wh; y += 2) { const t = y / wh, sy0 = Math.max(0, hz - 3 - y * 1.25), off = (Math.sin(y * 0.55 / k) * 2 + Math.sin(y * 0.19 / k + 1.7) * 4) * (0.35 + t * 2.4) * k; g.drawImage(src, 0, sy0, W, 2, off - 14 * k, hz + y, W + 28 * k, 2.6); }
+  q = g.createLinearGradient(0, hz, 0, H); const wc = _mx(top, [8, 22, 40], 0.5); q.addColorStop(0, _cs(wc, 0.14)); q.addColorStop(0.35, _cs(wc, 0.42)); q.addColorStop(1, _cs(_mx(wc, [4, 10, 20], 0.5), 0.86)); g.fillStyle = q; g.fillRect(0, hz, W, wh);
+  const r2 = _glassRand(91); if (vis > 0.1 && (moon || S.alt > -2)) for (let n = 0; n < 420; n++) { const t = Math.pow(r2(), 1.5), y = hz + 3 + t * wh * 0.9, x = sx + (r2() - 0.5) * (r2() + 0.25) * (60 + t * 420) * k, w = (5 + r2() * 26 * (0.4 + t)) * k; g.fillStyle = _cs(_mx(sc, [255, 255, 255], 0.35), (0.12 + r2() * 0.5) * (1 - t * 0.75) * vis * (moon ? 0.5 : 0.6 + warm * 0.4)); g.fillRect(x - w / 2, y, w, (0.8 + t * 1.6) * k); }
+  for (let n = 0; n < 240; n++) { const t = r2(), y = hz + 6 + t * wh, w = (20 + r2() * 90) * (0.3 + t) * k; g.fillStyle = _cs(n % 2 ? _mx(low, [255, 255, 255], 0.3) : wc, 0.05 + r2() * 0.07); g.fillRect(r2() * W, y, w, (0.8 + t * 1.4) * k); }
+  // 다리 — 가운데가 높은 아치, 밤에는 불을 켠다
+  const by = hz + 58 * k, bc = _mx(_mx(base, [10, 16, 26], 0.55), sc, warm * 0.08), arch = [[0.02, 0.2, 34], [0.2, 0.4, 44], [0.4, 0.66, 66], [0.66, 0.84, 44], [0.84, 1.0, 34]]; g.strokeStyle = _cs(bc); g.fillStyle = _cs(bc);
+  g.fillRect(0, by, W, 7 * k); arch.forEach(([a, b, h]) => { const x0 = a * W, x1 = b * W, m = (x0 + x1) / 2, Y = (x) => by - h * k * (1 - Math.pow((x - m) / ((x1 - x0) / 2), 2)); g.lineWidth = 4.2 * k; g.beginPath(); for (let j = 0; j <= 40; j++) { const x = x0 + (x1 - x0) * j / 40; j ? g.lineTo(x, Y(x)) : g.moveTo(x, Y(x)); } g.stroke(); g.lineWidth = 1.1 * k; g.beginPath(); for (let j = 1; j < 14; j++) { const x = x0 + (x1 - x0) * j / 14; g.moveTo(x, Y(x)); g.lineTo(x, by); } g.stroke(); g.fillStyle = _cs(bc); [x0, x1].forEach(x => { g.fillRect(x - 7 * k, by + 5 * k, 14 * k, 34 * k); g.fillStyle = _cs(bc, 0.35); g.fillRect(x - 9 * k, by + 39 * k, 18 * k, 46 * k); g.fillStyle = _cs(bc); });
+    if (on > 0.05) for (let j = 0; j <= 26; j++) { const x = x0 + (x1 - x0) * j / 26; g.fillStyle = `rgba(255,196,112,${0.85 * on})`; g.beginPath(); g.arc(x, Y(x) - 1.5 * k, 1.5 * k, 0, 7); g.fill(); } });
+  if (on > 0.05) for (let x = 14 * k; x < W; x += 34 * k) { const e = g.createRadialGradient(x, by - 3 * k, 0, x, by - 3 * k, 13 * k); e.addColorStop(0, `rgba(255,214,150,${0.85 * on})`); e.addColorStop(1, "rgba(255,200,120,0)"); g.fillStyle = e; g.fillRect(x - 14 * k, by - 17 * k, 28 * k, 28 * k); const v = g.createLinearGradient(0, by + 10 * k, 0, by + 120 * k); v.addColorStop(0, `rgba(255,190,110,${0.34 * on})`); v.addColorStop(1, "rgba(255,190,110,0)"); g.fillStyle = v; for (let y = by + 12 * k; y < by + 120 * k; y += 5 * k) g.fillRect(x - (2 + r2() * 5) * k, y, (4 + r2() * 9) * k, 2 * k); }
+  // 안개 · 비 · 눈
+  const veil = Math.max(sky.fog * 0.9, wet * 0.42, gray * 0.16), fogc = _mx(low, [206, 212, 220].map(v => v * (0.2 + 0.8 * day)), 0.6);
+  if (veil > 0.02) { q = g.createLinearGradient(0, hz * 0.35, 0, H); q.addColorStop(0, _cs(fogc, sky.fog * 0.5)); q.addColorStop(0.36, _cs(fogc, veil * 0.85)); q.addColorStop(0.7, _cs(fogc, veil * 0.35)); q.addColorStop(1, _cs(fogc, veil * 0.12)); g.fillStyle = q; g.fillRect(0, 0, W, H); }
+  const r3 = _glassRand(min * 7 + 5);
+  if (sky.rain) { g.lineCap = "round"; for (let n = 0; n < 900 * sky.rain; n++) { const d = r3(), x = r3() * W * 1.1, y = r3() * H, l = (12 + d * 34) * k; g.strokeStyle = `rgba(214,228,245,${(0.08 + d * 0.2).toFixed(2)})`; g.lineWidth = (0.6 + d * 0.9) * k; g.beginPath(); g.moveTo(x, y); g.lineTo(x - l * 0.2, y + l); g.stroke(); } }
+  if (sky.snow) for (let n = 0; n < 700 * sky.snow; n++) { const d = Math.pow(r3(), 3), x = r3() * W, y = r3() * H, r = (1 + d * 5.5) * k; g.fillStyle = `rgba(255,255,255,${(0.75 - d * 0.45).toFixed(2)})`; g.beginPath(); g.arc(x, y, r, 0, 7); g.fill(); }
+  // 낮에는 전체를 살짝 눌러 흰 글씨가 구름 위에서도 읽히게
+  if (day > 0) { g.fillStyle = `rgba(6,18,40,${(0.24 * day).toFixed(3)})`; g.fillRect(0, 0, W, H); }
+  // 가장자리 어둡게
+  q = g.createRadialGradient(W * 0.5, H * 0.45, H * 0.35, W * 0.5, H * 0.5, W * 0.72); q.addColorStop(0, "rgba(0,0,0,0)"); q.addColorStop(1, "rgba(2,6,16,.42)"); g.fillStyle = q; g.fillRect(0, 0, W, H);
+  return cv;
+}
+// 지금(또는 돌려 본 시각)의 날씨 한 칸 고르기
+function dayHourOf(weather, ymd, min) {
+  if (!weather || !weather.hours || !weather.hours.length) return null;
+  const t = Date.parse(`${ymd}T00:00:00+09:00`) + min * 6e4; let best = null;
+  weather.hours.forEach(h => { const g = Math.abs(Date.parse(h.t) - t); if (!best || g < best.g) best = { ...h, g }; });
+  return best && best.g <= 3.5 * 3600e3 ? best : null;
+}
+const dayNow = () => { const d = new Date(Date.now() + 9 * 3600e3); return { ymd: d.toISOString().slice(0, 10), min: d.getUTCHours() * 60 + d.getUTCMinutes() }; };
+// 하루 풍경을 그려 --glass-bg 로 깐다. on 이 꺼져 있으면 아무 일도 안 한다.
+function useDayScene({ on, place, useWeather, preview, onEdge }) {
+  const [weather, setWeather] = useState(() => load("frw_day_weather", null)), [tick, setTick] = useState(0), last = useRef({ url: "", seq: 0 });
+  const P = DAY_PLACES[place] || DAY_PLACES.seoul, wx = useWeather && weather && weather.place === place ? weather : null;
+  useEffect(() => {
+    if (!on) return;
+    const wake = () => { if (!document.hidden) setTick(t => t + 1); };
+    const iv = setInterval(wake, 4 * 60e3); document.addEventListener("visibilitychange", wake); wake();
+    return () => { clearInterval(iv); document.removeEventListener("visibilitychange", wake); };
+  }, [on]);
+  useEffect(() => {
+    if (!on || !useWeather) return;
+    if (weather && weather.place === place && Date.now() - weather.got < 30 * 60e3) return;
+    let dead = false;
+    fetch(`/api/weather?lat=${P[1]}&lon=${P[2]}`).then(r => r.json()).then(j => { if (dead || !j || !j.ok) return; const w = { place, got: Date.now(), hours: j.hours }; save("frw_day_weather", w); setWeather(w); }).catch(() => {});   // 못 받으면 날씨 없이 시간만 따른다
+    return () => { dead = true; };
+  }, [on, useWeather, place, tick]);
+  const now = dayNow(), min = preview == null ? now.min : preview, hour = dayHourOf(wx, now.ymd, min);
+  useEffect(() => {
+    if (!on) return;
+    const seq = ++last.current.seq, small = preview != null, W = small ? 1100 : window.innerWidth > 1500 ? 1920 : 1600;
+    const id = setTimeout(() => {
+      try {
+        const cv = paintDay({ ymd: now.ymd, min, lat: P[1], lon: P[2], sky: daySky(hour && hour.sym), W, H: Math.round(W * 0.625) });
+        if (onEdge) { const c = document.createElement("canvas"); c.width = 1; c.height = 1; const g = c.getContext("2d", { willReadFrequently: true }); g.drawImage(cv, cv.width - 40, 0, 40, cv.height, 0, 0, 1, 1); const d = g.getImageData(0, 0, 1, 1).data; onEdge([d[0], d[1], d[2]]); }
+        cv.toBlob(b => {
+          if (!b) return; const url = URL.createObjectURL(b), im = new Image();
+          im.onload = () => {   // 다 읽힌 뒤에 바꿔야 깜빡이지 않는다
+            if (seq !== last.current.seq) { URL.revokeObjectURL(url); return; }
+            document.body.style.setProperty("--glass-bg", `url("${url}")`); const old = last.current.url; last.current.url = url; if (old) setTimeout(() => URL.revokeObjectURL(old), 3000);
+          };
+          im.onerror = () => URL.revokeObjectURL(url); im.src = url;
+        }, "image/jpeg", 0.88);
+      } catch (e) { console.warn("하루 풍경을 그리지 못함", e); }
+    }, small ? 30 : 0);
+    return () => clearTimeout(id);
+  }, [on, place, min, hour && hour.sym, tick]);
+  useEffect(() => { if (!on) last.current.seq++; }, [on]);
+  return { hour, min, ymd: now.ymd, sun: daySun(now.ymd, min, P[1], P[2]) };
+}
+function DaySceneMenu({ on, onPick, scene, place, setPlace, useWeather, setUseWeather, preview, setPreview }) {
+  const [thumb, setThumb] = useState(""), S = scene.sun, name = (DAY_PLACES[place] || DAY_PLACES.seoul)[0], sky = daySky(scene.hour && scene.hour.sym);
+  useEffect(() => { try { const P = DAY_PLACES[place] || DAY_PLACES.seoul; setThumb(paintDay({ ymd: scene.ymd, min: scene.min, lat: P[1], lon: P[2], sky, W: 560, H: 350 }).toDataURL("image/jpeg", 0.8)); } catch {} }, [place, Math.round(scene.min / 10), scene.hour && scene.hour.sym]);
+  const small = { fontSize: 12, color: "var(--text3)" };
+  return <>
+    <div style={{ fontSize: 12, fontWeight: 700, color: "var(--text3)", margin: "14px 0 8px" }}>시간·날씨 따라 바뀌는 배경</div>
+    <button type="button" aria-pressed={on} onClick={onPick} style={{ width: "100%", height: 84, borderRadius: 12, border: on ? "2px solid #fff" : "1px solid var(--border)", boxShadow: on ? "0 0 0 2px var(--info)" : "none", background: `linear-gradient(180deg,rgba(0,0,0,.05),rgba(0,0,0,.5)), center 58% / cover no-repeat url("${thumb}") #1b2c5c`, cursor: "pointer", fontFamily: "inherit", color: "#fff", display: "flex", alignItems: "flex-end", justifyContent: "space-between", padding: "8px 12px", textShadow: "0 1px 4px rgba(0,0,0,.6)" }}>
+      <b style={{ fontSize: 14 }}>하루 풍경</b><span style={{ fontSize: 12 }}>{on ? `${name}${useWeather && scene.hour ? ` ${scene.hour.temp != null ? Math.round(scene.hour.temp) + "° " : ""}${sky.name}` : ""}` : "누르면 켜져요"}</span>
+    </button>
+    {on && <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 10 }}>
+      <label style={{ ...small, display: "flex", flexDirection: "column", gap: 4 }}><span style={{ display: "flex", justifyContent: "space-between" }}><span>시간 돌려 보기</span><b style={{ color: "var(--text1)", fontVariantNumeric: "tabular-nums" }}>{dayHm(scene.min)}</b></span>
+        <input type="range" min="0" max="1435" step="5" value={scene.min} onChange={e => setPreview(Number(e.target.value))} style={{ width: "100%", accentColor: "var(--info)" }}/></label>
+      <div style={{ ...small, display: "flex", justifyContent: "space-between", alignItems: "center", minHeight: 28 }}><span>해 뜸 {dayHm(S.rise)} · 해 짐 {dayHm(S.set)}</span>{preview != null && <button type="button" onClick={() => setPreview(null)} style={{ border: "1px solid var(--border)", borderRadius: 8, background: "transparent", color: "var(--text1)", fontFamily: "inherit", fontSize: 12, padding: "4px 10px", cursor: "pointer" }}>지금 시간으로</button>}</div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+        <label style={{ display: "inline-flex", gap: 6, alignItems: "center", fontSize: 13, color: "var(--text2)", cursor: "pointer", whiteSpace: "nowrap", flexShrink: 0 }}><input type="checkbox" checked={useWeather} onChange={e => setUseWeather(e.target.checked)} style={{ width: 18, height: 18 }}/>날씨 따라가기</label>
+        <select value={place} onChange={e => setPlace(e.target.value)} aria-label="지역" style={{ width: 110, flex: "0 0 auto" }}>{Object.entries(DAY_PLACES).map(([k, v]) => <option key={k} value={k}>{v[0]}</option>)}</select>
+      </div>
+      {useWeather && <div style={{ fontSize: 11, color: "var(--text3)" }}>{scene.hour ? "" : "날씨를 아직 못 받아 시간만 따르고 있어요. "}날씨 자료: 노르웨이 기상청(MET Norway)</div>}
+    </div>}
+  </>;
 }
 
 const SIDE_TAB_IDS = new Set(["pricedb", "dashboard", "inventory", "stock", "sales", "ledger", "treasury", "tax", "hr", "meeting", "clients", "suppliers", "bids", "schedule", "news", "mail", "files"]);
@@ -30492,17 +30672,25 @@ function App() {
   const [glassTint, setGlassTint] = useState(() => load("frw_glass_tint", 0.35));    // 유리 진하기 0~1
   const [glassPhoto, setGlassPhoto] = useState(() => load("frw_glass_photo", ""));   // 내 사진 (줄인 dataURL)
   const [themeMenu, setThemeMenu] = useState(false);
+  // 하루 풍경 — 시간·날씨 따라 바뀌는 배경 (이 기기에만 저장)
+  const [dayPlace, setDayPlace] = useState(() => { const v = load("frw_day_place", "seoul"); return DAY_PLACES[v] ? v : "seoul"; }), [dayWeather, setDayWeather] = useState(() => load("frw_day_wx", true)), [dayPreview, setDayPreview] = useState(null);
+  const [glassEdge, setGlassEdge] = useState(null);
+  const dayScene = useDayScene({ on: glass && glassBg === "day", place: dayPlace, useWeather: dayWeather, preview: dayPreview, onEdge: setGlassEdge });
+  useEffect(() => { save("frw_day_place", dayPlace); }, [dayPlace]);
+  useEffect(() => { save("frw_day_wx", dayWeather); }, [dayWeather]);
+  useEffect(() => { if (!themeMenu) setDayPreview(null); document.body.classList.toggle("theme-open", themeMenu); }, [themeMenu]);   // 메뉴를 닫으면 지금 시간으로
   const [printPick, setPrintPick] = useState(false);   // 골라서 인쇄 — 고르는 중인지
   useEffect(() => { save("frw_glass", glass); document.body.classList.toggle("glass", glass); if (glass && !darkMode) setDarkMode(true);
     const tc = document.querySelector('meta[name="theme-color"]'); if (tc) tc.setAttribute("content", glass ? "#0A0908" : "#DB6B2E"); }, [glass]);   // 휴대폰 브라우저 맨 위 막대 — 유리(남색)에선 남색
   useEffect(() => {
     save("frw_glass_bg", glassBg);
+    if (glassBg === "day") return;   // useDayScene 이 깐다
     document.body.style.setProperty("--glass-bg", glassBg === "photo" && glassPhoto ? `url("${glassPhoto}")` : glassWallpaper(glassBg === "photo" ? "lake" : glassBg));
   }, [glassBg, glassPhoto]);
   // 화면 가장자리 색 — 폴더블 가로에서 iOS 가 상태 표시줄 세로 띠를 웹 앱 화면 밖으로 두고 「페이지 바탕색」으로만 칠한다.
   // 그 띠가 검게 튀지 않게 배경 풍경(또는 내 사진)의 오른쪽 끝 평균색을 바탕색으로 쓴다. 유리 진하기만큼 어둡게.
-  const [glassEdge, setGlassEdge] = useState(null);
   useEffect(() => {
+    if (glassBg === "day") return;   // 하루 풍경은 그릴 때 끝 색도 함께 정한다
     let dead = false;
     const preset = (GLASS_PRESETS[glassBg] || GLASS_PRESETS.lake).edge;
     if (glassBg !== "photo" || !glassPhoto) { setGlassEdge(preset); return; }
@@ -34412,7 +34600,7 @@ ${draft.memo ? `## 비고\n${draft.memo}\n` : ""}
               {themeMenu && (
                 <>
                   <div onClick={() => setThemeMenu(false)} style={{ position: "fixed", inset: "-100vh -100vw", zIndex: 900 }}/>
-                  <div role="menu" style={{ position: "absolute", top: "100%", right: 0, marginTop: 10, zIndex: 901, width: 300, background: "var(--surface)", border: "1px solid var(--border)", borderRadius: 20, boxShadow: "var(--elev-4)", padding: 14, animation: "salesPopIn 0.14s ease-out" }}>
+                  <div role="menu" style={{ position: "absolute", top: "100%", right: 0, marginTop: 10, zIndex: 901, width: 300, maxHeight: window.innerWidth < 900 ? "calc(100dvh - 180px)" : "calc(100dvh - 96px)", overflowY: "auto", background: "var(--surface)", border: "1px solid var(--border)", borderRadius: 20, boxShadow: "var(--elev-4)", padding: 14, animation: "salesPopIn 0.14s ease-out" }}>
                     <div style={{ fontSize: 12, fontWeight: 700, color: "var(--text3)", marginBottom: 8 }}>화면 테마</div>
                     <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 8 }}>
                       {[["light", "라이트", "linear-gradient(135deg,#ffffff,#eef1f5)"], ["dark", "다크", "linear-gradient(135deg,#2a2b2f,#17181a)"], ["glass", "글래스", glassWallpaper("lake")]].map(([k, l, bg]) => (
@@ -34428,8 +34616,9 @@ ${draft.memo ? `## 비고\n${draft.memo}\n` : ""}
                         </button>
                       ))}
                     </div>
+                    <DaySceneMenu on={glass && glassBg === "day"} onPick={() => { setGlassBg("day"); pickTheme("glass"); }} scene={dayScene} place={dayPlace} setPlace={setDayPlace} useWeather={dayWeather} setUseWeather={setDayWeather} preview={dayPreview} setPreview={setDayPreview}/>
                     {glass && <>
-                      <div style={{ fontSize: 12, fontWeight: 700, color: "var(--text3)", margin: "14px 0 8px" }}>배경</div>
+                      <div style={{ fontSize: 12, fontWeight: 700, color: "var(--text3)", margin: "14px 0 8px" }}>고정 배경</div>
                       <div style={{ display: "grid", gridTemplateColumns: "repeat(6, 1fr)", gap: 6 }}>
                         {Object.entries(GLASS_PRESETS).map(([k, P]) => (
                           <button key={k} type="button" title={P.label} aria-label={P.label} onClick={() => setGlassBg(k)}
@@ -34442,7 +34631,7 @@ ${draft.memo ? `## 비고\n${draft.memo}\n` : ""}
                         </label>
                       </div>
                       <div style={{ fontSize: 11, color: "var(--text3)", marginTop: 6, display: "flex", justifyContent: "space-between", gap: 8 }}>
-                        <span>{glassBg === "photo" ? "내 사진" : (GLASS_PRESETS[glassBg] || {}).label}</span>
+                        <span>{glassBg === "photo" ? "내 사진" : glassBg === "day" ? "" : (GLASS_PRESETS[glassBg] || {}).label}</span>
                         {glassPhoto && <span style={{ display: "inline-flex", gap: 8 }}>
                           <label style={{ cursor: "pointer", textDecoration: "underline" }}>사진 바꾸기<input type="file" accept="image/*" style={{ display: "none" }} onChange={e => { onGlassPhoto(e.target.files?.[0]); e.target.value = ""; }}/></label>
                           <span role="button" style={{ cursor: "pointer", textDecoration: "underline" }} onClick={() => { save("frw_glass_photo", ""); setGlassPhoto(""); if (glassBg === "photo") setGlassBg("lake"); }}>지우기</span>
